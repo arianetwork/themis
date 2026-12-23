@@ -85,7 +85,7 @@ pub(crate) use self::{
 	watch::{Row as WatchedRow, aggregate_count, joined_position, one_write, readable},
 };
 use crate::{
-	Services,
+	Service as _, Services,
 	appservice::RegistrationInfo,
 	rooms::{
 		short::ShortStateHash,
@@ -153,9 +153,36 @@ const ED25519_PKCS8_HEAD: [u8; 16] = [
 	0x20,
 ];
 
+/// A bcrypt hash of `temp123` as Synapse writes one, at cost 4.
+///
+/// Made by Python bcrypt 3.2 running Synapse's `_do_hash`, as the fixtures in
+/// `tuwunel_core::utils::hash::bcrypt` are.
+pub(crate) const SYNAPSE_TEMP123: &str =
+	"$2b$04$i5HtYTXiQ1Z84wjDcUZ8desol8lW.3WfqH6/m7wM5wkGR1ABftZAy";
+
 const CHILD_TEST_ENV: &str = "SERVICE_TEST_CHILD";
 const CHILD_DATABASE_ENV: &str = "SERVICE_TEST_DATABASE";
 const CHILD_PHASE_ENV: &str = "SERVICE_TEST_PHASE";
+
+/// Runs the calling test as [`fixture`] does, with the appservice registry's
+/// boot-time load finished.
+///
+/// The parent process gets `None`, as from [`fixture`]; the child's registry is
+/// ready by the time the test sees its services.
+pub(crate) async fn loaded_fixture(config: Figment) -> Result<Option<Fixture>> {
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(None);
+	};
+
+	fixture
+		.services
+		.appservice
+		.clone()
+		.worker()
+		.await?;
+
+	Ok(Some(fixture))
+}
 
 /// Runs the calling test in a child process and builds its services there.
 ///
@@ -540,6 +567,15 @@ pub(crate) fn remote_key(services: &Services, origin: &ServerName) -> Result<Ed2
 	Ok(key)
 }
 
+/// Generates a signing key under the given key version, storing nothing.
+///
+/// Events signed with it name the key `ed25519:` followed by that version. No
+/// server is recorded as holding it.
+pub(crate) fn key_pair(version: &str) -> Result<Ed25519KeyPair> {
+	Ed25519KeyPair::from_der(&Ed25519KeyPair::generate(), version.into())
+		.map_err(|e| err!("{version} key: {e}"))
+}
+
 /// Signs an event as another server and derives its ID, both under the given
 /// room version.
 ///
@@ -649,6 +685,21 @@ pub(crate) async fn create_devices(
 	Ok(())
 }
 
+/// Creates a local account holding a password hash imported from Synapse.
+///
+/// The account is created with a placeholder password whose hash is then
+/// overwritten in place, since no account API stores a hash it did not make.
+pub(crate) async fn imported_user(services: &Services, user_id: &UserId, hash: &str) -> Result {
+	services
+		.users
+		.create(user_id, Some("placeholder"), None)
+		.await?;
+
+	services.db["userid_password"].insert(user_id, hash);
+
+	Ok(())
+}
+
 /// Saves a full state as a snapshot and makes it the room's current state.
 ///
 /// The snapshot is stored like any other before the room's pointer moves to it,
@@ -749,6 +800,17 @@ pub(crate) fn bridge() -> Result<RegistrationInfo> {
 	let registration = appservice_registration("bridge", namespaces);
 
 	RegistrationInfo::new(registration, server_name!("localhost"))
+}
+
+/// Tests whether the appservice registry accepts `token` as an `as_token`.
+///
+/// A failed lookup of any kind reads as not accepted.
+pub(crate) async fn as_token_accepted(services: &Services, token: &str) -> bool {
+	services
+		.appservice
+		.find_from_access_token(token)
+		.await
+		.is_ok()
 }
 
 /// Builds an appservice registration sending to a URL, its tokens and sender

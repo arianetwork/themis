@@ -97,6 +97,17 @@ The subsystem is disabled by default and stays inert until `connection_uri` is
 set. If a client asks to verify an email while it is disabled, the request is
 rejected with `M_THREEPID_DENIED`.
 
+Verification requests are limited per client address and per email address:
+five at once, then one every five seconds. Opening the emailed link also counts
+against the client address. The client address comes from `http.ip_source`, as
+it does for the [login rate limits](#login-rate-limits). Without that setting,
+Tuwunel uses the TCP peer address. A reverse proxy connecting over loopback,
+or any client of the Unix socket, is then not limited per client address, only
+per email address. Every user behind a proxy that connects from another
+address, such as a proxy on another host or in a container on a bridge
+network, shares one client-address allowance. When the selected forwarding
+header is missing, the request is refused.
+
 ## Requiring email at registration
 
 These options gate registration on a verified email address. Both default to
@@ -156,8 +167,12 @@ address budgets with the same settings, so public login attempts cannot
 exhaust its allowance. The successful-sign-in budget does not apply to UIAA.
 Unlike sign-in, re-entry returns the failed-attempt token when there is no
 password to check, meaning no local password and no LDAP account to bind.
-LDAP binds made by `/login` remain outside these limits; an account not found
-in LDAP that falls back to local password checking is limited.
+
+LDAP sign-ins at `/login` count against all three budgets like any other
+password sign-in. Each attempt takes its failed-attempt token before Tuwunel
+contacts the directory. If the directory does not find the name, Tuwunel checks
+the local password instead, and that check uses the same token, so the attempt
+counts once.
 
 IPv4 addresses have individual budgets. IPv4-mapped IPv6 addresses use their
 IPv4 identity, and other IPv6 addresses share budgets within each /64.
@@ -179,7 +194,7 @@ Password login and password UIAA require the selected source even for loopback
 peers and peers listed in `http.ip_source_trusted_subnets`. They do not use
 those peers' usual extraction bypass. A missing or invalid selected source
 refuses authentication. At startup and on reload, a warning says when a Unix
-socket or loopback listener has no per-address limit.
+socket or loopback listener is not limited per client address.
 
 Each limit has its own config section, shown here with its defaults:
 

@@ -23,13 +23,14 @@ use ruma::{
 	},
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tuwunel_core::{
 	Err, Result, debug_warn, err, implement, is_equal_to,
 	smallstr::SmallString,
 	trace,
 	utils::{
-		self, BoolExt, MutexMap, ReadyExt, hash::password as hash_password, result::NotFound,
-		stream::TryIgnore,
+		self, BoolExt, MutexMap, ReadyExt, available_parallelism,
+		hash::password as hash_password, result::NotFound, stream::TryIgnore,
 	},
 	warn,
 };
@@ -101,6 +102,10 @@ pub struct Service {
 	device_list_mutex: MutexMap<OwnedUserId, ()>,
 	login_token_mutex: MutexMap<LoginTokenId, ()>,
 	changing_password: MutexMap<OwnedUserId, ()>,
+
+	/// Bounds the checks of imported password hashes running at once.
+	checking_imported_password: Arc<Semaphore>,
+
 	/// Serializes the uploads and claims of one device's one-time and
 	/// fallback keys.
 	///
@@ -157,6 +162,7 @@ impl crate::Service for Service {
 			device_list_mutex: MutexMap::new(),
 			login_token_mutex: MutexMap::new(),
 			changing_password: MutexMap::new(),
+			checking_imported_password: Semaphore::new(available_parallelism()).into(),
 			updating_one_time_keys: MutexMap::new(),
 			updating_device: MutexMap::new(),
 			db: Data {
@@ -217,33 +223,6 @@ impl Service {
 			.await
 			.map(|ignored: IgnoredUserListEvent| ignored.content)
 			.ok()
-	}
-
-	/// Create a new user account on this homeserver.
-	///
-	/// User origin is by default "password" (meaning that it will login using
-	/// its user_id/password). Users with other origins (currently only "ldap"
-	/// is available) have special login processes.
-	#[inline]
-	pub async fn create(
-		&self,
-		user_id: &UserId,
-		password: Option<&str>,
-		origin: Option<&str>,
-	) -> Result {
-		let _password_guard = self.changing_password.lock(user_id).await;
-
-		self.check_creation(user_id).await?;
-
-		let origin = origin.unwrap_or("password");
-
-		if password.is_none() {
-			self.create_disabled(user_id, origin);
-			return Ok(());
-		}
-
-		self.db.userid_origin.insert(user_id, origin);
-		self.set_password_locked(user_id, password).await
 	}
 
 	/// Refuses a local user ID that once joined the admin room but has no account.

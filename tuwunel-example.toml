@@ -127,6 +127,11 @@
 
 # Directory containing appservice yaml registration files.
 #
+# A reload re-reads this directory together with the inline
+# `[global.appservice]` tables.
+#
+# reloadable: yes
+#
 #appservice_dir = ""
 
 # Apply pending database migrations on startup.
@@ -459,8 +464,8 @@
 # Registers an appservice inline, instead of through a registration file
 # in `appservice_dir` or `!admin appservices register`. Add one table per
 # appservice, with its namespaces in `[[global.appservice.<ID>.users]]`,
-# `rooms` and `aliases` tables. Inline appservices load at startup; a
-# config reload does not apply changes here.
+# `rooms` and `aliases` tables. Inline appservices load at startup and
+# again on a config reload.
 #
 # - `<ID>`: your name for this appservice. It becomes the registration
 #   `id` used by `!admin appservices` commands (an explicit `id` key must
@@ -485,9 +490,12 @@
 # Tips:
 # - An `id` or `as_token` that another registration also uses (inline,
 #   in `appservice_dir` or from the admin room) aborts appservice loading
-#   at startup, and registrations after it are not loaded; unregister an
+#   at startup, and registrations after it are not loaded; a reload
+#   carrying one keeps the previous registrations instead. Unregister an
 #   admin-room copy before moving it here. The admin commands can neither
 #   register over nor unregister an inline appservice.
+#
+# reloadable: yes
 #
 #[global.appservice.<ID>]
 
@@ -714,6 +722,21 @@
 # example: "F670$2CP@Hw8mG7RY1$%!#Ic7YA"
 #
 #emergency_password =
+
+# Synapse's `password_config.pepper`, for accounts imported with their
+# bcrypt password hashes.
+#
+# Such a hash is checked with the pepper. A successful check replaces it
+# with an Argon2id hash, which uses no pepper. The imported hash stays if
+# the new one cannot be made, or if the password is `*`, contains
+# characters outside ASCII, or reaches 72 bytes together with the pepper.
+# Keep this set while any account still has an imported hash, or its owner
+# may be unable to sign in. A hash made at a bcrypt cost above 16 is never
+# accepted. Leave this unset if Synapse had no pepper.
+#
+# reloadable: yes
+#
+#imported_bcrypt_pepper =
 
 
 ################################################################################
@@ -2221,21 +2244,22 @@
 # Selects the client IP source for rate limiting, logging, and security
 # tooling.
 #
-# Password login and password re-entry (UIAA) use the TCP peer address and
-# ignore forwarding headers unless a header source is configured, and that
-# peer is not limited per address when it is loopback (a local reverse
-# proxy or the Unix socket). For other uses, an unset source scans common
-# proxy headers in leftmost-IP mode (`X-Forwarded-For`, RFC 7239
-# `Forwarded`, `X-Real-IP`, `Fly-Client-IP`, `True-Client-IP`,
-# `CF-Connecting-IP`, `CloudFront-Viewer-Address`) before the TCP peer
-# address, letting a client spoof its address.
+# Password login, password re-entry (UIAA) and email verification requests
+# use the TCP peer address and ignore forwarding headers unless a header
+# source is configured, and that peer is not limited per client address
+# when it is loopback (a local reverse proxy or the Unix socket). For
+# other uses, an unset source scans common proxy headers in leftmost-IP
+# mode (`X-Forwarded-For`, RFC 7239 `Forwarded`, `X-Real-IP`,
+# `Fly-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+# `CloudFront-Viewer-Address`) before the TCP peer address, letting a
+# client spoof its address.
 #
 # A configured source is used alone, taking the rightmost value of a
-# multi-valued header, the one only the proxy appends; password
-# authentication requires it even from loopback or trusted peers and
-# refuses when it is missing or invalid, and a header source still needs a
-# trusted reverse proxy in front of tuwunel. Supported values are
-# "connect_info" for direct TCP peers,
+# multi-valued header, the one only the proxy appends. Password
+# authentication and email verification require it even from loopback or
+# trusted peers, and refuse when it is missing or invalid. A header source
+# still needs a trusted reverse proxy in front of tuwunel. Supported values
+# are "connect_info" for direct TCP peers,
 # "rightmost_x_forwarded_for" for nginx or Caddy, "rightmost_forwarded"
 # for RFC 7239 proxies, "x_real_ip" for nginx `X-Real-IP`,
 # "cf_connecting_ip" for Cloudflare or cloudflared, "true_client_ip" for
@@ -2252,7 +2276,8 @@
 # used when `http.ip_source` is unset; entries require CIDR prefixes
 # (`/32` or `/128` for a single host), while loopback (`127.0.0.0/8`,
 # `::1/128`) bypasses extraction without being listed, except for password
-# login and password re-entry (UIAA), which require the selected source.
+# login, password re-entry (UIAA) and email verification, which require
+# the selected source.
 # Use this for locally attached bridges or server-side clients on private
 # container or VPN subnets that cannot carry the configured proxy header,
 # such as a Docker bridge without `network_mode: host`.
@@ -4406,8 +4431,8 @@
 #   Without it, password checks use the TCP peer address: a proxy on the
 #   same host (or the Unix socket) gets no per-address limit, and every
 #   user behind a proxy on another host shares one address.
-# - Sign-ins that `[global.ldap]` decides by binding to the directory are
-#   not counted; its fallback to the local password is.
+# - Sign-ins through `[global.ldap]` count like local ones, once each, even
+#   when one falls back to the local password.
 # - Buckets are kept in memory and reset on restart.
 #
 #[global.rate_limiting.login]
@@ -4427,10 +4452,10 @@
 # Token-bucket refill rate (sign-ins per second) for successful password
 # logins to one account.
 #
-# Applies to `/login` with `m.login.password` (but not to the LDAP binds it
-# makes) and to the built-in OIDC login page, keyed on the account rather
-# than the client IP. Mirrors Synapse's `rc_login.account` and its default
-# of `burst_count` sign-ins, then about one every five and a half minutes;
+# Applies to `/login` with `m.login.password`, LDAP sign-ins included, and
+# to the built-in OIDC login page, keyed on the account rather than the
+# client IP. Mirrors Synapse's `rc_login.account` and its default of
+# `burst_count` sign-ins, then about one every five and a half minutes;
 # once those are used up, a correct password is refused with
 # `M_LIMIT_EXCEEDED`.
 #
@@ -4495,24 +4520,22 @@
 #
 # Throttles password guessing against one account from one client address.
 # The allowance is `burst_count` attempts at once, then one more every
-# 1/`per_second` seconds. A public sign-in that reaches local password
-# checking uses one attempt unless its password verifies, including one for a
-# name that matches no account, for an account with no password to sign in
-# with, or for an LDAP sign-in that falls back after the directory finds no
-# account. A sign-in for a user of another server, or one checked by an LDAP
-# bind, uses none. Other addresses keep their own allowance for the same
-# account.
+# 1/`per_second` seconds. A public password sign-in, local or through LDAP,
+# uses one attempt unless its password verifies, including one for a name
+# that matches no account or for an account with no password to sign in
+# with. A sign-in for a user of another server uses none. Other addresses
+# keep their own allowance for the same account.
 #
 #[global.rate_limiting.login.failed]
 
 # Token-bucket refill rate for wrong passwords per account and client
 # address.
 #
-# Every attempt that reaches local password checking reserves a token
-# before verification; a correct password returns it, while a wrong
-# password keeps it. A public sign-in keeps it for any password that does
-# not verify, including one for a name that matches no account or for an
-# account with no password. A direct LDAP bind reserves none.
+# Every password attempt for a user of this server reserves a token
+# before verification, and before any LDAP search or bind; a correct
+# password returns it, while a wrong password keeps it. A public sign-in
+# keeps it for any password that does not verify, including one for a name
+# that matches no account or for an account with no password.
 # An empty bucket refuses even a correct password from that address,
 # without blocking the account from other addresses.
 # IPv6 addresses share a bucket within each /64, and authenticated
