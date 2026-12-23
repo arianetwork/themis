@@ -87,6 +87,9 @@ public/
 # macOS
 .DS_Store
 
+# VS
+.vs/
+
 # VS Code
 .vscode/
 

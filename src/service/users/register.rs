@@ -239,7 +239,7 @@ mod tests {
 	#[test]
 	fn a_name_that_fits_is_kept() {
 		assert_eq!(new_displayname("june", None), "june");
-		assert_eq!(new_displayname("june", Some("💕")), "june 💕");
+		assert_eq!(new_displayname("june", Some("💠")), "june 💠");
 	}
 
 	#[test]
@@ -247,7 +247,7 @@ mod tests {
 		let long = "é".repeat(MAX_DISPLAYNAME_LENGTH + 1);
 
 		assert_eq!(new_displayname(&long, None).chars().count(), MAX_DISPLAYNAME_LENGTH);
-		assert_eq!(new_displayname(&long, Some("💕")).chars().count(), MAX_DISPLAYNAME_LENGTH);
+		assert_eq!(new_displayname(&long, Some("💠")).chars().count(), MAX_DISPLAYNAME_LENGTH);
 	}
 
 	#[test]
@@ -255,8 +255,8 @@ mod tests {
 		let fits = "n".repeat(MAX_DISPLAYNAME_LENGTH - 2);
 		let full = "n".repeat(MAX_DISPLAYNAME_LENGTH - 1);
 
-		assert_eq!(new_displayname(&fits, Some("💕")), format!("{fits} 💕"));
-		assert_eq!(new_displayname(&full, Some("💕")), full);
+		assert_eq!(new_displayname(&fits, Some("💠")), format!("{fits} 💠"));
+		assert_eq!(new_displayname(&full, Some("💠")), full);
 	}
 
 	#[test]

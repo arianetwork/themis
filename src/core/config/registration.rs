@@ -58,7 +58,7 @@ pub struct Registration {
 	/// it under the 256-character display name limit.
 	///
 	/// reloadable: yes
-	/// default: "💕"
+	/// default: "💠"
 	/// legacy: new_user_displayname_suffix
 	#[serde(default = "default_displayname_suffix")]
 	pub displayname_suffix: String,
@@ -251,4 +251,4 @@ impl Default for Registration {
 	}
 }
 
-fn default_displayname_suffix() -> String { "💕".to_owned() }
+fn default_displayname_suffix() -> String { "💠".to_owned() }

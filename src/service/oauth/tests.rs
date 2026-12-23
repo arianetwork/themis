@@ -339,7 +339,7 @@ fn stored_session_decodes_with_or_without_synced_profile() {
 	let imported = OwnedMxcUri::from("mxc://example.com/imported");
 	let synced = [
 		(None, None, None),
-		(Some("Alice 💕"), Some(SyncedAvatar::Absent), None),
+		(Some("Alice 💠"), Some(SyncedAvatar::Absent), None),
 		(Some("Alice"), Some(SyncedAvatar::Sha256([7; 32])), Some(imported)),
 	];
 

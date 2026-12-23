@@ -277,7 +277,7 @@ async fn name_followed(site: Site<'_>) -> Result {
 
 	site.stand_in.claim("ann", Some("ann lee"), None);
 	account(site, SYNC, "ann").await?;
-	expect_name(site, &user_id, "ann lee 💕").await?;
+	expect_name(site, &user_id, "ann lee 💠").await?;
 
 	let joined = joined.saturating_add(1);
 
@@ -383,7 +383,7 @@ async fn always_overwrites(site: Site<'_>) -> Result {
 
 	account(site, ALWAYS, "hal").await?;
 
-	expect_name(site, &user_id, "hal 💕").await
+	expect_name(site, &user_id, "hal 💠").await
 }
 
 async fn lock_ignored(site: Site<'_>) -> Result {
@@ -402,7 +402,7 @@ async fn lock_ignored(site: Site<'_>) -> Result {
 	site.stand_in.claim("ida", Some("ida two"), None);
 	account(site, SYNC, "ida").await?;
 
-	expect_name(site, &user_id, "ida two 💕").await
+	expect_name(site, &user_id, "ida two 💠").await
 }
 
 async fn locked_sign_in(site: Site<'_>) -> Result {
@@ -417,12 +417,12 @@ async fn locked_sign_in(site: Site<'_>) -> Result {
 	let refused = sign_in(site, SYNC, "jo").await?.status();
 
 	BoolExt::ok_or_else(!refused.is_success(), || err!("locked sign-in answered {refused}"))?;
-	expect_name(site, &user_id, "jo 💕").await?;
+	expect_name(site, &user_id, "jo 💠").await?;
 
 	site.services.users.clear_locked(&user_id);
 	account(site, SYNC, "jo").await?;
 
-	expect_name(site, &user_id, "jo two 💕").await
+	expect_name(site, &user_id, "jo two 💠").await
 }
 
 /// A suspended account signs in with its profile untouched.
@@ -440,12 +440,12 @@ async fn suspended_sign_in(site: Site<'_>) -> Result {
 
 	site.stand_in.claim("wes", Some("wes two"), None);
 	account(site, SYNC, "wes").await?;
-	expect_name(site, &user_id, "wes 💕").await?;
+	expect_name(site, &user_id, "wes 💠").await?;
 	expect_member_events(site, token, &room_id, joined).await?;
 
 	site.services.users.clear_suspended(&user_id);
 	account(site, SYNC, "wes").await?;
-	expect_name(site, &user_id, "wes two 💕").await?;
+	expect_name(site, &user_id, "wes two 💠").await?;
 	expect_member_events(site, token, &room_id, joined.saturating_add(1)).await?;
 
 	expect_member(site, token, &room_id, &user_id).await
@@ -619,13 +619,13 @@ async fn second_provider(site: Site<'_>) -> Result {
 
 	account(site, LINKED, "maxwell").await?;
 	expect_eq("linked account", linked, user_id.clone())?;
-	expect_name(site, &user_id, "max 💕").await?;
+	expect_name(site, &user_id, "max 💠").await?;
 
 	site.stand_in.claim("max", Some("max a"), None);
 	account(site, SYNC, "max").await?;
 	account(site, LINKED, "maxwell").await?;
 
-	expect_name(site, &user_id, "max a 💕").await
+	expect_name(site, &user_id, "max a 💠").await
 }
 
 async fn denylisted(site: Site<'_>) -> Result {
@@ -657,11 +657,11 @@ async fn stored_session_filled(site: Site<'_>) -> Result {
 }
 
 async fn never(site: Site<'_>) -> Result {
-	avatar_untouched(site, NEVER, "pia", "pia 💕").await
+	avatar_untouched(site, NEVER, "pia", "pia 💠").await
 }
 
 async fn names_only(site: Site<'_>) -> Result {
-	avatar_untouched(site, NAMES, "quin", "quin two 💕").await
+	avatar_untouched(site, NAMES, "quin", "quin two 💠").await
 }
 
 async fn empty_picture(site: Site<'_>) -> Result {
@@ -734,7 +734,7 @@ async fn both_changed(site: Site<'_>) -> Result {
 		.claim("uma", Some("uma two"), Some(picture));
 
 	account(site, SYNC, "uma").await?;
-	expect_name(site, &user_id, "uma two 💕").await?;
+	expect_name(site, &user_id, "uma two 💠").await?;
 	expect_new_avatar(site, &user_id, before.as_deref(), b"uma-2").await?;
 	expect_member_events(site, token, &room_id, joined.saturating_add(1)).await?;
 
