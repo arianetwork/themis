@@ -1,0 +1,71 @@
+[package]
+name = "tuwunel_admin"
+categories.workspace = true
+description.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[lib]
+path = "mod.rs"
+bench = false
+crate-type = [
+	"rlib",
+#	"dylib",
+]
+
+[features]
+default = [
+	"jwt_login",
+	"release_max_log_level",
+	"tuwunel-core/default",
+	"tuwunel-database/default",
+	"tuwunel-matrix/default",
+	"tuwunel-service/default",
+]
+
+jwt_login = [
+	"tuwunel-core/jwt_login",
+]
+release_max_log_level = [
+	"log/max_level_trace",
+	"log/release_max_level_info",
+	"tracing/max_level_trace",
+	"tracing/release_max_level_info",
+	"tuwunel-core/release_max_log_level",
+	"tuwunel-database/release_max_log_level",
+	"tuwunel-matrix/release_max_log_level",
+	"tuwunel-service/release_max_log_level",
+]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+tuwunel-core.workspace = true
+tuwunel-matrix.workspace = true
+tuwunel-database.workspace = true
+tuwunel-macros.workspace = true
+tuwunel-service.workspace = true
+const-str.workspace = true
+ctor.workspace = true
+dtor.workspace = true
+futures.workspace = true
+log.workspace = true
+regex.workspace = true
+ruma.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

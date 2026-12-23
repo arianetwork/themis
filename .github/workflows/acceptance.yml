@@ -1,0 +1,229 @@
+name: Acceptance
+
+on:
+  workflow_call:
+    inputs:
+      regime:
+        type: string
+        description: Test package name
+        default: 'acceptance'
+      counterparty:
+        type: string
+        description: Client software name
+      runner:
+        type: string
+        default: 'acceptance-tester'
+        description: Runner mask
+      workers:
+        type: string
+        default: '1'
+        description: Playwright workers per shard
+      retries:
+        type: string
+        default: '2'
+        description: Playwright retries
+      shards:
+        type: string
+        default: '1'
+        description: Number of test shards
+      shard_ids:
+        type: string
+        default: '[1]'
+        description: Enumeration of [1..shards] identifiers.
+      script:
+        type: string
+        default: 'docker/playwright.sh'
+        description: Driver script
+      summariser:
+        type: string
+        default: '.github/workflows/summarise/playwright.sh'
+        description: Summariser script; its `gate` argument checks one shard
+      results_path:
+        type: string
+        default: 'tests/playwright/results.json'
+        description: Results path; the shard merge reads Playwright JSON reports
+      output_path:
+        type: string
+        default: 'tests/playwright/output.log'
+        description: Log output path
+      artifacts_path:
+        type: string
+        default: 'tests/playwright/test-results'
+        description: Failure artifacts path (traces, videos, screenshots)
+      artifact_prefix:
+        type: string
+        default: 'playwright'
+        description: Prefix of the uploaded artifacts' names
+      concurrency_group:
+        type: string
+        default: 'playwright-cant-walk-and-chew-bubblegum'
+        description: Concurrency group prefix, one group per shard id
+      cargo_profiles:
+        type: string
+      feat_sets:
+        type: string
+      rust_toolchains:
+        type: string
+      rust_targets:
+        type: string
+      sys_names:
+        type: string
+      sys_versions:
+        type: string
+      sys_targets:
+        type: string
+      machines:
+        type: string
+      excludes:
+        type: string
+        default: '[]'
+      includes:
+        type: string
+        default: '[]'
+      checkout:
+        type: string
+        default: ${{github.sha}}
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: >
+      ${{inputs.counterparty}}-${{inputs.regime}}
+      ${{matrix.cargo_profile}}
+      ${{matrix.rust_toolchain}}
+      ${{matrix.feat_set}}
+      ${{matrix.sys_name}}
+      ${{matrix.sys_version}}
+      ${{matrix.sys_target}}
+
+    runs-on: ["${{matrix.machine}}", "${{inputs.runner}}"]
+    concurrency:
+      queue: max
+      cancel-in-progress: false
+      group: ${{inputs.concurrency_group}}-${{matrix.shard}}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shard ids enumerate [1..N] and arrive from the caller; the `shards`
+        # count is the /N split denominator and the summary expectation.
+        shard: ${{fromJSON(inputs.shard_ids)}}
+        cargo_profile: ${{fromJSON(inputs.cargo_profiles)}}
+        feat_set: ${{fromJSON(inputs.feat_sets)}}
+        rust_toolchain: ${{fromJSON(inputs.rust_toolchains)}}
+        sys_name: ${{fromJSON(inputs.sys_names)}}
+        sys_version: ${{fromJSON(inputs.sys_versions)}}
+        rust_target: ${{fromJSON(inputs.rust_targets)}}
+        sys_target: ${{fromJSON(inputs.sys_targets)}}
+        machine: ${{fromJSON(inputs.machines)}}
+        exclude: ${{fromJSON(inputs.excludes)}}
+        include: ${{fromJSON(inputs.includes)}}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{inputs.checkout || github.sha}}
+
+    - name: Execute
+      id: execute
+      env:
+        playwright_workers: ${{fromJSON(inputs.workers)}}
+        playwright_retries: ${{fromJSON(inputs.retries)}}
+        playwright_shard: ${{matrix.shard}}/${{inputs.shards}}
+        cargo_profile: ${{matrix.cargo_profile}}
+        rust_toolchain: ${{matrix.rust_toolchain}}
+        rust_target: ${{matrix.rust_target}}
+        feat_set: ${{matrix.feat_set}}
+        sys_name: ${{matrix.sys_name}}
+        sys_target: ${{matrix.sys_target}}
+        sys_version: ${{matrix.sys_version}}
+        machine: ${{matrix.machine}}
+
+      run: |
+        ${{inputs.script}}
+
+    - if: success() || (failure() && steps.execute.outcome == 'failure')
+      name: Upload Results
+      id: upload-result
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{inputs.artifact_prefix}}_results-${{matrix.feat_set}}-${{matrix.sys_name}}-${{matrix.sys_target}}-shard-${{matrix.shard}}.json
+        path: ./${{inputs.results_path}}
+        if-no-files-found: ignore
+        overwrite: true
+
+    - if: success() || (failure() && steps.execute.outcome == 'failure')
+      name: Upload Log Output
+      id: upload-output
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{inputs.artifact_prefix}}_output-${{matrix.feat_set}}-${{matrix.sys_name}}-${{matrix.sys_target}}-shard-${{matrix.shard}}.log
+        path: ./${{inputs.output_path}}
+        if-no-files-found: ignore
+        overwrite: true
+
+    - if: success() || (failure() && steps.execute.outcome == 'failure')
+      name: Upload Failure Artifacts
+      id: upload-artifacts
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{inputs.artifact_prefix}}_artifacts-${{matrix.feat_set}}-${{matrix.sys_name}}-${{matrix.sys_target}}-shard-${{matrix.shard}}
+        path: ./${{inputs.artifacts_path}}
+        if-no-files-found: ignore
+        overwrite: true
+
+    - if: >
+        (success() || (failure() && steps.execute.outcome == 'failure'))
+        && inputs.shards > 1
+      name: Gate
+      run: |
+        ${{inputs.summariser}} gate
+
+    - if: >
+        (success() || (failure() && steps.execute.outcome == 'failure'))
+        && inputs.shards <= 1
+      name: Summarise
+      env:
+        execute_outcome: ${{steps.execute.outcome}}
+      run: |
+        ${{inputs.summariser}}
+
+  fini:
+    if: >
+      !cancelled()
+      && inputs.shards > 1
+      && needs.acceptance.result != 'skipped'
+
+    name: Acceptance Results
+    needs: [acceptance]
+
+    runs-on: ["${{fromJSON(inputs.machines)[0]}}", "${{inputs.runner}}"]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{inputs.checkout || github.sha}}
+
+    - name: Collect Shard Results
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: ${{inputs.artifact_prefix}}_results-*
+        path: ./shard-results
+        merge-multiple: false
+
+    - name: Merge and Summarise
+      shell: bash
+      env:
+        shards: ${{inputs.shards}}
+        results_path: ${{inputs.results_path}}
+      run: |
+        mkdir -p "$(dirname "${results_path}")"
+        mapfile -t files < <(find ./shard-results -name "$(basename "${results_path}")" | sort)
+        echo "Merging ${#files[@]} shard result files (expected ${shards})."
+        if test "${#files[@]}" -ne "${shards}"; then
+          echo "expected ${shards} shard results, found ${#files[@]}" >&2
+          exit 1
+        fi
+        jq -s '.' "${files[@]}" > "${results_path}"
+        ${{inputs.summariser}}
