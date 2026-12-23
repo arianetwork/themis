@@ -219,6 +219,47 @@ TUWUNEL_MEDIA__STORAGE_PROVIDERS='["media", "media_on_s3"]'
 TUWUNEL_MEDIA__STORE_ON_PROVIDERS='["media_on_s3"]'
 ```
 
+## Expiring old media
+
+Do not set an expiration (lifecycle) rule on a bucket that holds Tuwunel's
+media. Tuwunel names each object by a hash and sets no tags on it, so a rule
+cannot tell a user or room avatar from any other file.
+
+Tuwunel does not notice when an object disappears. The database keeps its
+record of the file, and requests for it through the authenticated media
+endpoints answer 404. What you lose depends on the file:
+
+- A local upload is lost for good.
+- Remote media that was already cached is not downloaded again from its
+  origin server. The exception is the legacy unauthenticated endpoints. When
+  `allow_legacy` under `[global.media]` enables them and `freeze_legacy` is
+  left `true`, a request there that allows remote media asks the origin again,
+  if the server permits downloads from that origin. Tuwunel stores the file if
+  the origin answers.
+
+To make Tuwunel download a lost remote file again, delete its record in the
+admin room. Run `!admin media delete --mxc <mxc_uri>` for one file, or
+`!admin media delete-all-from-server <server_name>` for every record from one
+server (see [Media management](management.md)). The next request fetches the
+file again.
+
+To expire old media, have Tuwunel delete it. A scheduled job can call the two
+endpoints below with an admin's access token. Both take `before_ts`, a Unix
+time in milliseconds, and compare it with an object's modification time in
+storage.
+
+- `POST /_synapse/admin/v1/media/delete?before_ts=<ms>` permanently deletes
+  local uploads. It checks only the object of each upload's original file and
+  skips an upload whose original is already missing. By default it keeps
+  every room's avatar and each local user's current avatar. The exceptions
+  are accounts with no password at all, such as the users an appservice
+  registers for a bridge, and guests. It deletes their avatars.
+- `POST /_synapse/admin/v1/purge_media_cache?before_ts=<ms>` deletes cached
+  remote media. It checks the original and each stored thumbnail separately,
+  skipping any whose object is missing. When any one of them is old enough,
+  it deletes the whole file with every thumbnail, a newer original included.
+  Tuwunel downloads it again when someone requests it.
+
 ## Migrating to a new storage provider
 
 To migrate from local storage to S3 (or between any two providers) without
@@ -311,28 +352,33 @@ base_path = "media"   # Conduit's media.path prefix; omit if it had none
 ```
 
 On first boot Tuwunel reads each original from the source bucket and re-uploads
-it to the destination through its normal media path. It rebuilds each source
-object key from the content hash using `directory_depth` and `directory_length`
-from `[global.media.import.conduit]`, so those must match the source Conduit's
-`media.directory_structure`. If Conduit used a path prefix (its `media.path`),
-set the source provider's `base_path` to it.
+it to the destination through its normal media path. To find each file, it
+rebuilds the source object key from the content hash, using `directory_depth`
+and `directory_length` from `[global.media.import.conduit]`. These must match
+where Conduit stored the files, so read them off one object key in the source
+bucket, as the comment in the example describes. Both default to 2, Conduit's
+default layout. Tuwunel refuses to start when `directory_depth` is above 0 and
+`directory_length` is 0, or when the two multiplied reach 64 or more.
+
+If Conduit used a path prefix (its `media.path`), set the source provider's
+`base_path` to it.
 
 - Set `storage_providers` to the destination only. Otherwise the importer also
   writes a second copy of every file into the read-only source bucket, and keeps
   doing so for normal uploads afterward. The copies are harmless, because the
   key namespaces differ, but they waste space.
+- If Conduit used path-style requests (`bucket_use_path = true`), set
+  `use_vhost_request = false` on the source provider.
+- Only original files are copied. Tuwunel regenerates thumbnails on demand.
+- If the source bucket is unreachable, Tuwunel tries each file twice, then stops
+  startup with an error message instead of dropping media. It does not mark the
+  import as done, so fix the bucket and restart, and the import runs again from
+  the beginning. A genuinely missing object (a metadata entry whose file was
+  already deleted) is skipped and is not an error.
 - The import copies and does not move. The source bucket is left untouched. Once
   the migration completes and you have verified your media, remove the
   `conduit_source` provider and the `[global.media.import.conduit]` section. You
   can then delete the old objects from the source bucket whenever you like.
-- If the source bucket is unreachable, Tuwunel retries a few times, then stops
-  startup with an error message instead of dropping media. Nothing is left
-  half-migrated. Fix the bucket and restart, and the import resumes from the
-  beginning. A genuinely missing object (a metadata entry whose file was already
-  deleted) is skipped and is not an error.
-- Only original files are copied. Tuwunel regenerates thumbnails on demand.
-- If Conduit used path-style requests (`bucket_use_path = true`), set
-  `use_vhost_request = false` on the source provider.
 
 ## Storage admin commands
 
@@ -357,10 +403,14 @@ verifying provider state.
 
 ## Startup checks
 
-These options control what Tuwunel verifies about stored media at startup.
+These options in the `[global.media]` section control what Tuwunel verifies
+about stored media at startup. The scan reads only `<database_path>/media`,
+where the implicit `media` provider keeps its files, whatever providers you
+configure. The former top-level names `media_startup_check`,
+`prune_missing_media` and `media_compat_file_link` are still accepted.
 
 | Option | Default | Description |
 |---|---|---|
-| `media_startup_check` | `true` | Scan the media directory at startup. Removes database entries for files that no longer exist on disk (when `prune_missing_media` is enabled), and upgrades Conduit-era symlinks (when `media_compat_file_link` is enabled). Disable if startup is slow due to a large media directory and neither check applies to you. |
-| `prune_missing_media` | `false` | During the startup scan, delete database metadata for any media file that is missing from disk. **Caution:** if the storage directory is temporarily inaccessible or miss-mounted, this will permanently destroy metadata for all affected files. |
-| `media_compat_file_link` | `false` | Create Conduit-compatible symlinks alongside Tuwunel's media files. Only needed if you intend to switch back to Conduit. Requires `media_startup_check = true` to take effect. |
+| `startup_check` | `true` | Scan `<database_path>/media` at startup. Removes database entries for files that no longer exist there (when `prune_missing` is enabled), and upgrades Conduit-era symlinks (when `compat_file_link` is enabled). Disable if startup is slow due to a large media directory and neither check applies to you. |
+| `prune_missing` | `false` | During the startup scan, delete database metadata for any media file that is missing from `<database_path>/media`. **Do not enable it if your media is stored anywhere else**, such as in an S3 or GCS bucket or under a local provider with another `base_path`: it would delete the metadata of every file not in that directory. **Caution:** if the directory is temporarily inaccessible or miss-mounted, this will permanently destroy metadata for all affected files. |
+| `compat_file_link` | `false` | Create Conduit-compatible symlinks alongside Tuwunel's media files. Only needed if you intend to switch back to Conduit. Requires `startup_check = true` to take effect. |

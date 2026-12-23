@@ -157,15 +157,27 @@ pub struct Rooms {
 	#[serde(default)]
 	pub default_power_level_content_override: Option<Value>,
 
-	/// Deactivates users who try to join banned rooms or forbidden room
-	/// aliases or server names.
+	/// Deactivates users who try to join banned rooms or rooms on forbidden
+	/// servers.
 	///
-	/// This includes room aliases or IDs with forbidden server names and makes
-	/// the user leave all rooms; federation activity such as remote invites is
-	/// ignored. It can remove the need for admin intervention when banned
-	/// lists contain only toxic rooms or servers that no good-faith user would
-	/// try to join. The default is false because rooms may be banned for
-	/// non-moderation reasons and this performs full account deactivation.
+	/// A local user who is not an admin is deactivated when a join, invite or
+	/// knock request names a banned room or a room whose ID names a forbidden
+	/// server, directly or through an alias that resolves to it. The request is
+	/// refused as well. Deactivation makes the user leave all rooms. An alias
+	/// on a forbidden server cannot be resolved, so a join or knock through one
+	/// is refused without deactivating the user.
+	///
+	/// A server is forbidden when `federation.forbidden_remote_server_names`
+	/// lists it or an active `federation.allowed_remote_server_names_experimental`
+	/// omits it. Federation activity such as remote invites does not trigger
+	/// deactivation, nor does an alias that only matches `forbidden_alias_names`,
+	/// an invite already refused by `rooms.invites.block_non_admin`, or a
+	/// membership event sent as room state.
+	///
+	/// It can remove the need for admin intervention when banned lists contain
+	/// only toxic rooms or servers that no good-faith user would try to join.
+	/// The default is false because rooms may be banned for non-moderation
+	/// reasons and this performs full account deactivation.
 	///
 	/// reloadable: yes
 	/// legacy: auto_deactivate_banned_room_attempts

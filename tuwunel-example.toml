@@ -167,7 +167,7 @@
 # - To regain admin access, start the server once with
 #   `--execute "users make-user-admin <username>"`, or run that command in
 #   the console. See
-#   <https://tuwunel.chat/troubleshooting.html#lost-access-to-admin-room>.
+#   <https://tuwunel.chat/troubleshooting/matrix.html#lost-access-to-admin-room>.
 #
 #[global.admin]
 
@@ -708,7 +708,7 @@
 # Use it for troubleshooting such as recovering or recreating the admin
 # room or inviting yourself back. Other recovery methods are described in
 # the [admin-room troubleshooting
-# guide](https://tuwunel.chat/troubleshooting.html#lost-access-to-admin-room).
+# guide](https://tuwunel.chat/troubleshooting/matrix.html#lost-access-to-admin-room).
 # Unsetting this password logs out all sessions for security.
 #
 # example: "F670$2CP@Hw8mG7RY1$%!#Ic7YA"
@@ -1132,17 +1132,24 @@
 #
 #idle_only = true
 
-# Removes the device on refresh-token expiry instead of soft-logging out.
+# Removes the device on refresh-token expiry.
 #
-# When false, as by default, expiry returns `M_UNKNOWN_TOKEN` with
-# `soft_logout: true`, allowing the client to retain E2EE keys and local
-# state and reauthenticate on the same device. When true, expiry
-# invalidates the access token, deletes the device record, and signals
-# `soft_logout: false`; the next session uses a new device and cannot
-# recover E2EE history from local state alone, trading usability for the
-# [CWE-613](https://cwe.mitre.org/data/definitions/613.html) guarantee.
-# Tokens issued with zero TTL do not expire, and changing the current TTL
-# does not remove an already stored expiry.
+# Expiry takes effect when the client next presents the expired refresh
+# token. When false, as by default, that removes only the refresh token,
+# so the client can retain E2EE keys and local state and reauthenticate on
+# the same device. When true, it also invalidates the access token and
+# deletes the device record; the next session uses a new device and
+# cannot recover E2EE history from local state alone, trading usability
+# for the [CWE-613](https://cwe.mitre.org/data/definitions/613.html)
+# guarantee. Tokens issued with zero TTL do not expire, and changing the
+# current TTL does not remove an already stored expiry.
+#
+# An expired token sent to `POST /_matrix/client/v3/refresh` is refused
+# with `M_UNKNOWN_TOKEN`. The error carries `soft_logout: true` only when
+# the device is kept, and a client reads that as permission to log in
+# again on the same device. The OAuth token endpoint answers
+# `400 invalid_grant` under either setting and sends no `soft_logout`
+# field.
 #
 # reloadable: yes
 #
@@ -1739,9 +1746,13 @@
 # enables it on its own; clients decide per room.
 #
 # Tips:
-# - `enabled_by_default_for_room_type` ignores `is_direct`: `invite`
-#   applies to every room created with a private preset, DM or not,
-#   including a non-public room created without a preset.
+# - `enabled_by_default_for_room_type` ignores `is_direct` and the join
+#   rule: `invite` applies to every room created with the `private_chat`
+#   or `trusted_private_chat` preset, DM or not. A client that sends no
+#   preset gets `private_chat` unless it asks to list the room in the
+#   public directory (`visibility` set to `public`). A client can also set
+#   a public join rule when it creates the room, so a room anyone can join
+#   may still be encrypted.
 # - `allow = false` also stops local users from sending encrypted messages
 #   in rooms that are already encrypted.
 #
@@ -3906,7 +3917,7 @@
 
 # Queries configured nameservers using only TCP instead of UDP, as some
 # container deployments require (see [DNS
-# troubleshooting](https://tuwunel.chat/troubleshooting.html#potential-dns-issues-when-using-docker)).
+# troubleshooting](https://tuwunel.chat/troubleshooting/dns.html#potential-dns-issues-when-using-docker)).
 #
 #query_over_tcp_only = false
 
@@ -5064,8 +5075,13 @@
 # during shutdown, with an extraordinarily low risk of desynchronizing clients.
 # Mode 0 (AbsoluteConsistency) disables all silent rollback. See
 # https://github.com/facebook/rocksdb/wiki/WAL-Recovery-Modes for mode details
-# and https://tuwunel.chat/troubleshooting.html#database-corruption for recovery
-# guidance.
+# and https://tuwunel.chat/troubleshooting/rocksdb.html#database-corruption for
+# recovery guidance.
+#
+# Modes 0 to 2 behave as described only when `paranoid_file_checks` is true,
+# and it is false by default. At the default, modes 0 to 2 skip a corrupted
+# record in the write-ahead log (WAL) and keep reading, as mode 3 does. The
+# skipped data can include nearby intact records.
 #
 #recovery_mode = 1
 
@@ -5097,8 +5113,8 @@
 # especially for errors containing SST after startup; if startup fails, try
 # recovery mode first. Back up the database directory before running repair.
 # Disable repair mode and restart the server after repair finishes. See
-# https://tuwunel.chat/troubleshooting.html#database-corruption for recovery
-# details.
+# https://tuwunel.chat/troubleshooting/rocksdb.html#database-corruption for
+# recovery details.
 #
 #repair = false
 
@@ -5304,15 +5320,27 @@
 #
 #default_power_level_content_override = { users_default = 50 }
 
-# Deactivates users who try to join banned rooms or forbidden room
-# aliases or server names.
+# Deactivates users who try to join banned rooms or rooms on forbidden
+# servers.
 #
-# This includes room aliases or IDs with forbidden server names and makes
-# the user leave all rooms; federation activity such as remote invites is
-# ignored. It can remove the need for admin intervention when banned
-# lists contain only toxic rooms or servers that no good-faith user would
-# try to join. The default is false because rooms may be banned for
-# non-moderation reasons and this performs full account deactivation.
+# A local user who is not an admin is deactivated when a join, invite or
+# knock request names a banned room or a room whose ID names a forbidden
+# server, directly or through an alias that resolves to it. The request is
+# refused as well. Deactivation makes the user leave all rooms. An alias
+# on a forbidden server cannot be resolved, so a join or knock through one
+# is refused without deactivating the user.
+#
+# A server is forbidden when `federation.forbidden_remote_server_names`
+# lists it or an active `federation.allowed_remote_server_names_experimental`
+# omits it. Federation activity such as remote invites does not trigger
+# deactivation, nor does an alias that only matches `forbidden_alias_names`,
+# an invite already refused by `rooms.invites.block_non_admin`, or a
+# membership event sent as room state.
+#
+# It can remove the need for admin intervention when banned lists contain
+# only toxic rooms or servers that no good-faith user would try to join.
+# The default is false because rooms may be banned for non-moderation
+# reasons and this performs full account deactivation.
 #
 # reloadable: yes
 #

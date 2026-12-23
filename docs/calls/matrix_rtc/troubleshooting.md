@@ -40,6 +40,12 @@ to it:
 
 ## Testing your setup
 
+How you test calls depends on what issues the call tokens. Use the first
+section below if lk-jwt-service does, and the second if Tuwunel does itself
+in [native mode](native.md).
+
+### With lk-jwt-service
+
 Test your configuration with the `testmatrix` utility
 [provided by spaetz](https://codeberg.org/spaetz/testmatrix). Install it
 with `pip install testmatrix`, which needs Python and pip.
@@ -56,13 +62,41 @@ testmatrix -u @your-user:yourdomain.com -t YOUR_TOKEN yourdomain.com
 
 The output tells you whether calls are properly set up.
 
-If all tests are successful, you will get credentials that can be used with
+If all tests are successful, you get credentials for
 the [LiveKit Connection Tester](https://livekit.com/webrtc/connection-test).
 Use it to test whether your LiveKit service can route calls.
 
-If any of these tests fail, further information can be found in the container
-logs. Run `docker compose logs --follow` in the directory where your
-`compose.yaml` is located.
+If any of these tests fail, read the container logs. Run
+`docker compose logs --follow` in the directory where your `compose.yaml`
+is located.
+
+### In native mode
+
+Use these checks when Tuwunel issues the call tokens itself
+([native mode](native.md)).
+
+`testmatrix` `0.2.4` tests only lk-jwt-service. It skips the `m.livekit`
+transport and any `livekit` entry without a `livekit_service_url`. On a
+server in native mode it reports that no LiveKit service is configured
+and prints no credentials, even when calls work. Its other checks, such as
+those of `.well-known`, still apply.
+
+If you
+[run both token services](native.md#running-both-token-services), its
+credentials come from lk-jwt-service. Run the checks below as well.
+
+1. Run the
+   [transport check](#clients-report-that-the-server-has-no-matrixrtc-transport)
+   and look for an `m.livekit` entry with your LiveKit `url` in
+   `transports`.
+2. Place a call between two accounts that have both joined the room, and
+   check that each can see and hear the other. Tuwunel gives a token only
+   to a user who has joined the call's Matrix room. If no call starts and
+   token requests get a `502` error, see
+   [Calls fail in native mode with a `502` error](#calls-fail-in-native-mode-with-a-502-error).
+3. If the call starts but no audio or video arrives, work through the
+   media path in
+   [Calls start, but nobody can hear or see anyone](#calls-start-but-nobody-can-hear-or-see-anyone).
 
 ## Calls connect for some clients but not others
 
@@ -86,13 +120,44 @@ Browsers differ in how aggressively they retry alternative candidates and
 in how they handle host candidates under mDNS obfuscation. So the same
 network can break one browser while another works.
 
-**Fix.** The reliable fix is to make local clients resolve the MatrixRTC
-subdomain to the LAN address, so they bypass the router for that traffic.
-Most routers expose this as a "local DNS override", "DNS rewrite", or
-"host override" setting. Alternatively, run a small local DNS resolver
-(dnsmasq, AdGuard Home, Pi-hole) on the network and point LAN clients at
-it. External clients continue to resolve the subdomain to the public IP
-via public DNS.
+**Fix.** Make local clients resolve the MatrixRTC subdomain to the LAN
+address, so they bypass the router for that traffic. Most routers expose
+this as a "local DNS override", "DNS rewrite", or "host override"
+setting. Alternatively, run a small local DNS resolver (dnsmasq, AdGuard
+Home, Pi-hole) on the network and point LAN clients at it. External
+clients continue to resolve the subdomain to the public IP via public DNS.
+
+**If calls connect on the LAN but carry no audio or video.** The DNS
+override changes where clients connect to LiveKit. It does not change the
+candidates LiveKit sends them for media, which still name the public IP.
+Have LiveKit also offer its LAN address. This works only when both of
+these hold:
+
+- LiveKit runs with host networking (`network_mode: "host"`, as in
+  [section 2.1](installation.md#21-create-docker-compose-containers) of
+  the installation guide). With port mappings instead, the local address
+  LiveKit would offer is the container's own, which other machines on
+  the LAN normally cannot reach.
+- LiveKit uses `use_external_ip: true` (options A and C under
+  [Tell LiveKit your public address](installation.md#tell-livekit-your-public-address)).
+  Do not use it with option B (`node_ip`): from LiveKit 1.13.6 on, it
+  keeps every address the server finds there, the Docker bridge
+  addresses included, which undoes what option B is for.
+
+If both hold and you run LiveKit 1.13.0 or later, add
+`advertise_internal_ip: true` to the `rtc` block of `livekit.yaml` (it is
+off by default), then restart LiveKit:
+
+```yaml
+rtc:
+  # ...
+  use_external_ip: true
+  advertise_internal_ip: true
+```
+
+LiveKit then keeps each local address as a candidate beside the public
+address it maps to, instead of replacing it. Its startup log line
+`using external IPs` shows the setting as `advertiseInternalIP`.
 
 ## Calls stop working after some hours
 
@@ -236,6 +301,26 @@ running). If it still uses the old address, wait: the cached answer
 expires within a day, and the first call after that may still use it once
 while the client refreshes.
 
+**Element Web in native mode.** An Element Web too old for
+[native mode](native.md) can fail every call with the same error, while
+the same account can call from app.element.io. The browser may request
+`/sfu/get` from the Element Web host itself. Element Web has its own
+built-in Element Call, so the Element Web version decides; the
+[client table](native.md) lists which releases can use native mode.
+Find the version in the "Help & About" section of Element Web's settings.
+A distribution package can be months behind the latest release.
+
+Update Element Web to `1.12.37` or later. Element Web `1.12.34` to
+`1.12.36` also work, with the `livekit` entry from
+[native mode step 2](native.md#set-up-native-mode). If you cannot update
+it, run lk-jwt-service beside native mode, as in
+[Running both token services](native.md#running-both-token-services).
+Element Web `1.12.27` and earlier use the first entry in `.well-known`,
+whatever it is, so put the lk-jwt-service entry first, as the
+[Cinny fix](#cinny-cannot-make-calls-on-a-server-in-native-mode)
+describes. Do not set a `livekit_service_url` that points to LiveKit:
+that field is only for lk-jwt-service.
+
 ## Docker bridge addresses advertised as candidates
 
 **Symptom.** Calls fail to connect, and the LiveKit container log shows
@@ -334,8 +419,10 @@ In native mode, when every caller is from another server, first
 check that `remote_publish_servers` lists their servers. Without that,
 Tuwunel's tokens let those callers receive but not send
 ([Users from other servers](native.md#users-from-other-servers)). Otherwise,
-run the tests in [Testing your setup](#testing-your-setup), including the
-LiveKit Connection Tester.
+with lk-jwt-service, run the tests in
+[Testing your setup](#with-lk-jwt-service), including the LiveKit
+Connection Tester. In native mode, `testmatrix` gives you no credentials
+for the Connection Tester, so go on to the fix below.
 
 **Fix.** Work through the media path:
 
@@ -420,9 +507,20 @@ the call's room, and that check failed.
 `io.element.msc4502` under `unstable_features`.
 
 **Fix.** For a `404`, upgrade Tuwunel to 2.1.0 or later. Until then, run
-lk-jwt-service in standalone mode: remove the settings and the volume that
-[step 4](appservice.md#set-up-application-service-mode) of the setup added,
-and recreate its container.
+lk-jwt-service `0.10.1` in standalone mode:
+
+1. Remove the settings and the volume that
+   [step 4](appservice.md#set-up-application-service-mode) of the setup
+   added.
+2. Set its image to `ghcr.io/element-hq/lk-jwt-service:0.10.1`.
+3. Set `LIVEKIT_FULL_ACCESS_HOMESERVERS` as in
+   [section 2.1](installation.md#21-create-docker-compose-containers) of
+   the installation guide.
+4. Recreate its container.
+
+Version `0.11.0` and later have no standalone mode and exit at startup
+without the application service settings.
+
 For a `403`, add the scope as in
 [step 2](appservice.md#set-up-application-service-mode) of the setup. If
 you registered with `!admin appservices register` on an earlier release,
@@ -532,11 +630,13 @@ nobody can decrypt a Cinny caller's audio or video.
 Then try a call between the same callers in an unencrypted room. If they
 hear each other there, this is the cause.
 
-**Fix.** Nothing on the server fixes this. Until a Cinny release does,
-callers can join calls in encrypted rooms from another client, such as
-Element. A call that does not need encryption can take place in a separate
-unencrypted room. You cannot turn encryption off in a room that has it on.
+**Fix.** Update Cinny to `5.0.3` or later. Nothing on the server fixes
+this.
 
-Cinny tracks this in
-[cinnyapp/cinny#3217](https://github.com/cinnyapp/cinny/issues/3217). Check
-there whether a newer Cinny release has fixed it.
+Callers who cannot update yet can join calls in encrypted rooms from
+another client, such as Element. A call that does not need encryption can
+take place in a separate unencrypted room. You cannot turn encryption off
+in a room that has it on.
+
+Cinny fixed this in `5.0.3`
+([cinnyapp/cinny#3217](https://github.com/cinnyapp/cinny/issues/3217)).

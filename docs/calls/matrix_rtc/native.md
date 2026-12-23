@@ -13,6 +13,9 @@ native mode.
 | Element Call `0.29` and later (from `0.29.0-rc.1`) | Uses the `m.livekit` transport Tuwunel advertises. |
 | Element Call `0.28.1` and `0.28.2`, and Element X `26.11.0` and later in its built-in Element Call | Needs the `livekit` entry from step 2 below. Element X `26.11` releases embed Element Call `0.28.2`. |
 | Element Call `0.28.0` and earlier, Element X before `26.11.0`, and the experimental native calls of Element X for iOS | Cannot use native mode. Element Call and older Element X releases need lk-jwt-service. |
+| Element Web `1.12.37` and later | Uses the `m.livekit` transport Tuwunel advertises. |
+| Element Web `1.12.34` to `1.12.36` | Needs the `livekit` entry from step 2 below. These releases embed Element Call `0.28.2`. |
+| Element Web `1.12.33` and earlier | Cannot use native mode. Needs lk-jwt-service. Element Web `1.12.27` and earlier also need its entry listed first in `.well-known`. See the Element Web part of [Element X fails every call with `OPEN_ID_ERROR`](troubleshooting.md#element-x-fails-every-call-with-open_id_error). |
 | Cinny `5.0.0` and later | Uses the `m.livekit` transport Tuwunel advertises. In encrypted rooms, nobody hears callers on Cinny `5.0.0` to `5.0.2`. See [Nobody can hear Cinny 5 callers in encrypted rooms](troubleshooting.md#nobody-can-hear-cinny-5-callers-in-encrypted-rooms). |
 | Cinny `4.12.8` and earlier | Cannot use native mode. Needs lk-jwt-service, listed first in `.well-known`. See [Cinny cannot make calls](troubleshooting.md#cinny-cannot-make-calls-on-a-server-in-native-mode). |
 
@@ -221,5 +224,14 @@ Tuwunel lists custom `rtc_transports` entries first, then its own
 native mode.
 
 `remote_publish_servers` applies only to tokens Tuwunel issues.
-lk-jwt-service decides for its own tokens, by its
-`LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS` setting.
+lk-jwt-service decides for its own tokens. On its own endpoints, these
+users send and every other caller only receives:
+
+- `0.10.x`: users of the servers in `LIVEKIT_FULL_ACCESS_HOMESERVERS`.
+- `0.11.0` and later: users of `LIVEKIT_HS_SERVER_NAME`.
+
+For token requests that other servers send over federation in
+[application service mode](appservice.md), the
+`LIVEKIT_REMOTE_CAN_PUBLISH_HOMESERVERS` setting decides. Versions
+`0.10.0` and `0.10.1` let every server's users send by default; `0.11.0`
+and later let none.
