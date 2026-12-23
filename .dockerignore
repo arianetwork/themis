@@ -10,6 +10,7 @@ docker/
 !docker/lib/*
 
 # IDE files
+.vs
 .vscode
 .idea
 *.iml
