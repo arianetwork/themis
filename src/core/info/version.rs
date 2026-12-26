@@ -12,6 +12,7 @@ static SEMANTIC: &str = env!("CARGO_PKG_VERSION");
 tuwunel_macros::git_commit! {}
 tuwunel_macros::git_semantic! {}
 
+static FULL_SEMANTIC: OnceLock<String> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 
@@ -64,9 +65,20 @@ fn detailed() -> String {
 }
 
 fn semantic() -> &'static str {
-	if !GIT_SEMANTIC.is_empty() {
-		GIT_SEMANTIC
-	} else {
-		SEMANTIC
-	}
+	FULL_SEMANTIC.get_or_init(|| {
+		let fork_ver = include_str!("../../../Cargo.toml")
+			.lines()
+			.find_map(|line| line.trim().strip_prefix("fork_version"))
+			.and_then(|rest| rest.trim().strip_prefix('='))
+			.map(|val| val.trim().trim_matches('"'))
+			.unwrap_or("0.0.0");
+
+		let upstream_ver = if !GIT_SEMANTIC.is_empty() {
+			GIT_SEMANTIC
+		} else {
+			SEMANTIC
+		};
+
+		format!("arianet-v{fork_ver}+tuwunel-v{upstream_ver}")
+	})
 }

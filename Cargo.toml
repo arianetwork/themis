@@ -38,6 +38,9 @@ version = "2.1.1"
 [workspace.metadata.crane]
 name = "tuwunel"
 
+[workspace.metadata.arianet]
+fork_version = "0.1.1"
+
 #
 # Dependencies
 #
