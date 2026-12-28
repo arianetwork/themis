@@ -77,7 +77,7 @@ pub(crate) async fn join_room_by_id_route(
 
 	join_task
 		.await
-		.map_err(|e| Error::Err(format!("Join background task panicked: {e}")))??;
+		.map_err(|e| Error::Err(format!("Join background task panicked: {e}").into()))??;
 
 	Ok(join_room_by_id::v3::Response { room_id: room_id.to_owned() })
 }
@@ -158,7 +158,7 @@ pub(crate) async fn join_room_by_id_or_alias_route(
 
 	join_task
 		.await
-		.map_err(|e| Error::Err(format!("Join background task panicked: {e}")))??;
+		.map_err(|e| Error::Err(format!("Join background task panicked: {e}").into()))??;
 
 	Ok(join_room_by_id_or_alias::v3::Response { room_id: room_id.clone() })
 }
