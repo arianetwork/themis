@@ -3,7 +3,7 @@ use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, RoomId,
 	api::client::membership::{join_room_by_id, join_room_by_id_or_alias},
 };
-use tuwunel_core::{Result, warn};
+use tuwunel_core::{Error, Result, warn};
 use tuwunel_service::membership::{Join, is_reserved_join_key};
 
 use super::banned_room_check;
@@ -36,35 +36,48 @@ pub(crate) async fn join_room_by_id_route(
 		.check_extra_content(sender_user, room_id, extra_content.as_ref())
 		.await?;
 
-	let mut errors = 0_usize;
-	while let Err(e) = services
-		.membership
-		.join(Join {
-			sender_user,
-			room_id,
-			orig_room_id: None,
-			reason: body.reason.clone(),
-			servers: &[],
-			is_appservice: body.appservice_info.is_some(),
-			extra_content: extra_content.clone(),
-		})
-		.await
-	{
-		errors = errors.saturating_add(1);
-		if services
-			.config
-			.rooms
-			.joins
-			.max_attempts_per_request
-			.le(&errors)
+	let services = services.clone();
+	let sender_user = sender_user.to_owned();
+	let room_id_owned = room_id.to_owned();
+	let reason = body.reason.clone();
+	let is_appservice = body.appservice_info.is_some();
+
+	let join_task = tokio::spawn(async move {
+		let mut errors = 0_usize;
+		while let Err(e) = services
+			.membership
+			.join(Join {
+				sender_user: &sender_user,
+				room_id: &room_id_owned,
+				orig_room_id: None,
+				reason: reason.clone(),
+				servers: &[],
+				is_appservice,
+				extra_content: extra_content.clone(),
+			})
+			.await
 		{
-			warn!(
-				"Several servers failed. Giving up for this request. Try again for different \
-				 server selection."
-			);
-			return Err(e);
+			errors = errors.saturating_add(1);
+			if services
+				.config
+				.rooms
+				.joins
+				.max_attempts_per_request
+				.le(&errors)
+			{
+				warn!(
+					"Several servers failed. Giving up for this request. Try again for \
+					 different server selection."
+				);
+				return Err(e);
+			}
 		}
-	}
+		Ok(())
+	});
+
+	join_task
+		.await
+		.map_err(|e| Error::Err(format!("Join background task panicked: {e}")))??;
 
 	Ok(join_room_by_id::v3::Response { room_id: room_id.to_owned() })
 }
@@ -102,35 +115,50 @@ pub(crate) async fn join_room_by_id_or_alias_route(
 		.check_extra_content(sender_user, &room_id, extra_content.as_ref())
 		.await?;
 
-	let mut errors = 0_usize;
-	while let Err(e) = services
-		.membership
-		.join(Join {
-			sender_user,
-			room_id: &room_id,
-			orig_room_id: Some(&body.room_id_or_alias),
-			reason: body.reason.clone(),
-			servers: &servers,
-			is_appservice: appservice_info.is_some(),
-			extra_content: extra_content.clone(),
-		})
-		.await
-	{
-		errors = errors.saturating_add(1);
-		if services
-			.config
-			.rooms
-			.joins
-			.max_attempts_per_request
-			.le(&errors)
+	let services = services.clone();
+	let sender_user = sender_user.to_owned();
+	let room_id_owned = room_id.clone();
+	let orig_room_id = body.room_id_or_alias.clone();
+	let reason = body.reason.clone();
+	let servers_owned = servers.clone();
+	let is_appservice = appservice_info.is_some();
+
+	let join_task = tokio::spawn(async move {
+		let mut errors = 0_usize;
+		while let Err(e) = services
+			.membership
+			.join(Join {
+				sender_user: &sender_user,
+				room_id: &room_id_owned,
+				orig_room_id: Some(&orig_room_id),
+				reason: reason.clone(),
+				servers: &servers_owned,
+				is_appservice,
+				extra_content: extra_content.clone(),
+			})
+			.await
 		{
-			warn!(
-				"Several servers failed. Giving up for this request. Try again for different \
-				 server selection."
-			);
-			return Err(e);
+			errors = errors.saturating_add(1);
+			if services
+				.config
+				.rooms
+				.joins
+				.max_attempts_per_request
+				.le(&errors)
+			{
+				warn!(
+					"Several servers failed. Giving up for this request. Try again for \
+					 different server selection."
+				);
+				return Err(e);
+			}
 		}
-	}
+		Ok(())
+	});
+
+	join_task
+		.await
+		.map_err(|e| Error::Err(format!("Join background task panicked: {e}")))??;
 
 	Ok(join_room_by_id_or_alias::v3::Response { room_id: room_id.clone() })
 }
