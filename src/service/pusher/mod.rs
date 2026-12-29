@@ -7,6 +7,7 @@ mod append;
 mod badge;
 mod counters;
 mod email;
+mod evaluate;
 mod notification;
 mod redact;
 mod request;
@@ -23,7 +24,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt, TryFutureExt};
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use ruma::{
 	DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt,
 	UserId,
@@ -31,26 +32,24 @@ use ruma::{
 		Pusher, PusherIds, PusherKind, WebPushPusherData,
 		set_pusher::v3::{PusherAction, PusherPostData},
 	},
-	events::{
-		AnySyncTimelineEvent, GlobalAccountDataEventType, push_rules::PushRulesEvent,
-		room::power_levels::RoomPowerLevels,
-	},
-	push::{Action, FlattenedJson, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Ruleset},
-	serde::Raw,
+	push::FlattenedJson,
 	uint,
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, to_value};
-use tracing::Level;
 use tuwunel_core::{
 	Err, Result, err, implement,
 	smallvec::SmallVec,
 	utils::{
 		BoolExt, MutexMap, MutexMapGuard,
 		future::{OptionFutureExt, TryExtExt},
-		result::{ErrLog, NotFound},
-		stream::{BroadbandExt, IterStream, ReadyExt, TryIgnore, WidebandExt, automatic_width},
+		result::NotFound,
+		stream::{
+			BroadbandExt, IterStream, ReadyExt, TryIgnore, TryReadyExt, WidebandExt,
+			automatic_width,
+		},
 	},
+	warn,
 };
 use tuwunel_database::{Database, Deserialized, Ignore, Interfix, Map, deserialize_from_slice};
 use tuwunel_matrix::Event;
@@ -61,6 +60,7 @@ pub use self::{
 	append::{Notified, Placed, Push, Pushed},
 	counters::Counters,
 	email::Outcome as EmailOutcome,
+	evaluate::Evaluate,
 	notification::Reset,
 	suppressed::{SuppressedPushes, SuppressedRooms},
 	webpush::Answer,
@@ -81,31 +81,9 @@ type RelatedEvents = BTreeMap<String, FlattenedJson>;
 /// notification class's entry, through [`Counters`].
 type CountMutex = MutexMap<(OwnedRoomId, OwnedUserId), ()>;
 
+type Candidates = SmallVec<[OwnedUserId; 1]>;
+
 type EvictionGuards = SmallVec<[MutexMapGuard<PusherKey, ()>; 2]>;
-
-/// The inputs for evaluating one user's push rules against one event.
-pub struct Evaluate<'a, 'b> {
-	/// The user whose rules are evaluated, and who is notified.
-	pub user: &'b UserId,
-
-	/// The user's ruleset, which outlives the borrowed actions returned.
-	pub ruleset: &'a Ruleset,
-
-	/// The room's power levels, without which some conditions never match.
-	pub power_levels: Option<&'b RoomPowerLevels>,
-
-	/// The event being evaluated, in the format the conditions flatten.
-	pub pdu: &'b Raw<AnySyncTimelineEvent>,
-
-	/// The room the event was sent to.
-	pub room_id: &'b RoomId,
-
-	/// The joined member count the room member count conditions compare.
-	pub room_joined_count: UInt,
-
-	/// The events it relates to, or `None` where they are not resolved at all.
-	pub related_events: Option<&'b Arc<RelatedEvents>>,
-}
 
 /// MSC3664 matches a reply as if it carried a relation of this type.
 const IN_REPLY_TO: &str = "m.in_reply_to";
@@ -232,6 +210,12 @@ impl crate::Service for Service {
 /// pushers of the same pushkey, app and kind before storing the new pusher,
 /// except for Web Push. Web Push waits until registration succeeds, including
 /// the attempt to push an activation token for an unacknowledged subscription.
+///
+/// # Errors
+///
+/// The registration is refused, a row cannot be read or written, or the
+/// activation push fails. A failed eviction can come after a Web Push pusher is
+/// stored, and posting the registration again completes it.
 #[implement(Service)]
 pub async fn set_pusher(
 	&self,
@@ -319,11 +303,12 @@ async fn set_pusher_post(
 		.then_async(async || {
 			let guard = self.registration_locks.lock(pushkey).await;
 
-			self.evict_pushkey(sender, pusher, None).await;
-
-			guard
+			self.evict_pushkey(sender, pusher, None)
+				.map_ok(|()| guard)
+				.await
 		})
-		.await;
+		.await
+		.transpose()?;
 
 	let token = self
 		.put_pusher(sender, sender_device, pushkey, &action)
@@ -344,7 +329,7 @@ async fn set_pusher_post(
 	}
 
 	if !data.append {
-		self.evict_pushkey(sender, pusher, token).await;
+		self.evict_pushkey(sender, pusher, token).await?;
 	}
 
 	Ok(token.is_some())
@@ -374,29 +359,46 @@ fn stored_action<'a>(action: &'a PusherAction, data: &PusherPostData) -> Cow<'a,
 /// app or kind is kept. Matching the kind keeps a
 /// registration of one kind from deleting an email pusher, whose address is
 /// checked against the account only for its own kind.
+///
+/// # Errors
+///
+/// The index, a candidate's row, or the sender's own Web Push row cannot be
+/// read. The index is read whole first, so a fault there deletes nothing. A
+/// later one is returned once every candidate is judged and every removal is
+/// finished: a removed pusher has left the index, so a retry would not find
+/// what an interrupted removal left.
 #[implement(Service)]
 #[tracing::instrument(
 	level = "debug",
 	skip_all,
 	fields(%sender),
 )]
-async fn evict_pushkey(&self, sender: &UserId, pusher: &Pusher, token: Option<&str>) {
+async fn evict_pushkey(&self, sender: &UserId, pusher: &Pusher, token: Option<&str>) -> Result {
 	let pushkey = pusher.ids.pushkey.as_str();
 	let prefix = (pushkey, Interfix);
 	let web_push = pusher.kind.web_push().is_some();
 
-	self.db
+	let candidates: Candidates = self
+		.db
 		.pushkeysender_pusher
 		.keys_prefix(&prefix)
-		.ignore_err()
-		.ready_filter_map(|(_, user): (Ignore, &UserId)| user.ne(sender).then(|| user.to_owned()))
-		.for_each_concurrent(automatic_width(), async |user| {
-			web_push
-				.then_async(|| self.evict_webpush_candidate(sender, &user, pusher, token))
-				.unwrap_or_else_async(|| self.evict_candidate(&user, pusher))
-				.await;
+		.ready_try_filter_map(|(_, user): (Ignore, &UserId)| {
+			Ok(user.ne(sender).then(|| user.to_owned()))
 		})
-		.await;
+		.try_collect()
+		.await?;
+
+	candidates
+		.iter()
+		.stream()
+		.broad_then(async |user| {
+			web_push
+				.then_async(|| self.evict_webpush_candidate(sender, user, pusher, token))
+				.unwrap_or_else_async(|| self.evict_candidate(user, pusher))
+				.await
+		})
+		.ready_fold(Ok(()), Result::and)
+		.await
 }
 
 /// Evicts a matching pusher only while the sender's registration is current.
@@ -410,17 +412,19 @@ async fn evict_webpush_candidate(
 	user: &UserId,
 	pusher: &Pusher,
 	token: Option<&str>,
-) {
+) -> Result {
 	let pushkey = pusher.ids.pushkey.as_str();
 	let keys = [sender, user].map(|owner| pusher_key(owner, pushkey));
 	let _guards: EvictionGuards = self.email_locks.lock_all(keys).await;
 
 	if self
 		.current_registration(sender, pusher, token)
-		.await
+		.await?
 	{
-		self.evict_locked(user, pusher).await;
+		self.evict_locked(user, pusher).await?;
 	}
+
+	Ok(())
 }
 
 /// Deletes another user's pusher of the pushkey if it is of the registration's
@@ -429,22 +433,38 @@ async fn evict_webpush_candidate(
 /// The row is read under the pusher's email lock, as `delete_pusher` deletes,
 /// so a registration stored meanwhile is judged as it now stands.
 #[implement(Service)]
-async fn evict_candidate(&self, user: &UserId, pusher: &Pusher) {
+async fn evict_candidate(&self, user: &UserId, pusher: &Pusher) -> Result {
 	let pushkey = pusher.ids.pushkey.as_str();
 	let _lock = self.email_lock(user, pushkey).await;
 
-	self.evict_locked(user, pusher).await;
+	self.evict_locked(user, pusher).await
 }
 
+/// Deletes a candidate's pusher if it matches, under the locks its callers
+/// hold.
+///
+/// A row that does not decode is kept: nothing is delivered through it, and
+/// failing here would block the registrant for another user's damaged row.
 #[implement(Service)]
-async fn evict_locked(&self, user: &UserId, pusher: &Pusher) {
+#[tracing::instrument(level = "trace", skip_all)]
+async fn evict_locked(&self, user: &UserId, pusher: &Pusher) -> Result {
 	let pushkey = pusher.ids.pushkey.as_str();
 
-	self.get_pusher(user, pushkey)
+	self.db
+		.senderkey_pusher
+		.qry(&(user, pushkey))
 		.await
-		.is_ok_and(|other| same_app_and_kind(&other, pusher))
+		.present()?
+		.and_then(|row| {
+			decode_pusher(&row)
+				.inspect_err(|e| warn!(%user, %pushkey, %e, "Keeping an unreadable pusher"))
+				.ok()
+		})
+		.is_some_and(|other| same_app_and_kind(&other, pusher))
 		.then_async(|| self.remove_pusher(user, pushkey))
 		.await;
+
+	Ok(())
 }
 
 fn same_app_and_kind(other: &Pusher, pusher: &Pusher) -> bool {
@@ -735,20 +755,6 @@ pub fn get_pushkeys<'a>(&'a self, sender: &'a UserId) -> impl Stream<Item = &str
 		.map(|(_, pushkey): (Ignore, &str)| pushkey)
 }
 
-/// The push ruleset a user's notifications are evaluated against.
-///
-/// A user without stored rules gets the server default ruleset.
-#[implement(Service)]
-#[tracing::instrument(skip(self), level = "debug")]
-pub async fn ruleset(&self, user_id: &UserId) -> Ruleset {
-	self.services
-		.account_data
-		.get_global(user_id, GlobalAccountDataEventType::PushRules)
-		.await
-		.log_err(Level::TRACE)
-		.map_or_else(|_| Ruleset::server_default(user_id), |ev: PushRulesEvent| ev.content.global)
-}
-
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn get_notifications<'a>(
@@ -767,54 +773,6 @@ pub fn get_notifications<'a>(
 		.map(|item: ((&UserId, u64), _)| (item.0, item.1))
 		.ready_take_while(move |((user_id, _count), _)| sender == *user_id)
 		.map(|((_, count), notified)| (count, notified))
-}
-
-#[implement(Service)]
-#[tracing::instrument(level = "debug", skip_all)]
-pub async fn get_actions<'a>(
-	&self,
-	Evaluate {
-		user,
-		ruleset,
-		power_levels,
-		pdu,
-		room_id,
-		related_events,
-		room_joined_count,
-	}: Evaluate<'a, '_>,
-) -> &'a [Action] {
-	let user_display_name = self
-		.services
-		.profile
-		.displayname(user)
-		.unwrap_or_else(|_| user.localpart().to_owned())
-		.await;
-
-	let power_levels = power_levels.map(|power_levels| PushConditionPowerLevelsCtx {
-		users: power_levels.users.clone(),
-		users_default: power_levels.users_default,
-		notifications: power_levels.notifications.clone(),
-		rules: power_levels.rules.clone(),
-	});
-
-	let ctx = PushConditionRoomCtx::new(
-		room_id.to_owned(),
-		room_joined_count,
-		user.to_owned(),
-		user_display_name,
-	);
-
-	let ctx = match related_events {
-		| Some(related_events) => ctx.with_related_events(related_events.clone()),
-		| None => ctx,
-	};
-
-	let ctx = match power_levels {
-		| Some(pl) => ctx.with_power_levels(pl),
-		| None => ctx,
-	};
-
-	ruleset.get_actions(pdu, &ctx).await
 }
 
 /// Reads a room's joined member count, as push rule conditions compare it.

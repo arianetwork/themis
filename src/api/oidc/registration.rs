@@ -1,12 +1,25 @@
-use axum::{Json, body::Body, extract::State, response::IntoResponse};
+use axum::{
+	Json,
+	body::Body,
+	extract::{State, rejection::JsonRejection},
+	response::IntoResponse,
+};
 use http::{HeaderMap, Response, StatusCode, header::AUTHORIZATION};
+use ruma::api::error::ErrorKind;
 use serde_json::json;
-use tuwunel_core::{Err, Result, info, utils::url::is_loopback};
+use tuwunel_core::{Err, Result, debug_warn, info, utils::url::is_loopback};
 use tuwunel_service::oauth::server::{DEVICE_CODE_GRANT, DcrRequest};
 use url::Url;
 
 use super::oauth_error;
 use crate::ClientIp;
+
+/// What a client is told of a body that is no metadata.
+///
+/// RFC 7591 allows only ASCII here, and the parser's own words can quote the
+/// body.
+const UNREADABLE: &str = "The body must be a JSON object of client metadata with members of the \
+                          right types, sent as application/json";
 
 /// RFC 7591 §3.2.2 client-registration error response.
 #[derive(Debug)]
@@ -30,7 +43,7 @@ pub(crate) async fn registration_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	headers: HeaderMap,
-	Json(body): Json<DcrRequest>,
+	body: Result<Json<DcrRequest>, JsonRejection>,
 ) -> Result<Response<Body>> {
 	let oidc = services.oauth.get_server()?;
 	services.oauth.check_rate_limit(client)?;
@@ -57,6 +70,15 @@ pub(crate) async fn registration_route(
 		}
 	}
 
+	let Json(body) = match body {
+		| Ok(body) => body,
+		| Err(rejection) => {
+			debug_warn!(%rejection, "Refused a client registration that could not be read.");
+
+			return Ok(DcrError::Metadata(UNREADABLE).into_response());
+		},
+	};
+
 	let require_client_uri = config
 		.authentication
 		.oidc
@@ -73,12 +95,21 @@ pub(crate) async fn registration_route(
 		.oidc
 		.registration_admits(&body.redirect_uris)
 	{
-		return Err!(Request(Forbidden(
-			"A redirect_uri host or scheme is not in the registration allowlist"
-		)));
+		let refused = DcrError::RedirectUri(
+			"A redirect_uri host or scheme is not in the registration allowlist",
+		);
+
+		return Ok(refused.into_response());
 	}
 
-	let reg = oidc.register_client(body).await?;
+	let reg = match oidc.register_client(body).await {
+		| Err(error) if error.kind() == ErrorKind::TooLarge => {
+			let refused = DcrError::Metadata("The client metadata exceeds the size limit");
+
+			return Ok(refused.into_response());
+		},
+		| reg => reg?,
+	};
 
 	info!(
 		"OIDC client registered: {} ({})",
@@ -169,7 +200,7 @@ fn validate_client_metadata(body: &DcrRequest, require_client_uri: bool) -> Resu
 	Ok(())
 }
 
-fn parse_https(uri: &str) -> Option<Url> {
+pub(super) fn parse_https(uri: &str) -> Option<Url> {
 	let url = Url::parse(uri).ok()?;
 	let clean = url.scheme() == "https"
 		&& url.host().is_some()
@@ -201,8 +232,8 @@ fn validate_redirect_uri(uri: &str, native: bool, base: Option<&str>) -> Result<
 		| "https" => validate_web_redirect(&url, base),
 		// RFC 8252 §7.3: native loopback http with no registered port.
 		| "http" if native && is_loopback(&url) && url.port().is_none() => Ok(()),
-		// RFC 8252 §7.1: native private-use scheme, reverse-DNS, no authority.
-		| scheme if native && url.host().is_none() && is_reverse_dns(scheme, base) => Ok(()),
+		// RFC 8252 §7.1: a private-use scheme is reverse-DNS, without even an empty authority.
+		| scheme if native && !url.has_authority() && is_reverse_dns(scheme, base) => Ok(()),
 		| _ => Err(DcrError::RedirectUri(
 			"redirect_uri scheme is not permitted for this application_type",
 		)),
@@ -332,8 +363,20 @@ mod tests {
 		let ported = native(request(Some("https://example.com"), &["http://127.0.0.1:8080/cb"]));
 		assert!(matches!(validate_client_metadata(&ported, true), Err(DcrError::RedirectUri(_))));
 
-		let private = native(request(Some("https://example.com"), &["com.example.app:/cb"]));
-		validate_client_metadata(&private, true).unwrap();
+		for redirect_uri in ["com.example.app:/cb", "com.example.app:cb", "com.example.app:/"] {
+			let private = native(request(Some("https://example.com"), &[redirect_uri]));
+
+			validate_client_metadata(&private, true).unwrap();
+		}
+
+		for redirect_uri in ["com.example.app:///cb", "com.example.app://cb"] {
+			let authority = native(request(Some("https://example.com"), &[redirect_uri]));
+
+			assert!(matches!(
+				validate_client_metadata(&authority, true),
+				Err(DcrError::RedirectUri(_))
+			));
+		}
 
 		for (client_uri, redirect_uri) in [
 			("https://javascript", "javascript:alert(1)"),
@@ -342,6 +385,7 @@ mod tests {
 			("https://myapp", "myapp:/cb"),
 		] {
 			let dotless = native(request(Some(client_uri), &[redirect_uri]));
+
 			assert!(matches!(
 				validate_client_metadata(&dotless, true),
 				Err(DcrError::RedirectUri(_))

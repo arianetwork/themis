@@ -5,20 +5,25 @@
 //! The cases cover legacy and timestamped rows, class selection, grace tiers,
 //! delay curves, deadlines, and saturation.
 
+mod lookup;
+mod streak;
+
 use std::{
 	io::{Error as IoError, ErrorKind::Interrupted},
+	net::{TcpListener, UdpSocket},
 	sync::{Arc, atomic::Ordering},
 	time::{Duration, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use futures::StreamExt;
-use http::StatusCode;
+use http::{Response, StatusCode};
 use reqwest::{Request, Url};
 use ruma::{
 	OwnedEventId, OwnedServerName, ServerName,
 	api::{
-		error::ErrorBody,
+		EndpointError,
+		error::{Error as RumaError, ErrorBody},
 		federation::{
 			discovery::get_server_version::v1::Request as VersionRequest,
 			event::get_event::v1::Request as EventRequest,
@@ -26,6 +31,7 @@ use ruma::{
 	},
 };
 use serde_json::Value;
+use tokio::time::timeout;
 use tuwunel_core::{
 	Error, Result,
 	config::Figment,
@@ -553,6 +559,64 @@ async fn failed_request_records_peer_status() -> Result {
 	Ok(())
 }
 
+/// A request that runs out of time forgets the route and records a failure.
+///
+/// Its server accepts the connection and never answers. A server that moved is
+/// then found by the next request.
+#[tokio::test]
+async fn a_bounded_request_gives_up_and_forgets_the_route() -> Result {
+	let config = Figment::new().merge(("network.http.ip_range_denylist", Vec::<String>::new()));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	let listener = TcpListener::bind(("127.0.0.1", 0))?;
+	let silent: OwnedServerName = listener.local_addr()?.to_string().try_into()?;
+	let resolver = &fixture.services.resolver;
+
+	resolver.get_actual_dest(&silent).await?;
+	assert!(resolver.cache.has_destination(&silent).await, "the route is cached");
+
+	assert_gives_up(&fixture, &silent).await;
+	assert!(!resolver.cache.has_destination(&silent).await, "the route outlived the request");
+
+	Ok(())
+}
+
+async fn assert_gives_up(fixture: &Fixture, dest: &ServerName) {
+	const LIMIT: Duration = Duration::from_millis(200);
+	const PATIENCE: Duration = Duration::from_secs(5);
+
+	let federation = &fixture.services.federation;
+	let request = federation.execute_within(dest, VersionRequest {}, LIMIT);
+	let error = timeout(PATIENCE, request)
+		.await
+		.expect("the request ends near its limit")
+		.expect_err("nothing answers");
+
+	let message = error.to_string();
+
+	assert!(message.contains("did not answer within 200ms"), "{message}");
+	assert!(federation.peer_has_failures(dest).await, "no failure was recorded");
+}
+
+/// The limit covers finding the server, not only asking it.
+///
+/// The name server never answers, so the request never gets as far as sending.
+#[tokio::test]
+async fn the_bound_covers_discovery() -> Result {
+	let nameserver = UdpSocket::bind(("127.0.0.1", 0))?;
+	let address = nameserver.local_addr()?.to_string();
+	let config = Figment::new().merge(("network.dns.servers", [address]));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	assert_gives_up(&fixture, "remote.example".try_into()?).await;
+
+	Ok(())
+}
+
 #[tokio::test]
 async fn configured_proxy_keeps_literal_destination_policy() -> Result {
 	let proxy = serde_json::json!({
@@ -647,6 +711,42 @@ fn content_4xx_notjson_is_transient() {
 
 		assert!(matches!(verdict, Some(Classification::Transient)), "{status} not transient");
 	}
+}
+
+/// What a peer says about its own media is an answer, though its status is 5xx.
+///
+/// The same status without such a code still counts against the peer, and no
+/// code excuses a rate limit or a peer that is gone.
+#[test]
+fn a_media_answer_is_not_a_peer_failure() {
+	for (status, errcode) in [
+		(StatusCode::GATEWAY_TIMEOUT, "M_NOT_YET_UPLOADED"),
+		(StatusCode::BAD_GATEWAY, "M_TOO_LARGE"),
+	] {
+		let answer = classify_error(&federation_errcode(status, errcode));
+		let failure = classify_error(&federation_errcode(status, "M_UNKNOWN"));
+
+		assert!(answer.is_none(), "{errcode}");
+		assert!(matches!(failure, Some(Classification::Transient)), "{status}");
+	}
+
+	let limited = federation_errcode(StatusCode::TOO_MANY_REQUESTS, "M_TOO_LARGE");
+	let gone = federation_errcode(StatusCode::GONE, "M_TOO_LARGE");
+
+	assert!(matches!(classify_error(&limited), Some(Classification::Transient)));
+	assert!(matches!(classify_error(&gone), Some(Classification::Permanent)));
+	assert!(classify_error(&err!(ResponseTooLarge("too large"))).is_none());
+}
+
+fn federation_errcode(status: StatusCode, errcode: &str) -> Error {
+	let server = OwnedServerName::try_from("remote.example").expect("valid server name");
+	let body = format!(r#"{{"errcode": "{errcode}", "error": "About the media."}}"#);
+	let response = Response::builder()
+		.status(status)
+		.body(body.as_bytes())
+		.expect("test response builds");
+
+	Error::Federation(server, RumaError::from_http_response(response))
 }
 
 #[test]
@@ -821,25 +921,26 @@ fn delay_secs_selects_the_tier() {
 #[test]
 fn fold_streak_tracks_anchor_and_oldest() {
 	let window_secs = 180;
+	let grace_secs = 15;
 
 	// A legacy one-byte row carries no instant; the anchor falls back to the
 	// bucket start.
 	let legacy = [u8::from(Classification::Transient)];
-	let first = fold_streak(window_secs, None, 10, &legacy);
+	let first = fold_streak(window_secs, grace_secs, None, 10, &legacy);
 
 	assert_eq!(first.anchor_secs, 10 * window_secs);
 	assert_eq!(first.oldest_bucket, 10);
 	assert_eq!(first.latest_bucket, 10);
 	assert!(matches!(first.class, Classification::Transient));
 
-	// A newer nine-byte row overrides the class and anchor, but the oldest
+	// A nine-byte row soon after overrides the class and anchor, but the oldest
 	// bucket sticks.
-	let secs: u64 = 1_700_000_000;
+	let secs: u64 = 12 * window_secs + 5;
 	let mut newer = [0_u8; 9];
 	newer[0] = u8::from(Classification::Permanent);
 	newer[1..].copy_from_slice(&secs.to_be_bytes());
 
-	let second = fold_streak(window_secs, Some(first), 12, &newer);
+	let second = fold_streak(window_secs, grace_secs, Some(first), 12, &newer);
 
 	assert_eq!(second.anchor_secs, secs);
 	assert_eq!(second.oldest_bucket, 10);
@@ -880,20 +981,20 @@ fn a_retry_deadline_rides_a_row_of_its_own() {
 	assert_eq!(retry_until_secs(&failure), None);
 
 	// Keyed past its deadline, a deadline row adds its deadline and nothing else.
-	let failed = fold_streak(180, None, 10, &failure);
-	let bounded = fold_streak(180, Some(failed), 20, &deadline);
+	let failed = fold_streak(180, 15, None, 10, &failure);
+	let bounded = fold_streak(180, 15, Some(failed), 20, &deadline);
 
 	assert_eq!(bounded.retry_until, Some(secs + 600));
-	assert_eq!((bounded.oldest_bucket, bounded.latest_bucket), (10, 10));
+	assert_eq!((bounded.oldest_bucket, bounded.latest_bucket), (secs / 180, secs / 180));
 	assert_eq!(bounded.anchor_secs, secs + 5);
 	assert!(matches!(bounded.class, Classification::Permanent));
 
 	// Folded first, it neither starts the failure streak nor anchors it.
-	let alone = fold_streak(180, None, 5, &deadline);
-	let after = fold_streak(180, Some(alone), 10, &failure);
+	let alone = fold_streak(180, 15, None, 5, &deadline);
+	let after = fold_streak(180, 15, Some(alone), 10, &failure);
 
 	assert_eq!((alone.oldest_bucket, alone.anchor_secs), (secs / 180, secs));
-	assert_eq!((after.oldest_bucket, after.latest_bucket), (10, 10));
+	assert_eq!((after.oldest_bucket, after.latest_bucket), (secs / 180, secs / 180));
 	assert_eq!(after.retry_until, Some(secs + 600));
 }
 

@@ -7,7 +7,7 @@
 mod binding;
 mod canonical;
 mod pending;
-mod ratelimit;
+pub(crate) mod ratelimit;
 
 use std::{
 	collections::HashMap,
@@ -18,19 +18,24 @@ use std::{
 
 use ruma::{MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, thirdparty::Medium};
 use serde::{Deserialize, Serialize};
-use tuwunel_core::{Result, config::IpSource, smallstr::SmallString, utils::MutexMap};
+use tuwunel_core::{
+	Result,
+	config::IpSource,
+	smallstr::SmallString,
+	utils::{MutexMap, hash::sha256::Digest},
+};
 use tuwunel_database::{Database, Map};
 
 /// Public helpers and result types exposed by the threepid service.
 ///
 /// Email canonicalization produces storage keys, while pending outcomes tell
-/// callers whether a verification message must be sent.
-/// Both APIs preserve the service's canonical addressing rules.
-pub use self::{canonical::canonicalize_email, pending::PendingOutcome};
+/// callers whether a verification message must be sent. [`is_third_party`]
+/// tells an address or a phone number from a user ID.
+pub use self::{binding::is_third_party, canonical::canonicalize_email, pending::PendingOutcome};
 
 /// Token-bucket table keyed on a throttle axis: last-refill instant and
 /// remaining tokens per key.
-type Ratelimiter<K> = Mutex<HashMap<K, (Instant, f64)>>;
+pub(crate) type Ratelimiter<K> = Mutex<HashMap<K, (Instant, f64)>>;
 
 /// Stack-string key for the per-address throttle bucket; the modal email
 /// canonical address fits inline.
@@ -43,11 +48,16 @@ type EmailKey = SmallString<[u8; 48]>;
 /// canonical email address.
 pub struct Service {
 	db: Data,
+
+	/// Held over a session's send, which `pending_mutex` is not, so the session
+	/// can still be read and validated meanwhile.
+	send_mutex: MutexMap<Digest, ()>,
+
 	pending_mutex: MutexMap<String, ()>,
 	claim_mutex: MutexMap<UiaaKey, ()>,
 
-	/// One entry per address in a `bind_unclaimed` call; MAS provisioning, the
-	/// admin API and `del_binding` write bindings without it.
+	/// One entry per address whose binding is being written; every writer holds
+	/// it from its ownership lookup to its write.
 	binding_mutex: MutexMap<EmailKey, ()>,
 
 	ip_ratelimiter: Ratelimiter<IpAddr>,
@@ -100,6 +110,9 @@ pub struct Association {
 
 	/// Address exactly as stored by the verification session.
 	pub address: String,
+
+	/// When the address was validated.
+	pub validated_at: MilliSecondsSinceUnixEpoch,
 }
 
 impl crate::Service for Service {
@@ -114,6 +127,7 @@ impl crate::Service for Service {
 				threepidsid_pending: args.db["threepidsid_pending"].clone(),
 				userdevicesessionid_threepid: args.db["userdevicesessionid_threepid"].clone(),
 			},
+			send_mutex: MutexMap::new(),
 			pending_mutex: MutexMap::new(),
 			claim_mutex: MutexMap::new(),
 			binding_mutex: MutexMap::new(),

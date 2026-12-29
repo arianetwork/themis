@@ -8,7 +8,9 @@ use std::{
 };
 
 use tuwunel_core::{
-	Config, Result, debug, debug_info, debug_warn, error,
+	Config, Result,
+	config::StorageProvider,
+	debug, debug_info, debug_warn, error,
 	error::inspect_debug_log,
 	info,
 	utils::{ReadyExt, stream::TryIgnore},
@@ -16,19 +18,26 @@ use tuwunel_core::{
 };
 use tuwunel_database::{Database, Map};
 
+use super::Service;
 use crate::{Services, integrity::media_files::listing};
 
 struct MediaStorage<'a> {
 	database: &'a Arc<Database>,
 	mediaid_file: &'a Arc<Map>,
 	mediaid_user: &'a Arc<Map>,
+
+	/// Whether a row without a file is removed.
+	prune: bool,
 }
 
 /// Migrates a media directory from legacy base64 file names to sha2 file names.
 ///
-/// All errors are fatal. The caller stamps the database only once this
-/// succeeds, so a pass that fails runs again on the next boot.
-pub(crate) async fn migrate_sha256_media(services: &Services) -> Result {
+/// Returns whether the pass finished. It waits, renaming nothing, while none of
+/// the recorded files is found, since their volume may not be mounted yet. All
+/// errors are fatal. The caller stamps the database only once this finishes, so
+/// a pass that fails or waits runs again on the next boot.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn migrate_sha256_media(services: &Services) -> Result<bool> {
 	let db = &services.db;
 	let config = &services.server.config;
 
@@ -48,8 +57,28 @@ pub(crate) async fn migrate_sha256_media(services: &Services) -> Result {
 		})
 		.await;
 
+	let found = changes
+		.iter()
+		.any(|(old_path, path)| path.exists() || old_path.exists());
+
+	if !found && !changes.is_empty() {
+		warn!(
+			dir = ?services.media.get_media_dir(),
+			rows = changes.len(),
+			"None of the recorded media files was found, so none was renamed. The next start \
+			 tries again."
+		);
+
+		return Ok(false);
+	}
+
 	// move the file to the new location
 	for (old_path, path) in changes {
+		// A link an earlier run left; renaming it would replace the file it names.
+		if old_path.is_symlink() && path.exists() {
+			continue;
+		}
+
 		if old_path.exists() {
 			tokio::fs::rename(&old_path, &path).await?;
 			if config.media.compat_file_link {
@@ -59,13 +88,16 @@ pub(crate) async fn migrate_sha256_media(services: &Services) -> Result {
 	}
 
 	info!("Finished applying sha256_media");
-	Ok(())
+	Ok(true)
 }
 
-/// Check is run on startup for prior-migrated media directories. This handles:
+/// Check is run on startup for prior-migrated media directories.
+///
+/// This handles:
 /// - Going back and forth to non-sha256 legacy binaries (e.g. upstream).
 /// - Deletion of artifacts in the media directory which will then fall out of
-///   sync with the database.
+///   sync with the database, while that directory accounts for the media.
+#[tracing::instrument(level = "debug", skip_all)]
 pub(crate) async fn checkup_sha256_media(services: &Services) -> Result {
 	use crate::media::encode_key;
 
@@ -75,18 +107,24 @@ pub(crate) async fn checkup_sha256_media(services: &Services) -> Result {
 	let config = &services.server.config;
 	let mediaid_file = &db["mediaid_file"];
 	let mediaid_user = &db["mediaid_user"];
-	let storage = MediaStorage { database: db, mediaid_file, mediaid_user };
 	let timer = Instant::now();
 
 	let dir = media.get_media_dir();
 	let files: HashSet<OsString> = listing(&dir)
+		.and_then(Iterator::collect)
 		.inspect_err(inspect_debug_log)
-		.into_iter()
-		.flatten()
-		.filter_map(Result::ok)
-		.collect();
+		.unwrap_or_default();
 
-	for key in media.db.get_all_media_keys().await {
+	let keys = media.db.get_all_media_keys().await;
+	let prune = config.media.prune_missing && accounts_for_media(media, &dir, &files, &keys);
+	let storage = MediaStorage {
+		database: db,
+		mediaid_file,
+		mediaid_user,
+		prune,
+	};
+
+	for key in keys {
 		let new_path = media.get_media_path_sha256(&key).into_os_string();
 		let old_path = media.get_media_path_b64(&key).into_os_string();
 		if let Err(e) =
@@ -107,6 +145,54 @@ pub(crate) async fn checkup_sha256_media(services: &Services) -> Result {
 	Ok(())
 }
 
+/// Whether a file missing from the media directory is missing altogether.
+///
+/// It may not be while media is also read from elsewhere, or when the directory
+/// holds none of the recorded files, as when its volume is not mounted. Either
+/// is logged.
+fn accounts_for_media(
+	media: &Service,
+	dir: &Path,
+	files: &HashSet<OsString>,
+	keys: &[Vec<u8>],
+) -> bool {
+	let elsewhere = media
+		.storage_providers()
+		.any(|provider| match &provider.config {
+			| StorageProvider::local(local) => Path::new(&local.base_path) != dir,
+			| _ => true,
+		});
+
+	if elsewhere {
+		warn!(
+			?dir,
+			"Not removing the records of missing media: media is also read from outside this \
+			 directory."
+		);
+
+		return false;
+	}
+
+	let recorded = |key: &[u8]| {
+		files.contains(media.get_media_path_sha256(key).as_os_str())
+			|| files.contains(media.get_media_path_b64(key).as_os_str())
+	};
+
+	if !keys.is_empty() && !keys.iter().map(Vec::as_slice).any(recorded) {
+		warn!(
+			?dir,
+			rows = keys.len(),
+			"Not removing the records of missing media: none of the recorded files is in this \
+			 directory, so its volume may not be mounted. Files stored from now on land in this \
+			 directory, and the next start would then remove every other record."
+		);
+
+		return false;
+	}
+
+	true
+}
+
 async fn handle_media_check(
 	storage: &MediaStorage<'_>,
 	config: &Config,
@@ -125,7 +211,7 @@ async fn handle_media_check(
 			.is_ok_and(|md| md.is_symlink())
 	};
 
-	if config.media.prune_missing && !old_exists && !new_exists {
+	if storage.prune && !old_exists && !new_exists {
 		error!(
 			media_id = ?encode_key(key), ?new_path, ?old_path,
 			"Media is missing at all paths. Removing from database..."
@@ -147,15 +233,10 @@ async fn handle_media_check(
 		symlink_file(&new_path, &old_path).await?;
 	}
 
-	if config.media.compat_file_link && !new_exists && old_exists {
+	if config.media.compat_file_link && !new_exists && old_exists && !old_is_symlink().await {
 		debug_warn!(
 			media_id = ?encode_key(key), ?new_path, ?old_path,
 			"Legacy media found without sha256 migration. Fixing..."
-		);
-
-		debug_assert!(
-			old_is_symlink().await,
-			"Legacy media not expected to be a symlink without an existing sha256 migration."
 		);
 
 		tokio::fs::rename(&old_path, &new_path).await?;

@@ -13,7 +13,11 @@ use tuwunel_core::{
 		api::{
 			error::ErrorKind,
 			federation::{
-				membership::{RawStrippedState, create_invite::v2::Request as InviteRequest},
+				membership::{
+					RawStrippedState, create_invite::v2::Request as InviteRequest,
+					prepare_join_event::v1::Request as MakeJoinRequest,
+					prepare_leave_event::v1::Request as MakeLeaveRequest,
+				},
 				transactions::send_transaction_message::v1::Request as TransactionRequest,
 			},
 		},
@@ -65,6 +69,15 @@ mod sign;
 
 #[path = "fixture/sign_pdu.rs"]
 mod sign_pdu;
+
+#[path = "federation/transaction_items.rs"]
+mod transaction_items;
+
+#[path = "fixture/overlap.rs"]
+mod overlap;
+
+#[path = "fixture/wait.rs"]
+mod wait;
 
 const JOIN_REFUSAL: &str = "You are banned from the room.";
 const KNOCK_REFUSAL: &str = "You cannot knock on a room you are banned from.";
@@ -119,7 +132,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	rescissions_follow_the_invite(&accounts, true).await?;
 	rescissions_follow_the_invite(&accounts, false).await?;
 	malformed_and_legacy_invite_tails(&accounts).await?;
-	unservable_create_refuses_the_invite(&accounts).await
+	unservable_create_refuses_the_invite(&accounts).await?;
+	only_a_leave_goes_through_a_left_room(&accounts).await
 }
 
 /// An old join replayed into a left room writes nothing.
@@ -462,7 +476,9 @@ async fn malformed_and_legacy_invite_tails(accounts: &Accounts<'_>) -> Result {
 #[tracing::instrument(level = "debug", skip_all)]
 async fn unservable_create_refuses_the_invite(accounts: &Accounts<'_>) -> Result {
 	let &Accounts { services, owner_id, member_id, .. } = accounts;
-	let room = accounts.room().await?;
+	let version = RoomVersionId::V12;
+	let options = json!({ "preset": "public_chat", "room_version": version });
+	let room = accounts.room_with(&options).await?;
 	let membership = async || {
 		services
 			.state_cache
@@ -480,13 +496,13 @@ async fn unservable_create_refuses_the_invite(accounts: &Accounts<'_>) -> Result
 		json!({
 			"type": "m.room.create",
 			"state_key": "",
-			"content": {"room_version": "12"},
+			"content": {"room_version": version},
 		}),
 		json!({
 			"type": "m.room.create",
 			"state_key": "",
 			"sender": "alice",
-			"content": {"room_version": "12"},
+			"content": {"room_version": version},
 		}),
 	];
 
@@ -504,7 +520,7 @@ async fn unservable_create_refuses_the_invite(accounts: &Accounts<'_>) -> Result
 		"type": "m.room.create",
 		"state_key": "",
 		"sender": owner_id,
-		"content": {"room_version": "12"},
+		"content": {"room_version": version},
 	});
 
 	let (status, body) = accounts
@@ -587,12 +603,54 @@ fn sign_rescission(
 	Ok((id, event))
 }
 
-#[implement(Accounts, params = "<'_>")]
-async fn room(&self) -> Result<OwnedRoomId> {
-	let room_id = self
-		.owner
+/// A room this server left gives no join template, while a leave still passes.
+///
+/// The join would build on the room as it was when this server left, and the
+/// joining server can ask another. An invited user's decline has to get through,
+/// since their server may know no other.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn only_a_leave_goes_through_a_left_room(accounts: &Accounts<'_>) -> Result {
+	let Accounts { services, base, owner, member_id, .. } = accounts;
+	let member_id: &UserId = member_id;
+	let room_id = owner
 		.create_room(&json!({ "preset": "public_chat" }))
 		.await?;
+
+	let ver = vec![services.state.get_room_version(&room_id).await?];
+	let mut join = MakeJoinRequest::new(room_id.clone(), member_id.to_owned()); // non_exhaustive
+
+	join.ver = ver;
+
+	let resident = send(services, base, join.clone()).await?;
+
+	owner
+		.act_on(&room_id, "invite", member_id)
+		.await?;
+
+	accounts.abandon(&room_id).await?;
+
+	let left = send(services, base, join).await?;
+	let leave = MakeLeaveRequest::new(room_id, member_id.to_owned());
+	let decline = send(services, base, leave).await?;
+
+	assert_eq!(resident.0, 200, "{}", resident.1);
+	assert_eq!(left.0, 404, "{}", left.1);
+	assert!(left.1.contains("M_NOT_FOUND"), "{}", left.1);
+	assert_eq!(decline.0, 200, "{}", decline.1);
+
+	Ok(())
+}
+
+#[implement(Accounts, params = "<'_>")]
+async fn room(&self) -> Result<OwnedRoomId> {
+	self.room_with(&json!({ "preset": "public_chat" }))
+		.await
+}
+
+#[implement(Accounts, params = "<'_>")]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn room_with(&self, options: &Value) -> Result<OwnedRoomId> {
+	let room_id = self.owner.create_room(options).await?;
 
 	self.member.act(&room_id, "join").await?;
 
@@ -609,11 +667,7 @@ async fn leave(&self, room_id: &RoomId) -> Result {
 async fn abandon(&self, room_id: &RoomId) -> Result {
 	self.owner.act(room_id, "leave").await?;
 
-	let resident = self
-		.services
-		.state_cache
-		.server_in_room(self.services.globals.server_name(), room_id)
-		.await;
+	let resident = self.services.state_cache.resident(room_id).await;
 
 	assert!(!resident, "every local user left, so the server is not in the room");
 

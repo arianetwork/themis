@@ -4,6 +4,7 @@ mod dispatch;
 #[cfg(feature = "jwt_login")]
 pub(crate) mod jwt;
 mod server;
+mod transaction;
 mod uiaa;
 
 use std::{any::TypeId, fmt::Debug, time::SystemTime};
@@ -25,15 +26,14 @@ use ruma::{
 			add_3pid::v3::Request as Add3pidRequest,
 			delete_3pid::v3::Request as Delete3pidRequest,
 		},
-		directory::get_public_rooms,
 		knock::knock_room,
 		membership::{
 			ban_user, invite_user, join_room_by_id, join_room_by_id_or_alias, kick_user,
 			unban_user,
 		},
 		profile::{
-			delete_profile_field, get_profile, get_profile_field,
-			replace_profile::v3::Request as ReplaceProfileRequest, set_profile_field,
+			delete_profile_field, replace_profile::v3::Request as ReplaceProfileRequest,
+			set_profile_field,
 		},
 		room::{create_room, upgrade_room},
 		session::{
@@ -45,7 +45,7 @@ use tuwunel_core::{Err, Result, debug, utils::deadline_has_passed};
 use tuwunel_service::{Services, appservice::RegistrationInfo};
 
 pub(super) use self::dispatch::{AuthDispatch, Scheme};
-pub use self::uiaa::auth_uiaa;
+pub use self::uiaa::{auth_uiaa, uiaa_stages};
 use super::request::Request;
 
 pub(super) enum Token {
@@ -92,10 +92,6 @@ pub(super) async fn auth<A: AuthDispatch>(
 		| token => token,
 	};
 
-	if A::SCHEME == Scheme::None {
-		check_auth_still_required(services, &token, route)?;
-	}
-
 	let auth = A::dispatch(services, request, json_body, token, route).await?;
 
 	try_join(
@@ -133,7 +129,8 @@ async fn locked_account_check(services: &Services, auth: &Auth, route: TypeId) -
 /// changelog of contact information is kept; none is kept, so add is refused
 /// along with remove. Companion checks: self-redaction and self-leave
 /// carve-outs in the /send, /redact, and /state handlers, and the admin-channel
-/// carve-out in /send; propagation in the profile service.
+/// carve-out in /send; propagation in the profile service; the capabilities
+/// answer, which tells the user what is refused here.
 #[inline(never)]
 async fn suspended_account_check(services: &Services, auth: &Auth, route: TypeId) -> Result {
 	let Some(user_id) = auth.sender_user.as_deref() else {
@@ -160,32 +157,6 @@ async fn suspended_account_check(services: &Services, auth: &Auth, route: TypeId
 	}
 
 	Err!(Request(UserSuspended("Account is suspended.")))
-}
-
-#[inline(never)]
-fn check_auth_still_required(services: &Services, token: &Token, route: TypeId) -> Result {
-	let is_profile = route == TypeId::of::<get_profile::v3::Request>()
-		|| route == TypeId::of::<get_profile_field::v3::Request>();
-
-	let is_public_rooms = route == TypeId::of::<get_public_rooms::v3::Request>();
-
-	if (is_profile && services.server.config.profile.require_auth)
-		|| (is_public_rooms
-			&& !services
-				.server
-				.config
-				.directory
-				.rooms
-				.allow_without_auth)
-	{
-		match token {
-			| Token::Appservice(_) | Token::User(_) => Ok(()),
-			| Token::None | Token::Expired | Token::Invalid =>
-				Err!(Request(MissingToken("Missing or invalid access token."))),
-		}
-	} else {
-		Ok(())
-	}
 }
 
 async fn find_token(services: &Services, token: Option<&str>) -> Result<Token> {

@@ -473,9 +473,12 @@ pub struct Joins {
 	/// Limits join attempts per client join request.
 	///
 	/// Each attempt contains one or more `make_join` requests bounded by
-	/// `rooms.joins.max_make_join_per_attempt` and one `send_join` request.
+	/// `rooms.joins.max_make_join_per_attempt` and one `send_join` request, which
+	/// a join through an invite sends on to the invite's other servers when it
+	/// fails.
 	/// Additional attempts let more servers act as the join server before
-	/// returning the last error to the client.
+	/// returning the last error to the client. None is made once another server
+	/// has refused the user, or 30 seconds after the first attempt began.
 	/// The default exceeds one while limiting the risk of exceeding the
 	/// client's request timeout, although exceeding it may sometimes be
 	/// unavoidable.
@@ -594,14 +597,10 @@ pub struct PolicyServer {
 	group = "true"
 )]
 pub struct Redaction {
-	/// Limits relation rows read by each thread scan during redaction.
+	/// Limits relation rows read to replace a redacted latest thread reply.
 	///
-	/// Replacing a redacted latest thread reply, and correcting each of a
-	/// member's unread counters after a redacted reply, each read at most this
-	/// many rows; missing, malformed, unrelated, and redacted events consume
-	/// the budget before event filtering. When it runs out, the thread summary
-	/// is omitted and the thread's unread count may stay one too high until a
-	/// thread or unthreaded receipt clears it.
+	/// Missing, malformed, unrelated, and redacted events consume the budget
+	/// before event filtering. When it runs out, the thread summary is omitted.
 	///
 	/// reloadable: yes
 	/// default: 1024

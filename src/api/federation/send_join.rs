@@ -1,20 +1,19 @@
-use std::borrow::Borrow;
-
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, future::join4};
+use futures::{
+	FutureExt, StreamExt,
+	future::{join, join4},
+};
 use ruma::{
-	CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, ServerName, UserId,
+	CanonicalJsonObject, EventId, OwnedEventId, RoomId, RoomVersionId, ServerName, UserId,
 	api::federation::membership::create_join_event,
-	events::{
-		StateEventType,
-		room::member::{MembershipState, RoomMemberEventContent},
-	},
+	events::{StateEventType, room::member::MembershipState},
 };
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_api_client::calculate_heroes;
 use tuwunel_core::{
 	Err, Result, err,
 	itertools::Itertools,
+	result::NotFound,
 	utils::{
 		BoolExt,
 		future::{BoolExt as _, ReadyBoolExt},
@@ -22,11 +21,17 @@ use tuwunel_core::{
 	},
 	warn,
 };
-use tuwunel_matrix::{RoomVersionRules, event::gen_event_id_canonical_json, room_version};
-use tuwunel_service::Services;
+use tuwunel_matrix::{
+	RoomVersionRules,
+	event::gen_event_id_canonical_json,
+	pdu::{RawPduId, into_outgoing_federation},
+	room_version::rules,
+};
+use tuwunel_service::{Services, rooms::short::ShortStateHash};
 
 use super::utils::{
-	auth_chain_pdu, check_origin_field, require_known_room, state_pdu, walk_auth_chain,
+	auth_chain_pdu, check_origin_field, joins_by_condition, require_known_room, state_pdu,
+	submitted_membership, walk_state_auth_chain,
 };
 use crate::Ruma;
 
@@ -90,14 +95,6 @@ async fn create_join_event(
 ) -> Result<create_join_event::v2::RoomState> {
 	require_known_room(services, room_id, origin).await?;
 
-	// The response carries this snapshot, taken before the join is handled; a
-	// retry gets the state now, not the state before its original join.
-	let shortstatehash = services
-		.state
-		.get_room_shortstatehash(room_id)
-		.await
-		.map_err(|e| err!(Request(NotFound(error!("Room has no state: {e}")))))?;
-
 	// We do not add the event_id field to the pdu here because of signature and
 	// hashes checks
 	let room_version_id = services.state.get_room_version(room_id).await?;
@@ -108,58 +105,102 @@ async fn create_join_event(
 	};
 
 	let (content, joining_user) =
-		validate_join_event_shape(services, &value, origin, room_id).await?;
+		submitted_membership(pdu, origin, room_id, &MembershipState::Join)?;
 
-	let room_version_rules = room_version::rules(&room_version_id)?;
+	check_origin_field(&value)?;
 
-	if let Some(authorising_user) = content.join_authorized_via_users_server {
-		validate_restricted_join(
-			services,
-			&authorising_user,
-			&joining_user,
-			room_id,
-			&room_version_rules,
-		)
-		.await?;
+	let room_version_rules = rules(&room_version_id)?;
+
+	let mutex_lock = services
+		.event_handler
+		.mutex_federation
+		.lock(room_id)
+		.await;
+
+	// A new join is answered from this snapshot, taken before it is handled.
+	let shortstatehash = services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await
+		.map_err(|e| err!(Request(NotFound(error!("Room has no state: {e}")))))?;
+
+	// A repeated join is answered from the stored one, which was checked and signed.
+	let repeated = services
+		.timeline
+		.get_pdu_id(&event_id)
+		.await
+		.present()?
+		.is_some();
+
+	if !repeated {
+		if let Some(authorising_user) = content.join_authorized_via_users_server {
+			validate_restricted_join(
+				services,
+				&authorising_user,
+				&joining_user,
+				room_id,
+				&room_version_rules,
+			)
+			.await?;
+		}
+
+		services
+			.server_keys
+			.hash_and_sign_event(&mut value, &room_version_id)
+			.map_err(|e| {
+				err!(Request(InvalidParam(warn!("Failed to sign send_join event: {e}"))))
+			})?;
 	}
 
-	services
-		.server_keys
-		.hash_and_sign_event(&mut value, &room_version_id)
-		.map_err(|e| err!(Request(InvalidParam(warn!("Failed to sign send_join event: {e}")))))?;
+	let (pdu_id, appended) = services
+		.event_handler
+		.handle_join_pdu(origin, room_id, &event_id, value.clone())
+		.await?
+		.ok_or_else(|| err!(Request(Forbidden("Could not accept as timeline event."))))?;
+
+	let joined = services
+		.state_cache
+		.try_is_joined(&joining_user, room_id);
+
+	check_join_result(appended, joined).await?;
+
+	drop(mutex_lock);
+
+	let (shortstatehash, value) = if appended {
+		(shortstatehash, value)
+	} else {
+		stored_join(services, &event_id, &pdu_id, &room_version_id, shortstatehash, value).await
+	};
 
 	// MSC3943: Only include heroes when the room has no name and no
 	// canonical alias (matching Synapse's behavior in PR #14442).
-	let heroes = omit_members
-		.then_async(|| {
-			let has_name = services.state_accessor.state_contains(
-				shortstatehash,
-				&StateEventType::RoomName,
-				"",
-			);
+	let has_name =
+		services
+			.state_accessor
+			.state_contains(shortstatehash, &StateEventType::RoomName, "");
 
-			let has_alias = services.state_accessor.state_contains(
-				shortstatehash,
-				&StateEventType::RoomCanonicalAlias,
-				"",
-			);
+	let has_alias = services.state_accessor.state_contains(
+		shortstatehash,
+		&StateEventType::RoomCanonicalAlias,
+		"",
+	);
 
-			has_name
-				.is_false()
-				.and(has_alias.is_false())
-				.then(|_| calculate_heroes(services, room_id, &joining_user))
-		})
+	let needs_heroes = omit_members
+		&& has_name
+			.is_false()
+			.and(has_alias.is_false())
+			.await;
+
+	let heroes = needs_heroes
+		.then_async(|| calculate_heroes(services, room_id, &joining_user))
 		.await
 		.unwrap_or_default();
 
-	// Prestart state gather here since it doesn't involve the new join event.
 	let state_ids = services
 		.state_accessor
 		.state_full_ids(shortstatehash)
 		.broad_filter_map(async |(ssk, event_id)| {
-			// Filter state: keep all non-member events, the joining user's
-			// member event, and hero member events. If get_statekey_from_short
-			// fails, keep the event (safe default, matching original behavior).
+			// An event whose state key cannot be read is kept.
 			if omit_members
 				&& let Ok((kind, sk)) = services.short.get_statekey_from_short(ssk).await
 				&& kind == StateEventType::RoomMember
@@ -172,32 +213,7 @@ async fn create_join_event(
 
 			Some(event_id)
 		})
-		.collect::<Vec<_>>();
-
-	let mutex_lock = services
-		.event_handler
-		.mutex_federation
-		.lock(room_id)
-		.await;
-
-	let (pdu_id, appended) = services
-		.event_handler
-		.handle_join_pdu(origin, room_id, &event_id, value.clone())
-		.await?
-		.ok_or_else(|| err!(Request(Forbidden("Could not accept as timeline event."))))?;
-
-	check_join_result(
-		appended,
-		services
-			.state_cache
-			.try_is_joined(&joining_user, room_id),
-	)
-	.await?;
-
-	drop(mutex_lock);
-
-	// Wait for state gather which the remaining operations depend on.
-	let state_ids = state_ids
+		.collect::<Vec<_>>()
 		.await
 		.into_iter()
 		.sorted_unstable()
@@ -207,14 +223,14 @@ async fn create_join_event(
 	let include_auth_event =
 		|event_id: &OwnedEventId| !omit_members || state_ids.binary_search(event_id).is_err();
 
-	let auth_heads = state_ids.iter().map(Borrow::borrow);
-
-	let auth_chain = walk_auth_chain(services, room_id, &room_version_id, auth_heads)
-		.ready_filter(include_auth_event)
-		.broad_filter_map(async |event_id| {
-			auth_chain_pdu(services, &event_id, &room_version_id).await
-		})
-		.collect();
+	// The join is walked too: it can cite what the state lacks or leaves out.
+	let auth_chain =
+		walk_state_auth_chain(services, room_id, &room_version_id, &state_ids, &event_id)
+			.ready_filter(include_auth_event)
+			.broad_filter_map(async |event_id| {
+				auth_chain_pdu(services, &event_id, &room_version_id).await
+			})
+			.collect();
 
 	let state = state_ids
 		.iter()
@@ -245,93 +261,11 @@ async fn create_join_event(
 	})
 }
 
-async fn validate_join_event_shape(
-	services: &Services,
-	value: &CanonicalJsonObject,
-	origin: &ServerName,
-	room_id: &RoomId,
-) -> Result<(RoomMemberEventContent, OwnedUserId)> {
-	let event_room_id: OwnedRoomId = serde_json::from_value(
-		value
-			.get("room_id")
-			.ok_or_else(|| err!(Request(BadJson("Event missing room_id property."))))?
-			.clone()
-			.into(),
-	)
-	.map_err(|e| err!(Request(BadJson(warn!("room_id field is not a valid room ID: {e}")))))?;
-
-	if event_room_id != room_id {
-		return Err!(Request(BadJson("Event room_id does not match request path room ID.")));
-	}
-
-	let event_type: StateEventType = serde_json::from_value(
-		value
-			.get("type")
-			.ok_or_else(|| err!(Request(BadJson("Event missing type property."))))?
-			.clone()
-			.into(),
-	)
-	.map_err(|e| err!(Request(BadJson(warn!("Event has invalid state event type: {e}")))))?;
-
-	if event_type != StateEventType::RoomMember {
-		return Err!(Request(BadJson(
-			"Not allowed to send non-membership state event to join endpoint."
-		)));
-	}
-
-	let content: RoomMemberEventContent = serde_json::from_value(
-		value
-			.get("content")
-			.ok_or_else(|| err!(Request(BadJson("Event missing content property"))))?
-			.clone()
-			.into(),
-	)
-	.map_err(|e| err!(Request(BadJson(warn!("Event content is empty or invalid: {e}")))))?;
-
-	if content.membership != MembershipState::Join {
-		return Err!(Request(BadJson(
-			"Not allowed to send a non-join membership event to join endpoint."
-		)));
-	}
-
-	// ACL check sender user server name
-	let sender: OwnedUserId = serde_json::from_value(
-		value
-			.get("sender")
-			.ok_or_else(|| err!(Request(BadJson("Event missing sender property."))))?
-			.clone()
-			.into(),
-	)
-	.map_err(|e| err!(Request(BadJson(warn!("sender property is not a valid user ID: {e}")))))?;
-
-	services
-		.event_handler
-		.acl_check(sender.server_name(), room_id)
-		.await?;
-
-	// check if origin server is trying to send for another server
-	if sender.server_name() != origin {
-		return Err!(Request(Forbidden("Not allowed to join on behalf of another server.")));
-	}
-
-	let joining_user: OwnedUserId = serde_json::from_value(
-		value
-			.get("state_key")
-			.ok_or_else(|| err!(Request(BadJson("Event missing state_key property."))))?
-			.clone()
-			.into(),
-	)
-	.map_err(|e| err!(Request(BadJson(warn!("State key is not a valid user ID: {e}")))))?;
-
-	if joining_user != sender {
-		return Err!(Request(BadJson("State key does not match sender user.")));
-	}
-
-	check_origin_field(value)?;
-
-	Ok((content, joining_user))
-}
-
+/// Refuses a join whose authorising user cannot vouch for it.
+///
+/// This server's signature is the only proof other servers get that a condition
+/// was met. Even a joined or invited user has to meet one, since the join can
+/// cite the room as it was before that membership.
 async fn validate_restricted_join(
 	services: &Services,
 	authorising_user: &UserId,
@@ -339,16 +273,6 @@ async fn validate_restricted_join(
 	room_id: &RoomId,
 	room_version_rules: &RoomVersionRules,
 ) -> Result {
-	if !room_version_rules
-		.authorization
-		.restricted_join_rule
-	{
-		return Err!(Request(InvalidParam(
-			"Room version does not support restricted rooms but \
-			 join_authorised_via_users_server ({authorising_user}) was found in the event."
-		)));
-	}
-
 	if !services.globals.user_is_local(authorising_user) {
 		return Err!(Request(InvalidParam(
 			"Cannot authorise membership event through {authorising_user} as they do not belong \
@@ -356,27 +280,23 @@ async fn validate_restricted_join(
 		)));
 	}
 
-	if !services
+	if !joins_by_condition(services, joining_user, room_id, room_version_rules).await? {
+		return Err!(Request(InvalidParam("The room's join rule takes no authorising user.")));
+	}
+
+	let can_invite = services
 		.state_cache
 		.is_joined(authorising_user, room_id)
 		.await
-	{
-		return Err!(Request(InvalidParam(
-			"Authorising user {authorising_user} is not in the room you are trying to join, \
-			 they cannot authorise your join."
-		)));
-	}
+		&& services
+			.state_accessor
+			.get_power_levels(room_id)
+			.await?
+			.user_can_invite(authorising_user);
 
-	if !super::user_can_perform_restricted_join(
-		services,
-		joining_user,
-		room_id,
-		room_version_rules,
-	)
-	.await?
-	{
-		return Err!(Request(UnableToAuthorizeJoin(
-			"Joining user did not pass restricted room's rules."
+	if !can_invite {
+		return Err!(Request(UnableToGrantJoin(
+			"{authorising_user} can no longer invite users to the room."
 		)));
 	}
 
@@ -393,6 +313,54 @@ async fn check_join_result(appended: bool, joined: impl Future<Output = Result<b
 	}
 
 	Ok(())
+}
+
+/// Reads the join a retry repeats: the state before it, and the event as this
+/// server stored it.
+///
+/// The event is signed again without a new content hash, since one that came
+/// through another resident lacks this server's signature. A read or signing that
+/// fails leaves the retry's own snapshot or event in its place, so the response
+/// still goes out; that event is as it was sent, never signed here. A backfilled
+/// join has no recorded state.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn stored_join(
+	services: &Services,
+	event_id: &EventId,
+	pdu_id: &RawPduId,
+	room_version: &RoomVersionId,
+	snapshot: ShortStateHash,
+	submitted: CanonicalJsonObject,
+) -> (ShortStateHash, CanonicalJsonObject) {
+	let before = services
+		.state
+		.pdu_shortstatehash(event_id)
+		.map(|before| before.unwrap_or(snapshot));
+
+	let stored = services
+		.timeline
+		.get_pdu_json_from_id(pdu_id)
+		.map(|stored| {
+			stored
+				.and_then(|stored| signed(services, stored, room_version))
+				.unwrap_or(submitted)
+		});
+
+	join(before, stored).await
+}
+
+fn signed(
+	services: &Services,
+	stored: CanonicalJsonObject,
+	room_version: &RoomVersionId,
+) -> Result<CanonicalJsonObject> {
+	let mut event = into_outgoing_federation(stored, room_version); // sign_event takes &mut
+
+	services
+		.server_keys
+		.sign_event(&mut event, room_version)?;
+
+	Ok(event)
 }
 
 #[cfg(test)]

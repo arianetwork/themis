@@ -17,9 +17,9 @@ use tuwunel_core::{
 	utils,
 	utils::{BoolExt, OptionExt},
 };
-use tuwunel_service::{Services, uiaa::SESSION_ID_LENGTH, users::parse_master_key};
+use tuwunel_service::{Services, uiaa::SESSION_ID_LENGTH, users::is_same_upload};
 
-use crate::{Ruma, router::auth_uiaa};
+use crate::{Ruma, router::auth_uiaa, utils::cross_signing_reset_url};
 
 struct Keys<'a> {
 	user_id: &'a UserId,
@@ -203,10 +203,7 @@ fn create_oauth_uiaa(
 	body: &Ruma<upload_signing_keys::v3::Request>,
 ) -> Result<UiaaInfo> {
 	let session = utils::random_string(SESSION_ID_LENGTH);
-	let issuer = services.oauth.get_server()?.issuer_url()?;
-	let base = issuer.trim_end_matches('/');
-	let url = format!("{base}/_tuwunel/oidc/account?action=org.matrix.cross_signing_reset");
-
+	let url = cross_signing_reset_url(services)?;
 	let uiaainfo = UiaaInfo {
 		flows: vec![AuthFlow { stages: vec![AuthType::OAuth] }],
 		params: Some(to_raw_value(&json!({"m.oauth": { "url": url }}))?),
@@ -236,21 +233,38 @@ async fn check_for_new_keys(
 ) -> Result<Option<upload_signing_keys::v3::Response>> {
 	debug!("checking for existing keys");
 
+	let has_signed = self_signing_key.or(user_signing_key).is_some();
+	let stored_root = master_signing_key
+		.is_none()
+		.and_is(has_signed)
+		.then_async(|| services.users.get_master_key(user_id, &|_| true))
+		.await
+		.map(NotFound::present)
+		.transpose()?
+		.flatten();
+
+	// Without a `master_key` sent or stored the upload is refused, so it needs no UIA.
 	let empty = match master_signing_key {
 		| Some(new_master) => !master_key_matches(services, user_id, new_master).await?,
-		| None => false,
+		| None => has_signed && stored_root.is_none(),
 	};
+
+	let root = master_signing_key
+		.or(stored_root.as_ref())
+		.filter(|_| has_signed)
+		.map(Raw::deserialize)
+		.transpose()?;
 
 	if let Some(new_user_signing) = user_signing_key {
 		let fetched = services.users.get_user_signing_key(user_id).await;
 
-		if fetched.is_not_found() {
+		if fetched.is_missing() {
 			if !empty {
 				return Err!(Request(Forbidden(
 					"Tried to update an existing user signing key, UIA required"
 				)));
 			}
-		} else if fetched?.deserialize()? != new_user_signing.deserialize()? {
+		} else if !is_same_upload(&fetched?, new_user_signing, root.as_ref())? {
 			return Err!(Request(Forbidden(
 				"Tried to change an existing user signing key, UIA required"
 			)));
@@ -260,16 +274,16 @@ async fn check_for_new_keys(
 	if let Some(new_self_signing) = self_signing_key {
 		let fetched = services
 			.users
-			.get_self_signing_key(None, user_id, &|_| true)
+			.get_self_signing_key(user_id, &|_| true)
 			.await;
 
-		if fetched.is_not_found() {
+		if fetched.is_missing() {
 			if !empty {
 				return Err!(Request(Forbidden(
 					"Tried to add a new signing key independently from the master key"
 				)));
 			}
-		} else if fetched?.deserialize()? != new_self_signing.deserialize()? {
+		} else if !is_same_upload(&fetched?, new_self_signing, root.as_ref())? {
 			return Err!(Request(Forbidden(
 				"Tried to update an existing self signing key, UIA required"
 			)));
@@ -290,19 +304,16 @@ async fn master_key_matches(
 	user_id: &UserId,
 	new_master_key: &Raw<CrossSigningKey>,
 ) -> Result<bool> {
-	let (new_row_key, new_value) = parse_master_key(user_id, new_master_key)?;
 	let existing = services
 		.users
-		.get_master_key(None, user_id, &|_| true)
+		.get_master_key(user_id, &|_| true)
 		.await;
 
-	if existing.is_not_found() {
+	if existing.is_missing() {
 		return Ok(false);
 	}
 
-	let (existing_row_key, existing_value) = parse_master_key(user_id, &existing?)?;
-
-	if existing_row_key != new_row_key || existing_value != new_value {
+	if !is_same_upload(&existing?, new_master_key, None)? {
 		return Err!(Request(Forbidden("Tried to change an existing master key, UIA required")));
 	}
 

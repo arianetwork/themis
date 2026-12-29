@@ -2,6 +2,7 @@ mod account_data;
 mod at_write;
 mod config;
 mod crash;
+mod exchange;
 mod faults;
 mod federation;
 mod pusher;
@@ -16,8 +17,11 @@ use std::{
 	pin::{Pin, pin},
 	process::{Command as StdCommand, ExitStatus},
 	slice::from_ref,
-	sync::{Arc, Mutex},
-	task::{Context, Poll, Waker},
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicUsize, Ordering},
+	},
+	task::{Context, Poll, Wake, Waker},
 	thread::current as current_thread,
 };
 
@@ -26,6 +30,7 @@ use ruma::{
 	CanonicalJsonObject, DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId,
 	RoomVersionId, ServerName, UserId,
 	api::appservice::{Namespace, Namespaces, Registration, RegistrationInit},
+	event_id,
 	events::{
 		AnyStrippedStateEvent, StateEventType, TimelineEventType,
 		room::{
@@ -70,15 +75,18 @@ use tuwunel_matrix::{
 
 pub(crate) use self::{
 	account_data::{
-		direct, disabled_room_rules, put_direct, put_disabled_room_rules, put_member_count_rule,
-		put_power_rule, put_predecessor_data, successor, tags_event, write_holding,
+		RETIRED_RULE, direct, disabled_room_rules, put_direct, put_disabled_room_rules,
+		put_display_name_rule, put_member_count_rule, put_power_rule, put_predecessor_data,
+		put_retired_mention_rules, successor, tags_event, write_holding,
 	},
 	at_write::{Append, sampled_at_write},
 	config::amend,
 	crash::{Crash, crash_at_write, view},
+	exchange::{exchange, listen},
 	faults::{Fault, failed_read},
 	federation::{
-		alice_join, member_event, public_room, public_room_created, receive, timeline_room,
+		alice_join, asked, loopback, member_event, public_room, public_room_created, receive,
+		timeline_room,
 	},
 	pusher::{badges, http_pusher, put_pusher, queue_prefix},
 	reopen::{open_server, readonly_server},
@@ -124,6 +132,12 @@ pub(crate) struct Logs {
 	_capture: Guard,
 	_subscriber: DefaultGuard,
 }
+
+/// Counts how often a task polled with it was woken.
+///
+/// `Waker::from` takes it behind an `Arc`.
+#[derive(Default)]
+pub(crate) struct Wakes(AtomicUsize);
 
 /// Describes one v11 state event for `state_event` to sign.
 ///
@@ -311,6 +325,29 @@ pub(crate) fn pdu_id(count: u64) -> RawPduId {
 	.into()
 }
 
+/// Makes one member event, stored as an outlier, the whole of a room's current
+/// state.
+///
+/// The state cache is left as it was.
+pub(crate) async fn save_member_state(
+	services: &Services,
+	room_id: &RoomId,
+	user_id: &UserId,
+	membership: &str,
+) -> Result {
+	let event_id = event_id!("$member:localhost");
+	let state_key = user_id.as_str();
+	let content = json!({ "membership": membership });
+	let pdu = pdu_json(event_id, room_id, user_id, "m.room.member", &content);
+	let pdu = with_state_key(pdu, state_key);
+	let kind = StateEventType::RoomMember;
+	let entry = store_outlier(services, &kind, state_key, event_id, pdu).await?;
+
+	save_room_state(services, room_id, Arc::new([entry].into())).await?;
+
+	Ok(())
+}
+
 /// Builds a minimal PDU as JSON for seeding storage.
 ///
 /// The event carries a placeholder hash and no signatures or references, so it
@@ -331,6 +368,15 @@ where
 		"prev_events": [], "auth_events": [], "signatures": {},
 		"hashes": {"sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
 	})
+}
+
+/// Builds an object nesting `levels` containers, counting itself.
+///
+/// The least it builds is an empty object, one container, for zero as for one.
+pub(crate) fn nested(levels: usize) -> JsonValue {
+	let wrapped = 1..levels;
+
+	wrapped.fold(json!({}), |inner, _| once(("n", inner)).collect())
 }
 
 /// Sets the state key of an event built by [`pdu_json`].
@@ -967,6 +1013,17 @@ pub(crate) fn poll_once<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F
 	pin!(unconstrained(future)).poll(&mut Context::from_waker(waker))
 }
 
+impl Wakes {
+	#[inline]
+	pub(crate) fn count(&self) -> usize { self.0.load(Ordering::SeqCst) }
+}
+
+impl Wake for Wakes {
+	fn wake(self: Arc<Self>) { self.wake_by_ref(); }
+
+	fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+}
+
 /// Asserts that a future waits while a guard is held, then releases the guard
 /// and awaits the future.
 ///
@@ -998,7 +1055,11 @@ where
 	future.await
 }
 
-fn assert_pending<F: Future>(mut future: Pin<&mut F>) -> Pin<&mut F> {
+/// Asserts that a future waits on its first poll, and returns it to be awaited.
+///
+/// The first poll passes a waker that does nothing, so nothing wakes the
+/// future: the caller awaits the returned future to drive it on.
+pub(crate) fn assert_pending<F: Future>(mut future: Pin<&mut F>) -> Pin<&mut F> {
 	assert!(
 		poll_once(future.as_mut(), Waker::noop()).is_pending(),
 		"must wait for the guard"
@@ -1031,6 +1092,21 @@ pub(crate) fn warned(&self, name: &str, value: &str) -> bool {
 		.expect("locked")
 		.iter()
 		.any(|(_, fields)| carries(fields, (name, value)))
+}
+
+/// Reports whether the text occurs anywhere in a recorded warning.
+///
+/// Unlike [`warned`](Warnings::warned) it searches within every field, the message
+/// included, so a test can show that a secret was never logged.
+#[implement(Warnings)]
+pub(crate) fn contain(&self, text: &str) -> bool {
+	self.0
+		.recorded
+		.lock()
+		.expect("locked")
+		.iter()
+		.flat_map(|(_, fields)| fields)
+		.any(|(_, value)| value.contains(text))
 }
 
 /// Starts recording the calling thread's events at the given levels.
@@ -1084,24 +1160,14 @@ impl Drop for DatabasePath {
 }
 
 mod tests {
-	use std::{
-		pin::pin,
-		sync::{
-			Arc,
-			atomic::{AtomicUsize, Ordering},
-		},
-		task::{Wake, Waker},
-	};
+	use std::{pin::pin, sync::Arc, task::Waker};
 
 	use tokio::{
 		sync::watch::channel,
 		task::{consume_budget, coop::has_budget_remaining},
 	};
 
-	use super::poll_once;
-
-	#[derive(Default)]
-	struct Wakes(AtomicUsize);
+	use super::{Wakes, poll_once};
 
 	#[tokio::test]
 	async fn poll_once_registers_a_watch_with_the_budget_spent() {
@@ -1118,13 +1184,7 @@ mod tests {
 		assert!(!has_budget_remaining(), "the probe must leave the spent budget spent");
 
 		sender.send_replace(1);
-		assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "the send must wake the probe");
+		assert_eq!(wakes.count(), 1, "the send must wake the probe");
 		assert!(poll_once(changed, &waker).is_ready());
-	}
-
-	impl Wake for Wakes {
-		fn wake(self: Arc<Self>) { self.wake_by_ref(); }
-
-		fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
 	}
 }

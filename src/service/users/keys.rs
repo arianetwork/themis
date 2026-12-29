@@ -1,19 +1,20 @@
 use std::{
+	borrow::Cow,
 	collections::{BTreeMap, BTreeSet},
-	convert::identity,
-	mem,
+	iter::once,
+	mem::take,
 	sync::Arc,
 };
 
 use futures::{
 	Stream, StreamExt, TryFutureExt, TryStreamExt,
-	future::{join, try_join3},
+	future::{join, ready, try_join3},
 	pin_mut,
 };
 use ruma::{
-	AnyKeyName, DeviceId, OneTimeKeyAlgorithm, OneTimeKeyId, OneTimeKeyName, OwnedDeviceId,
-	OwnedKeyId, OwnedOneTimeKeyId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
-	SigningKeyId, UInt, UserId,
+	AnyKeyName, Base64PublicKeyOrDeviceId, CrossSigningOrDeviceSignatures, DeviceId,
+	OneTimeKeyAlgorithm, OneTimeKeyId, OwnedDeviceId, OwnedOneTimeKeyId, OwnedRoomId,
+	OwnedServerName, OwnedSigningKeyId, OwnedUserId, RoomId, SigningKeyId, UInt, UserId,
 	encryption::{CrossSigningKey, DeviceKeys, OneTimeKey},
 	serde::{Base64, Raw, base64::Standard},
 	signatures::{
@@ -21,8 +22,9 @@ use ruma::{
 	},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue as RawJsonValue, to_raw_value};
 use tuwunel_core::{
-	Err, Error, Result, boxed,
+	Err, Error, Result, boxed, debug,
 	debug::INFO_SPAN_LEVEL,
 	debug_error, debug_warn, err, implement,
 	itertools::Itertools,
@@ -30,7 +32,7 @@ use tuwunel_core::{
 	utils::{
 		BoolExt, IterStream, MutexMapGuard, ReadyExt,
 		result::{LogErr, NotFound},
-		stream::{BroadbandExt, TryIgnore, TryReadyExt, WidebandExt},
+		stream::{BroadbandExt, TryIgnore, TryReadyExt, TryWidebandExt, WidebandExt},
 		to_canonical_object,
 	},
 	warn,
@@ -50,6 +52,13 @@ type ParsedKey<'a> = (&'a Raw<CrossSigningKey>, String, &'a Arc<Map>);
 type ParsedKeys<'a> = SmallVec<[ParsedKey<'a>; 3]>;
 type FallbackUpload<'a> = (&'a OneTimeKeyId, &'a Raw<OneTimeKey>);
 type FallbackUploads<'a> = SmallVec<[FallbackUpload<'a>; 1]>;
+type ClaimedKey = (OwnedOneTimeKeyId, Raw<OneTimeKey>);
+type DeviceKeysUpdate<'a> = Option<Cow<'a, Raw<DeviceKeys>>>;
+type KeyWrite<'a> = (&'a Raw<CrossSigningKey>, &'a str, &'a Arc<Map>);
+type CrossSigningKeys = SmallVec<[Raw<CrossSigningKey>; 3]>;
+type Signature = (OwnedUserId, OwnedSigningKeyId<Base64PublicKeyOrDeviceId>, String);
+type JsonObject = serde_json::Map<String, serde_json::Value>;
+type RawFields<'a> = BTreeMap<String, &'a RawJsonValue>;
 
 /// Mutation announced to clients and federation peers.
 ///
@@ -141,8 +150,9 @@ type OtkRowKey<'a> = (&'a UserId, &'a DeviceId, u64, &'a OneTimeKeyId);
 ///
 /// Keys are taken in the map's order up to `limit`, an already held one counting
 /// toward it. The device's key lock is held from the duplicate check through the
-/// commit, so concurrent uploads of one key store it once. Without the MSC4225
-/// pool column nothing is stored.
+/// commit, so concurrent uploads of one key store it once. A failed read of the
+/// pool fails the upload with nothing stored, so a held key is never stored
+/// twice. Without the MSC4225 pool column nothing is stored.
 #[implement(super::Service)]
 pub async fn add_one_time_keys(
 	&self,
@@ -167,18 +177,21 @@ pub async fn add_one_time_keys(
 	let prefix = (user_id, device_id, Interfix);
 	let held = otk
 		.keys_prefix(&prefix)
-		.ignore_err()
-		.ready_filter(|(.., id): &OtkRowKey<'_>| *id <= &**window_end)
-		.ready_filter_map(|(.., id)| keys.get_key_value(id).map(|(id, _)| id))
-		.map(Ok)
+		.ready_try_filter(|(.., id): &OtkRowKey<'_>| *id <= &**window_end)
+		.ready_try_filter_map(|(.., id)| Ok(keys.get_key_value(id).map(|(id, _)| id)))
+		.map_err(Err)
 		.ready_try_fold(BTreeSet::new(), |mut held, id| {
 			held.insert(id);
 
-			// The window's last distinct key ends the scan with the set as the error.
-			if held.len() < window_len { Ok(held) } else { Err(held) }
+			// The window's last distinct key ends the scan as `Err(Ok(set))`.
+			if held.len() < window_len {
+				Ok(held)
+			} else {
+				Err(Ok(held))
+			}
 		})
-		.unwrap_or_else(identity)
-		.await;
+		.or_else(ready)
+		.await?;
 
 	let mut txn = self.services.db.txn();
 	// Hold the oldest permit so the retirement frontier cannot pass this batch
@@ -389,22 +402,94 @@ fn stage_fallback_key(
 	);
 }
 
-/// Serves a device's fallback key for one algorithm and marks it used.
+/// Claims a device's key of one algorithm: its oldest one-time key, or its
+/// fallback key when the pool holds none.
 ///
-/// MSC2732: the key stays to be served again until the device replaces it. Only
-/// the first claim rewrites it, together with the mark that wakes the device's
-/// syncs. The read and the rewrite hold the device's key lock, so a claim never
-/// puts back a key an upload replaced meanwhile.
+/// MSC2732: only an empty pool falls back, and a failed read of the pool fails
+/// the claim. The device's key lock is held from the pool read through the
+/// fallback read, so an upload cannot land between them and leave a one-time
+/// key behind a served fallback key. With neither key the claim errs as not
+/// found.
 #[implement(super::Service)]
-pub async fn take_fallback_key(
+#[tracing::instrument(level = "trace", skip(self))]
+pub async fn claim_one_time_key(
 	&self,
 	user_id: &UserId,
 	device_id: &DeviceId,
 	algorithm: &OneTimeKeyAlgorithm,
-) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
+) -> Result<ClaimedKey> {
+	let lock = self.lock_one_time_keys(user_id, device_id).await;
+
+	match self
+		.take_one_time_key(&lock, user_id, device_id, algorithm)
+		.await
+	{
+		| Err(e) if e.is_missing() =>
+			self.take_fallback_key(&lock, user_id, device_id, algorithm)
+				.await,
+		| claimed => claimed,
+	}
+}
+
+/// Takes a device's oldest one-time key of one algorithm, removing it from the
+/// pool.
+///
+/// The caller holds the device's key lock. An empty pool errs as not found,
+/// and any other read error is returned as it is. The removal commits together
+/// with the mark that wakes the device's syncs, and a claim that finds no key
+/// writes neither. If the stored key fails to decode, the claim returns an
+/// error and the row stays deleted.
+#[implement(super::Service)]
+async fn take_one_time_key(
+	&self,
+	_lock: &OneTimeKeysLock,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	algorithm: &OneTimeKeyAlgorithm,
+) -> Result<ClaimedKey> {
+	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
+		return Err!(Request(NotFound("No one-time-key found")));
+	};
+
+	// Taken before the scan, so the pool read is never older than the mark's count.
+	let mark = self.services.globals.next_count();
+	let prefix = (user_id, device_id, Interfix);
+	let one_time_keys = otk
+		.stream_prefix(&prefix)
+		.ready_try_filter(|(row, _): &(OtkRowKey<'_>, &[u8])| row.3.algorithm() == *algorithm);
+
+	pin_mut!(one_time_keys);
+	let (row, val) = one_time_keys
+		.try_next()
+		.await?
+		.ok_or_else(|| err!(Request(NotFound("No one-time-key found"))))?;
+
+	self.claim_txn(user_id, *mark, |txn| txn.del(otk, row))
+		.execute();
+
+	drop(mark);
+
+	let (.., id) = row;
+
+	Ok((id.into(), serde_json::from_slice(val)?))
+}
+
+/// Serves a device's fallback key for one algorithm and marks it used.
+///
+/// MSC2732: the key stays to be served again until the device replaces it. Only
+/// the first claim rewrites it, together with the mark that wakes the device's
+/// syncs. The caller holds the device's key lock through the read and the
+/// rewrite, so a claim never puts back a key an upload replaced meanwhile.
+#[implement(super::Service)]
+async fn take_fallback_key(
+	&self,
+	_lock: &OneTimeKeysLock,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	algorithm: &OneTimeKeyAlgorithm,
+) -> Result<ClaimedKey> {
 	let key = (user_id, device_id, algorithm);
 	let fallback = &self.db.userdeviceidalgorithm_fallback;
-	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let entry: FallbackEntry = fallback
 		.qry(&key)
 		.await
@@ -473,49 +558,6 @@ pub async fn last_one_time_keys_update(&self, user_id: &UserId) -> u64 {
 		.await
 		.deserialized()
 		.unwrap_or(0)
-}
-
-/// Claims a device's oldest one-time key of one algorithm, removing it from the
-/// pool.
-///
-/// The removal commits together with the mark that wakes the device's syncs,
-/// and a claim that finds no key writes neither. If the stored key fails to
-/// decode, the claim returns an error and the row stays deleted.
-#[implement(super::Service)]
-pub async fn take_one_time_key(
-	&self,
-	user_id: &UserId,
-	device_id: &DeviceId,
-	key_algorithm: &OneTimeKeyAlgorithm,
-) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
-	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		return Err!(Request(NotFound("No one-time-key found")));
-	};
-
-	let _lock = self.lock_one_time_keys(user_id, device_id).await;
-
-	// Taken before the scan, so the pool read is never older than the mark's count.
-	let mark = self.services.globals.next_count();
-	let prefix = (user_id, device_id, Interfix);
-	let one_time_keys = otk
-		.stream_prefix(&prefix)
-		.ignore_err()
-		.ready_filter(|(row, _): &(OtkRowKey<'_>, &[u8])| row.3.algorithm() == *key_algorithm);
-
-	pin_mut!(one_time_keys);
-	let (row, val) = one_time_keys
-		.next()
-		.await
-		.ok_or_else(|| err!(Request(NotFound("No one-time-key found"))))?;
-
-	self.claim_txn(user_id, *mark, |txn| txn.del(otk, row))
-		.execute();
-
-	drop(mark);
-
-	let (.., id) = row;
-
-	Ok((id.into(), serde_json::from_slice(val)?))
 }
 
 #[implement(super::Service)]
@@ -687,9 +729,11 @@ where
 
 /// Stores a device's identity keys in place of any it had.
 ///
-/// The write holds the device lock and is skipped for a device already
-/// removed, so it neither races a signature merge on the same row nor writes
-/// back keys the removal deleted. A device that cannot be read fails the call.
+/// The same keys sent again keep the signatures they gained meanwhile, and
+/// neither write nor announce anything unless they bring a new one. The device
+/// lock covers the read and the write, so no signature merged on the same row
+/// is lost, and a device already removed gets no keys back. A device or stored
+/// keys that cannot be read fail the call.
 #[implement(super::Service)]
 pub async fn add_device_keys(
 	&self,
@@ -705,6 +749,16 @@ pub async fn add_device_keys(
 	}
 
 	let key = (user_id, device_id);
+	let stored = self.db.keyid_key.qry(&key).await.present()?;
+	let device_keys = match stored {
+		| None => Some(Cow::Borrowed(device_keys)),
+		| Some(stored) => merge_device_keys(&stored, device_keys)?,
+	};
+
+	let Some(device_keys) = device_keys else {
+		debug!(%user_id, %device_id, "Ignoring uploaded device keys that change nothing.");
+		return Ok(());
+	};
 
 	self.db.keyid_key.put(key, Json(device_keys));
 	self.mark_device_key_update(user_id, DeviceListChange::Device(device_id))
@@ -713,10 +767,155 @@ pub async fn add_device_keys(
 	Ok(())
 }
 
+/// Whether an uploaded cross-signing key is the stored one sent again.
+///
+/// All that signatures cover must be the same, and each signature sent must be
+/// stored. A stored key may have more, such as those of other users.
+///
+/// Given the `root` key that signs both, an upload without the signature it
+/// needs is taken as new, and then refused. It needs the root key's if the
+/// stored key has that, and otherwise the same ones by the owner.
+pub fn is_same_upload(
+	stored: &Raw<CrossSigningKey>,
+	uploaded: &Raw<CrossSigningKey>,
+	root: Option<&CrossSigningKey>,
+) -> Result<bool> {
+	if !same_signed_part(
+		&stored.deserialize_as_unchecked()?,
+		&uploaded.deserialize_as_unchecked()?,
+	) {
+		return Ok(false);
+	}
+
+	let stored = stored.deserialize()?.signatures;
+	let uploaded = uploaded.deserialize()?.signatures;
+	let signed = root.is_none_or(|root| is_signed_alike(&stored, &uploaded, root));
+
+	Ok(signed && includes(&stored, &uploaded))
+}
+
+/// Returns what to store for device keys uploaded over the stored ones, or
+/// nothing when they change nothing.
+///
+/// A signature covers everything but `signatures` and `unsigned`, so the stored
+/// ones stay only while the rest is the same. nheko needs that: it leaves out
+/// the cross-signing signature when it uploads its keys again
+/// (<https://github.com/Nheko-Reborn/nheko/issues/1908>). An uploaded signature
+/// replaces the stored one of the same key.
+fn merge_device_keys<'a>(
+	stored: &[u8],
+	uploaded: &'a Raw<DeviceKeys>,
+) -> Result<DeviceKeysUpdate<'a>> {
+	let damaged =
+		|error| err!(Database(debug_warn!(%error, "Failed to read the stored device keys.")));
+
+	let DeviceKeys { signatures, .. } = serde_json::from_slice(stored).map_err(damaged)?;
+	let stored: JsonObject = serde_json::from_slice(stored).map_err(damaged)?;
+	let new_signatures = uploaded.deserialize()?.signatures;
+	let object: JsonObject = uploaded.deserialize_as_unchecked()?;
+
+	if !same_signed_part(&stored, &object) {
+		return Ok(Some(Cow::Borrowed(uploaded)));
+	}
+
+	if includes(&signatures, &new_signatures) {
+		return Ok(None);
+	}
+
+	with_signatures(object, &merge_signatures(signatures, new_signatures))
+		.map(Cow::Owned)
+		.map(Some)
+}
+
+fn same_signed_part(one: &JsonObject, other: &JsonObject) -> bool {
+	signed_fields(one)
+		.count()
+		.eq(&signed_fields(other).count())
+		&& signed_fields(one).all(|(field, value)| other.get(field) == Some(value))
+}
+
+/// The fields of a key object that its signatures cover.
+///
+/// They come in the object's own order.
+fn signed_fields(key: &JsonObject) -> impl Iterator<Item = (&String, &serde_json::Value)> {
+	key.iter()
+		.filter(|(field, _)| !matches!(field.as_str(), "signatures" | "unsigned"))
+}
+
+// After a reset, a stored key may still carry the signature of the key replaced.
+fn is_signed_alike(
+	stored: &CrossSigningOrDeviceSignatures,
+	uploaded: &CrossSigningOrDeviceSignatures,
+	root: &CrossSigningKey,
+) -> bool {
+	if is_signed_by(stored, root) {
+		return is_signed_by(uploaded, root);
+	}
+
+	stored
+		.get(&root.user_id)
+		.eq(&uploaded.get(&root.user_id))
+}
+
+fn is_signed_by(signatures: &CrossSigningOrDeviceSignatures, root: &CrossSigningKey) -> bool {
+	let is_root = |signer: &str| {
+		root.keys
+			.keys()
+			.any(|key_id| key_id.as_str() == signer)
+	};
+
+	signatures
+		.get(&root.user_id)
+		.into_iter()
+		.flat_map(BTreeMap::keys)
+		.any(|signer| is_root(signer.as_str()))
+}
+
+fn includes(
+	stored: &CrossSigningOrDeviceSignatures,
+	uploaded: &CrossSigningOrDeviceSignatures,
+) -> bool {
+	uploaded.iter().all(|(signer, signatures)| {
+		let stored = stored.get(signer);
+
+		signatures.iter().all(|(key_id, signature)| {
+			stored
+				.and_then(|of| of.get(key_id))
+				.eq(&Some(signature))
+		})
+	})
+}
+
+/// Merges signatures per signer and key ID.
+///
+/// The later ones win where both carry one.
+fn merge_signatures<Later>(
+	mut earlier: CrossSigningOrDeviceSignatures,
+	later: Later,
+) -> CrossSigningOrDeviceSignatures
+where
+	Later: IntoIterator<Item = Signature>,
+{
+	earlier.extend(later);
+	earlier
+}
+
+fn with_signatures<T>(
+	mut key: JsonObject,
+	signatures: &CrossSigningOrDeviceSignatures,
+) -> Result<Raw<T>> {
+	key.insert("signatures".into(), serde_json::to_value(signatures)?);
+
+	Ok(Raw::from_json_value(&key.into()))
+}
+
 /// Stores a user's cross-signing keys and points the user at them.
 ///
 /// Every key given is parsed before any is written, and a key not given keeps
-/// the one stored. `notify` announces the keys on the device list once written.
+/// the one stored. A local user's upload is refused whole when a key is not
+/// named by its public key, has the ID of one of their devices, or lacks the
+/// signature it needs from the master key. `notify` announces the keys on the
+/// device list once written.
 #[implement(super::Service)]
 pub async fn add_cross_signing_keys(
 	&self,
@@ -726,7 +925,10 @@ pub async fn add_cross_signing_keys(
 	user_signing_key: &Option<Raw<CrossSigningKey>>,
 	notify: bool,
 ) -> Result {
-	// TODO: Check signatures
+	let is_local = self.services.globals.user_is_local(user_id);
+
+	// Held from the check to the write, so no root key is replaced in between.
+	let _lock = self.replacing_keys.lock(user_id).await;
 	let keys: ParsedKeys<'_> = [
 		(master_key, "Master", &self.db.userid_masterkeyid),
 		(self_signing_key, "Self-signing", &self.db.userid_selfsigningkeyid),
@@ -735,14 +937,26 @@ pub async fn add_cross_signing_keys(
 	.into_iter()
 	.filter_map(|(key, label, pointers)| Some((key.as_ref()?, label, pointers)))
 	.map(|(key, label, pointers)| {
-		parse_cross_signing_key(key, label)
-			.and_then(|parsed| single_public_key(parsed.keys.into_values(), label))
-			.map(|public_key| (key, public_key, pointers))
+		let parsed = parse_cross_signing_key(key, label)?;
+		let (key_id, public_key) = single_public_key(parsed.keys.into_iter(), label)?;
+
+		if is_local && key_id.as_str().strip_prefix("ed25519:") != Some(public_key.as_str()) {
+			return Err!(Request(InvalidParam("{label} key is not named by its public key.")));
+		}
+
+		Ok((key, public_key, pointers))
 	})
 	.collect::<Result<_>>()?;
 
+	if is_local {
+		let signed = [self_signing_key, user_signing_key];
+
+		self.check_signed_by_master_key(user_id, master_key.as_ref(), signed)
+			.await?;
+	}
+
 	self.store_cross_signing_keys(user_id, &keys)
-		.await;
+		.await?;
 
 	if notify {
 		self.mark_device_key_update(user_id, DeviceListChange::CrossSigning)
@@ -750,6 +964,65 @@ pub async fn add_cross_signing_keys(
 	}
 
 	Ok(())
+}
+
+/// Refuses uploaded keys that the user's master key did not sign.
+///
+/// The master key is the one uploaded with them, else the one stored, and needs
+/// no signature itself. A signature covers a key's JSON as it was sent.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn check_signed_by_master_key(
+	&self,
+	user_id: &UserId,
+	master_key: Option<&Raw<CrossSigningKey>>,
+	keys: [&Option<Raw<CrossSigningKey>>; 2],
+) -> Result {
+	if keys.iter().all(|key| key.is_none()) {
+		return Ok(());
+	}
+
+	let stored = match master_key {
+		| Some(_) => None,
+		| None => self
+			.get_master_key(user_id, &|_| false)
+			.await
+			.present()?,
+	};
+
+	let master_key = master_key
+		.or(stored.as_ref())
+		.ok_or_else(|| err!(Request(MissingParam("No master signing key is available."))))?;
+
+	let parsed = parse_cross_signing_key(master_key, "Master")?;
+	let (key_id, public_key) = single_public_key(parsed.keys.into_iter(), "Master")?;
+
+	keys.into_iter()
+		.flatten()
+		.try_for_each(|key| check_key_signature(user_id, key_id.as_str(), &public_key, key))
+		.map_err(|e| {
+			err!(Request(InvalidSignature("A key is not signed by the master key: {e}")))
+		})
+}
+
+fn check_key_signature(
+	user_id: &UserId,
+	key_id: &str,
+	public_key: &str,
+	key: &Raw<CrossSigningKey>,
+) -> Result {
+	let key: serde_json::Value = key.deserialize_as_unchecked()?;
+	let signature = key
+		.get("signatures")
+		.and_then(|signatures| signatures.get(user_id.as_str()))
+		.and_then(|signatures| signatures.get(key_id))
+		.and_then(serde_json::Value::as_str)
+		.ok_or_else(|| err!("no signature by {key_id}"))?;
+
+	let key_id = <&SigningKeyId<AnyKeyName>>::try_from(key_id)?;
+	let canonical = canonical_key(&key)?;
+
+	verify_signature(user_id, key_id, public_key, signature, canonical.as_bytes()).map(drop)
 }
 
 /// Stores a remote user's master key, keeping the signatures our copy carries.
@@ -775,22 +1048,13 @@ pub async fn store_remote_master_key(
 	let public_key = single_public_key(remote.keys.values(), "Master")?.clone();
 	let _lock = self.lock_key(user_id, &public_key).await;
 
-	let ours = self
-		.db
-		.keyid_key
-		.qry(&(user_id, &public_key))
-		.await
-		.optional()?
-		.map(|stored| stored.deserialized())
-		.transpose()
-		.inspect_err(|error| warn!(%user_id, %error, "Replacing an unreadable master key."))
-		.ok()
-		.flatten()
-		.map(|Json(ours): Json<CrossSigningKey>| ours);
+	let merged = self
+		.keep_signatures(user_id, &public_key, master_key)
+		.await?;
 
-	let merged = Raw::new(&with_our_signatures(remote, ours))?;
+	let row = (&merged, public_key.as_str(), &self.db.userid_masterkeyid);
 
-	self.put_cross_signing_keys(user_id, &[(&merged, public_key, &self.db.userid_masterkeyid)]);
+	self.put_cross_signing_keys(user_id, once(row));
 
 	Ok(())
 }
@@ -813,34 +1077,112 @@ fn single_public_key<T>(public_keys: impl Iterator<Item = T>, label: &str) -> Re
 		.ok_or_else(|| err!(Request(InvalidParam("{label} key contained no key."))))
 }
 
-/// Adds our copy's signatures to a remote key.
-///
-/// Signatures merge per signer and key ID, ours replacing the remote's where
-/// both carry one.
-fn with_our_signatures(
-	mut remote: CrossSigningKey,
-	ours: Option<CrossSigningKey>,
-) -> CrossSigningKey {
-	remote
-		.signatures
-		.extend(ours.into_iter().flat_map(|ours| ours.signatures));
-
-	remote
-}
-
 /// Writes parsed cross-signing keys while their rows are locked.
 ///
-/// The rows are locked against signature merges, in public key order, until
-/// the keys are written.
+/// A key stored before keeps the signatures it gained from others. The rows are
+/// locked against signature merges and against a device created under the same
+/// ID, in public key order, until the keys are written. A device
+/// and a cross-signing key share a row by ID, so a local user's keys are
+/// refused before any write when one names a device of theirs; a device lookup
+/// that fails refuses them too.
 #[implement(super::Service)]
-async fn store_cross_signing_keys(&self, user_id: &UserId, keys: &[ParsedKey<'_>]) {
+async fn store_cross_signing_keys(&self, user_id: &UserId, keys: &[ParsedKey<'_>]) -> Result {
 	let public_keys = keys
 		.iter()
 		.map(|(_, public_key, _)| public_key.as_str());
 
-	let _locks = self.lock_keys(user_id, public_keys).await;
+	let _locks = self.lock_keys(user_id, public_keys.clone()).await;
 
-	self.put_cross_signing_keys(user_id, keys);
+	let device_ids = public_keys.map(<&DeviceId>::from);
+
+	if self.services.globals.user_is_local(user_id)
+		&& device_ids
+			.try_stream()
+			.wide_and_then(|device_id| self.try_device_exists(user_id, device_id))
+			.try_any(ready)
+			.await?
+	{
+		return Err!(Request(Forbidden("Key ID in use")));
+	}
+
+	let merged: CrossSigningKeys = keys
+		.iter()
+		.try_stream()
+		.wide_and_then(|(key, public_key, _)| self.keep_signatures(user_id, public_key, key))
+		.try_collect()
+		.await?;
+
+	let rows = merged
+		.iter()
+		.zip(keys)
+		.map(|(key, (_, public_key, pointers))| (key, public_key.as_str(), *pointers));
+
+	self.put_cross_signing_keys(user_id, rows);
+
+	Ok(())
+}
+
+/// Returns a cross-signing key with the signatures of the copy at its row.
+///
+/// A copy that cannot be read lends none. The caller holds the row's lock.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn keep_signatures(
+	&self,
+	user_id: &UserId,
+	public_key: &str,
+	key: &Raw<CrossSigningKey>,
+) -> Result<Raw<CrossSigningKey>> {
+	let kept = self
+		.db
+		.keyid_key
+		.qry(&(user_id, public_key))
+		.await
+		.present()?
+		.map(|stored| {
+			stored
+				.deserialized()
+				.and_then(|stored| add_signatures(user_id, key, &stored))
+		})
+		.transpose()
+		.inspect_err(|error| warn!(%user_id, %error, "Replacing an unreadable key."))
+		.ok()
+		.flatten()
+		.unwrap_or_else(|| key.clone());
+
+	Ok(kept)
+}
+
+/// Adds the signatures of our copy to a cross-signing key.
+///
+/// Where both carry one, the new key's wins for the owner's signatures and ours
+/// for everyone else's. None of ours are kept if the signed fields differ, and
+/// the new key's other fields stay as they were sent.
+pub fn add_signatures(
+	owner: &UserId,
+	key: &Raw<CrossSigningKey>,
+	ours: &Raw<CrossSigningKey>,
+) -> Result<Raw<CrossSigningKey>> {
+	let object: JsonObject = key.deserialize_as_unchecked()?;
+	let our_object: JsonObject = ours.deserialize_as_unchecked()?;
+
+	if !same_signed_part(&object, &our_object) {
+		return Ok(key.clone());
+	}
+
+	let signatures = key.deserialize()?.signatures;
+	let ours = ours.deserialize()?.signatures;
+
+	let owner_signatures: Vec<Signature> = signatures
+		.get(owner)
+		.into_iter()
+		.flatten()
+		.map(|(key_id, signature)| (owner.to_owned(), key_id.clone(), signature.clone()))
+		.collect();
+
+	let merged = merge_signatures(signatures, ours);
+
+	with_signatures(object, &merge_signatures(merged, owner_signatures))
 }
 
 /// Locks one user's cross-signing key rows, named by their public keys.
@@ -863,7 +1205,10 @@ where
 /// Each row is keyed by user and public key, and the keys and pointers are
 /// written in one transaction.
 #[implement(super::Service)]
-fn put_cross_signing_keys(&self, user_id: &UserId, keys: &[ParsedKey<'_>]) {
+fn put_cross_signing_keys<'a, Keys>(&self, user_id: &UserId, keys: Keys)
+where
+	Keys: Iterator<Item = KeyWrite<'a>>,
+{
 	let mut txn = self.services.db.txn();
 
 	for (key, public_key, pointers) in keys {
@@ -1500,6 +1845,10 @@ impl TryFrom<u8> for DeviceListChangeKind {
 	}
 }
 
+/// Reads the identity keys of a device, without a name for it.
+///
+/// A client may have uploaded one in the unsigned part of its keys. Only a
+/// server adds the name there, for whoever may see it.
 #[implement(super::Service)]
 pub async fn get_device_keys<'a>(
 	&'a self,
@@ -1512,92 +1861,145 @@ pub async fn get_device_keys<'a>(
 		.qry(&key_id)
 		.await
 		.deserialized()
+		.and_then(without_device_name)
+}
+
+fn without_device_name(keys: Raw<DeviceKeys>) -> Result<Raw<DeviceKeys>> {
+	const NAME: &str = "device_display_name";
+
+	let unsigned: Option<RawFields<'_>> = keys.get_field("unsigned").ok().flatten();
+	let Some(unsigned) = unsigned.filter(|unsigned| unsigned.contains_key(NAME)) else {
+		return Ok(keys);
+	};
+
+	let unsigned: RawFields<'_> = unsigned
+		.into_iter()
+		.filter(|(field, _)| field != NAME)
+		.collect();
+
+	let unsigned = to_raw_value(&unsigned)?;
+	let fields: RawFields<'_> = keys.deserialize_as_unchecked()?;
+	let fields: RawFields<'_> = fields
+		.into_iter()
+		.chain(once(("unsigned".into(), &*unsigned)))
+		.collect();
+
+	Ok(Raw::from_json(to_raw_value(&fields)?))
 }
 
 /// Reads the cross-signing key stored at one row of the key table.
 ///
 /// `row_key` is the serialized user ID and public key naming the row, the form
-/// the user's pointer rows store, never a key ID. The sender sees every
-/// signature on their own key; anyone else sees only the owner's and those
-/// `allowed_signatures` accepts.
+/// the user's pointer rows store, never a key ID. The key comes back with its
+/// owner's signatures and those `allowed_signatures` accepts, whoever asks, so
+/// not even the owner learns of the others.
 #[implement(super::Service)]
 pub async fn get_key<F>(
 	&self,
 	row_key: &[u8],
-	sender_user: Option<&UserId>,
 	user_id: &UserId,
 	allowed_signatures: &F,
 ) -> Result<Raw<CrossSigningKey>>
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
 {
-	let key: serde_json::Value = self
+	let key: Raw<CrossSigningKey> = self
 		.db
 		.keyid_key
 		.get(row_key)
 		.await
 		.deserialized()?;
 
-	let cleaned = clean_signatures(key, sender_user, user_id, allowed_signatures)?;
-	let raw_value = serde_json::value::to_raw_value(&cleaned)?;
-
-	Ok(Raw::from_json(raw_value))
+	visible_signatures(&key, user_id, allowed_signatures)
 }
 
 /// Reads a user's master key through its pointer row.
 ///
-/// An absent pointer errs as not found. Signatures narrow as in `get_key`.
+/// An absent pointer errs as not found, and a pointer naming a missing key as
+/// a database error. Signatures narrow as in `get_key`.
 #[implement(super::Service)]
 pub async fn get_master_key<F>(
 	&self,
-	sender_user: Option<&UserId>,
 	user_id: &UserId,
 	allowed_signatures: &F,
 ) -> Result<Raw<CrossSigningKey>>
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
 {
-	let row_key = self.db.userid_masterkeyid.get(user_id).await?;
-
-	self.get_key(&row_key, sender_user, user_id, allowed_signatures)
+	self.get_pointed_key(&self.db.userid_masterkeyid, user_id, allowed_signatures)
 		.await
 }
 
 /// Reads a user's self-signing key through its pointer row.
 ///
-/// An absent pointer errs as not found. Signatures narrow as in `get_key`.
+/// An absent pointer errs as not found, and a pointer naming a missing key as
+/// a database error. Signatures narrow as in `get_key`.
 #[implement(super::Service)]
 pub async fn get_self_signing_key<F>(
 	&self,
-	sender_user: Option<&UserId>,
 	user_id: &UserId,
 	allowed_signatures: &F,
 ) -> Result<Raw<CrossSigningKey>>
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
 {
-	let row_key = self
-		.db
-		.userid_selfsigningkeyid
-		.get(user_id)
-		.await?;
-
-	self.get_key(&row_key, sender_user, user_id, allowed_signatures)
+	self.get_pointed_key(&self.db.userid_selfsigningkeyid, user_id, allowed_signatures)
 		.await
 }
 
 /// Reads a user's user-signing key through its pointer row.
 ///
-/// An absent pointer errs as not found. The stored signatures come back whole,
-/// unlike the master and self-signing readers.
+/// An absent pointer errs as not found, and a pointer naming a missing key as
+/// a database error. The stored signatures come back whole, unlike those
+/// `get_master_key` and `get_self_signing_key` return.
 #[implement(super::Service)]
 pub async fn get_user_signing_key(&self, user_id: &UserId) -> Result<Raw<CrossSigningKey>> {
-	self.db
+	let row_key = self
+		.db
 		.userid_usersigningkeyid
 		.get(user_id)
-		.and_then(|row_key| self.db.keyid_key.get(&*row_key))
+		.await?;
+
+	self.db
+		.keyid_key
+		.get(&*row_key)
+		.map_err(dangling)
 		.await
 		.deserialized()
+}
+
+/// Reads the key a user's row in `pointers` names.
+///
+/// An absent pointer errs as not found, and a pointer naming a missing key as
+/// a database error. Signatures narrow as in `get_key`.
+#[implement(super::Service)]
+async fn get_pointed_key<F>(
+	&self,
+	pointers: &Arc<Map>,
+	user_id: &UserId,
+	allowed_signatures: &F,
+) -> Result<Raw<CrossSigningKey>>
+where
+	F: Fn(&UserId) -> bool + Send + Sync,
+{
+	let row_key = pointers.get(user_id).await?;
+
+	self.get_key(&row_key, user_id, allowed_signatures)
+		.map_err(dangling)
+		.await
+}
+
+/// Reads a missing key row behind a present pointer as damage.
+///
+/// The pointer says the user has the key, so its row's absence must not read
+/// as a user without one: the cross-signing upload skips authentication for
+/// that.
+fn dangling(error: Error) -> Error {
+	match error {
+		| error if error.is_missing() =>
+			err!(Database("A cross-signing key pointer names a missing key row.")),
+		| error => error,
+	}
 }
 
 /// Parses a master key, refusing a key carrying no public key or several.
@@ -1614,33 +2016,47 @@ pub fn parse_master_key(
 	Ok((row, master_key))
 }
 
-/// Ensure that a user only sees signatures from themselves and the target user
+/// Returns a key with its owner's signatures and those `allowed_signatures`
+/// accepts.
+///
+/// The owner gets no exception, or they would learn who verified them. The
+/// key's other fields stay as they are.
+pub fn visible_signatures<F, T>(
+	key: &Raw<T>,
+	user_id: &UserId,
+	allowed_signatures: &F,
+) -> Result<Raw<T>>
+where
+	F: Fn(&UserId) -> bool + Send + Sync,
+{
+	let key = key.deserialize_as_unchecked()?;
+
+	clean_signatures(key, user_id, allowed_signatures).map(|key| Raw::from_json_value(&key))
+}
+
 fn clean_signatures<F>(
 	mut cross_signing_key: serde_json::Value,
-	sender_user: Option<&UserId>,
 	user_id: &UserId,
 	allowed_signatures: &F,
 ) -> Result<serde_json::Value>
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
 {
+	let is_shown = |signer: &str| {
+		<&UserId>::try_from(signer)
+			.map(|signer| signer == user_id || allowed_signatures(signer))
+			.map_err(|e| err!(Database("Invalid user ID in database: {e}")))
+	};
+
 	if let Some(signatures) = cross_signing_key
 		.get_mut("signatures")
 		.and_then(|v| v.as_object_mut())
 	{
-		// Don't allocate for the full size of the current signatures, but require
-		// at most one resize if nothing is dropped
-		let new_capacity = signatures.len() / 2;
-		for (user, signature) in
-			mem::replace(signatures, serde_json::Map::with_capacity(new_capacity))
-		{
-			let sid = <&UserId>::try_from(user.as_str())
-				.map_err(|e| err!(Database("Invalid user ID in database: {e}")))?;
-
-			if sender_user == Some(user_id) || sid == user_id || allowed_signatures(sid) {
-				signatures.insert(user, signature);
-			}
-		}
+		*signatures = take(signatures)
+			.into_iter()
+			.map(|(signer, signature)| Ok(is_shown(&signer)?.then_some((signer, signature))))
+			.filter_map(Result::transpose)
+			.collect::<Result<_>>()?;
 	}
 
 	Ok(cross_signing_key)
@@ -1672,6 +2088,27 @@ mod tests {
 				deserialize_from_slice(&bytes).expect("decode device change");
 
 			assert_eq!(decoded, record);
+		}
+	}
+
+	#[test]
+	fn device_keys_come_without_a_name() {
+		let named = serde_json::json!({"device_display_name": "Laptop", "kept": 1});
+		let null = serde_json::json!({"device_display_name": null, "kept": 1});
+		let unnamed = serde_json::json!({"kept": 1});
+		let other = serde_json::json!("device_display_name");
+
+		for (unsigned, expected) in
+			[(&named, &unnamed), (&null, &unnamed), (&unnamed, &unnamed), (&other, &other)]
+		{
+			let keys =
+				|unsigned| serde_json::json!({"device_id": "DEVICE", "unsigned": unsigned});
+
+			let answer = without_device_name(Raw::from_json_value(&keys(unsigned)))
+				.and_then(|keys| Ok(keys.deserialize_as_unchecked::<serde_json::Value>()?))
+				.expect("device keys");
+
+			assert_eq!(answer, keys(expected));
 		}
 	}
 

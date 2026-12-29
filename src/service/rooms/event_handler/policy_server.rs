@@ -25,31 +25,39 @@ use ruma::{
 	signatures::{to_canonical_json_string_for_signing, verify_canonical_json_bytes},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value as JsonValue, value::to_raw_value};
+use serde_json::{Map as JsonObject, Value as JsonValue, value::to_raw_value};
 use tokio::time::timeout;
 use tuwunel_core::{
 	Error, Result, at,
 	config::rooms::PolicyServer,
 	debug, err, implement, trace,
-	utils::{BoolExt as _, result::LogErr, time::now_secs},
+	utils::{
+		BoolExt as _,
+		result::LogErr,
+		time::{duration_since_epoch, now_secs, until},
+	},
 	warn,
 };
 use tuwunel_database::{Cbor, Deserialized};
 use tuwunel_matrix::{
 	Event,
-	pdu::{check_local_size, into_outgoing_federation},
+	pdu::{PduEvent, check_local_size, into_outgoing_federation},
 	room_version::rules as room_version_rules,
 };
 
+use self::relay::{relayed, relayed_limit};
 use crate::federation::{Classification, ShouldAttempt, is_local_refusal};
 
+mod relay;
 #[cfg(test)]
 mod tests;
 
-/// MSC4284 unstable state event type. The merged spec stabilised this to
-/// `m.room.policy`, but the reference policy server (and Element's default
-/// deployments as of 2026-05) still write the unstable type with the singular
-/// `public_key` field; reading both keeps the gate live for those rooms.
+/// MSC4284 unstable state event type.
+///
+/// The merged spec stabilised this to `m.room.policy`, but the reference policy
+/// server (and Element's default deployments as of 2026-05) still write the
+/// unstable type with the singular `public_key` field; reading it in a room
+/// without the stable event keeps the gate live there.
 const UNSTABLE_POLICY_TYPE: &str = "org.matrix.msc4284.policy";
 const POLICY_REFUSAL_TTL: Duration = Duration::from_hours(24);
 
@@ -89,6 +97,18 @@ pub enum PolicyCheck {
 pub struct OutgoingPolicy {
 	policy: RoomPolicyEventContent,
 	room_version: RoomVersionId,
+
+	/// A shorter wait for the answer than the configured one.
+	limit: Option<Duration>,
+}
+
+impl OutgoingPolicy {
+	/// Gives the policy server no longer than this to answer.
+	///
+	/// The configured `request_timeout` still ends a longer wait. An answer that
+	/// comes too late is no verdict, as after that timeout.
+	#[must_use]
+	pub fn answer_within(self, limit: Duration) -> Self { Self { limit: Some(limit), ..self } }
 }
 
 /// Outcome of a `/sign` round-trip to the policy server.
@@ -116,6 +136,10 @@ enum FetchOutcome {
 enum NoVerdict {
 	/// It answered with an error other than a refusal.
 	Failed(RumaError),
+
+	/// It limited this server's requests and named no wait, so this server's own
+	/// pause stands in for it.
+	Limited(RumaError, Duration),
 
 	/// This server's configuration forbids contacting it.
 	NotPermitted,
@@ -158,33 +182,20 @@ enum PolicySigState {
 	},
 }
 
-/// Lenient deserialiser that accepts either the stable
-/// `public_keys: { ed25519: ... }` shape or the MSC4284 unstable singular
-/// `public_key: <ed25519>` shape, and folds the latter into the former.
+/// Content of an `m.room.policy` event, as far as it is read.
+///
+/// Only the ed25519 key is read, so another algorithm's malformed key does not
+/// turn the policy server off.
 #[derive(Deserialize)]
-struct UnstablePolicyContent {
+struct Content {
 	via: OwnedServerName,
-
-	#[serde(default)]
-	public_keys: BTreeMap<SigningKeyAlgorithm, Base64>,
-
-	#[serde(default)]
-	public_key: Option<Base64>,
+	public_keys: JsonObject<String, JsonValue>,
 }
 
-#[implement(UnstablePolicyContent)]
-fn into_stable(
-	Self { via, mut public_keys, public_key }: Self,
-) -> Option<RoomPolicyEventContent> {
-	if let Some(key) = public_key {
-		public_keys
-			.entry(SigningKeyAlgorithm::Ed25519)
-			.or_insert(key);
-	}
-
-	let ed25519 = public_keys.remove(&SigningKeyAlgorithm::Ed25519)?;
-
-	Some(RoomPolicyEventContent::new(via, ed25519))
+#[derive(Deserialize)]
+struct UnstableContent {
+	via: OwnedServerName,
+	public_key: Base64,
 }
 
 impl PartialEq for OutgoingPolicy {
@@ -235,34 +246,55 @@ fn current_policy_state(
 		.filter(|&PolicySigState::Refused { until_secs }| until_secs > current_secs)
 }
 
-/// Returns the room's policy event content when a policy server is in effect:
-/// state event present (stable `m.room.policy`, falling back to MSC4284's
-/// unstable `org.matrix.msc4284.policy`), parses cleanly under either the
-/// stable `public_keys` map or the unstable singular `public_key` field, and
-/// the `via` server has a joined user in the room. Any failure returns `None`,
-/// signalling "no policy server configured" so the caller skips the gate
-/// entirely.
+/// Returns the room's policy when a policy server is in effect.
+///
+/// A stable `m.room.policy` event governs alone, valid or not, so emptying or
+/// redacting it turns the policy off. MSC4284's unstable event is read only in a
+/// room without a stable one. A policy that does not parse, or whose `via`
+/// server has no joined user in the room, is `None`, and the caller skips the
+/// gate entirely.
 #[implement(super::Service)]
 pub async fn lookup_policy_server(&self, room_id: &RoomId) -> Option<RoomPolicyEventContent> {
 	let read = async |event_type: &StateEventType| {
 		self.services
 			.state_accessor
-			.room_state_get_content::<UnstablePolicyContent>(room_id, event_type, "")
+			.room_state_get(room_id, event_type, "")
 			.await
 			.ok()
-			.and_then(UnstablePolicyContent::into_stable)
 	};
 
-	let content = match read(&StateEventType::RoomPolicy).await {
-		| Some(content) => content,
-		| None => read(&StateEventType::from(UNSTABLE_POLICY_TYPE.to_owned())).await?,
-	};
+	let policy = match read(&StateEventType::RoomPolicy).await {
+		| Some(event) => stable_policy(&event),
+		| None =>
+			read(&UNSTABLE_POLICY_TYPE.to_owned().into())
+				.map(|event| event.as_ref().and_then(unstable_policy))
+				.await,
+	}?;
 
 	self.services
 		.state_cache
-		.server_in_room(&content.via, room_id)
+		.server_in_room(&policy.via, room_id)
 		.await
-		.then_some(content)
+		.then_some(policy)
+}
+
+fn stable_policy(event: &PduEvent) -> Option<RoomPolicyEventContent> {
+	let Content { via, public_keys } = event.get_content().ok()?;
+	let ed25519 = Base64::deserialize(public_keys.get("ed25519")?).ok()?;
+
+	Some(RoomPolicyEventContent::new(via, ed25519))
+}
+
+/// Reads the unstable event, whose key has either the stable shape or the
+/// singular one.
+///
+/// The stable shape wins where an event carries both.
+fn unstable_policy(event: &PduEvent) -> Option<RoomPolicyEventContent> {
+	stable_policy(event).or_else(|| {
+		let UnstableContent { via, public_key } = event.get_content().ok()?;
+
+		Some(RoomPolicyEventContent::new(via, public_key))
+	})
 }
 
 /// MSC4284: ask the room's policy server to sign an outgoing event.
@@ -320,7 +352,7 @@ pub async fn outgoing_policy(
 		.await
 		.ok()?;
 
-	Some(OutgoingPolicy { policy, room_version })
+	Some(OutgoingPolicy { policy, room_version, limit: None })
 }
 
 /// MSC4284: ask a room's policy server to sign an outgoing event.
@@ -359,7 +391,7 @@ where
 #[implement(super::Service)]
 async fn outbound_verdict<E>(
 	&self,
-	OutgoingPolicy { policy, room_version }: &OutgoingPolicy,
+	OutgoingPolicy { policy, room_version, limit }: &OutgoingPolicy,
 	pdu_json: &CanonicalJsonObject,
 	pdu: &E,
 ) -> Result<Option<String>>
@@ -373,7 +405,7 @@ where
 	}
 
 	let outcome = self
-		.fetch_policy_signature(policy, pdu_json, room_version)
+		.fetch_policy_signature(policy, pdu_json, room_version, *limit)
 		.await;
 
 	if let FetchOutcome::Refused(remote) = &outcome {
@@ -403,7 +435,7 @@ where
 
 fn folded(
 	mut pdu_json: CanonicalJsonObject,
-	OutgoingPolicy { policy, room_version }: &OutgoingPolicy,
+	OutgoingPolicy { policy, room_version, .. }: &OutgoingPolicy,
 	signature: String,
 ) -> Result<CanonicalJsonObject> {
 	insert_policy_signature(&mut pdu_json, &policy.via, signature);
@@ -433,49 +465,6 @@ fn refusal_error(remote: Option<RumaError>) -> Error {
 	})
 }
 
-/// Relays a policy server's error answer to the client.
-///
-/// The answer goes out verbatim, except where it would speak for the user's
-/// own login or account: a 401 goes out as 403, and an errcode describing the
-/// user's session, account or homeserver as 403 `M_FORBIDDEN`, keeping only
-/// the policy server's message.
-fn relayed(remote: RumaError) -> Error {
-	let status = if remote.status_code == StatusCode::UNAUTHORIZED {
-		StatusCode::FORBIDDEN
-	} else {
-		remote.status_code
-	};
-
-	let error = match remote.body {
-		| ErrorBody::Standard(StandardErrorBody { kind, message })
-			if describes_client_session(&kind) =>
-		{
-			let body = StandardErrorBody::new(ErrorKind::forbidden(), message);
-
-			RumaError::new(StatusCode::FORBIDDEN, ErrorBody::Standard(body))
-		},
-		| body => RumaError::new(status, body),
-	};
-
-	Error::Ruma(error)
-}
-
-/// Whether an errcode speaks of the user's own session, account or homeserver.
-///
-/// These describe the user's own session, account or homeserver, which a third
-/// party cannot speak for.
-fn describes_client_session(kind: &ErrorKind) -> bool {
-	matches!(
-		kind,
-		ErrorKind::UnknownToken(_)
-			| ErrorKind::MissingToken
-			| ErrorKind::UserDeactivated
-			| ErrorKind::UserLocked
-			| ErrorKind::UserSuspended
-			| ErrorKind::ResourceLimitExceeded(_)
-	) || kind.errcode().as_str() == "M_CONSENT_NOT_GIVEN"
-}
-
 /// Asks the room's policy server to sign an event, unless it is backed off.
 ///
 /// The answer is classified for each caller to react to; a returned signature
@@ -493,6 +482,7 @@ async fn fetch_policy_signature(
 	policy: &RoomPolicyEventContent,
 	pdu_json: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
+	limit: Option<Duration>,
 ) -> FetchOutcome {
 	let via = &policy.via;
 	let attempt = self.services.federation.should_attempt(via).await;
@@ -516,7 +506,8 @@ async fn fetch_policy_signature(
 		.policy_server
 		.request_timeout;
 
-	let limit = Duration::from_secs(timeout_secs);
+	let configured = Duration::from_secs(timeout_secs);
+	let limit = limit.map_or(configured, |limit| limit.min(configured));
 
 	// query-depth firewall
 	let request = self
@@ -526,7 +517,7 @@ async fn fetch_policy_signature(
 		.boxed();
 
 	match timeout(limit, request).await {
-		| Ok(Err(error)) => self.failed_fetch(via, error),
+		| Ok(Err(error)) => self.failed_fetch(via, error).await,
 		| Ok(Ok(response)) => {
 			let signature = response.ed25519_signature(via);
 			let outcome = signature_outcome(pdu_json, room_version, policy, signature);
@@ -618,9 +609,10 @@ fn verify_policy_signature(
 /// Logs and classifies a failed `/sign` request.
 ///
 /// A deadline a rate-limiting policy server names is recorded as its backoff.
-/// A refusal is left to the caller to log with the event it concerns.
+/// A rate limit that names none takes this server's own pause along for the
+/// client. A refusal is left to the caller to log with the event it concerns.
 #[implement(super::Service)]
-fn failed_fetch(&self, via: &ServerName, error: Error) -> FetchOutcome {
+async fn failed_fetch(&self, via: &ServerName, error: Error) -> FetchOutcome {
 	let error = standardized(error);
 
 	if let Error::Federation(_, remote) = &error
@@ -643,7 +635,34 @@ fn failed_fetch(&self, via: &ServerName, error: Error) -> FetchOutcome {
 		| _ => warn!(%via, %error, "policy server /sign failed"),
 	}
 
-	classify_fetch_error(error)
+	match classify_fetch_error(error) {
+		| FetchOutcome::NoVerdict(NoVerdict::Failed(remote)) if names_no_wait(&remote) => {
+			let pause = self.pause(via).await;
+
+			FetchOutcome::NoVerdict(NoVerdict::Limited(remote, pause))
+		},
+		| outcome => outcome,
+	}
+}
+
+fn names_no_wait(remote: &RumaError) -> bool {
+	match remote.error_kind() {
+		| Some(ErrorKind::LimitExceeded(limit)) => limit.retry_after.is_none(),
+		| _ => remote.status_code == StatusCode::TOO_MANY_REQUESTS,
+	}
+}
+
+/// The time until this server's own backoff lets it ask `via` again.
+///
+/// It is a second when no backoff runs, as zero would invite a retry at once.
+#[implement(super::Service)]
+async fn pause(&self, via: &ServerName) -> Duration {
+	let earliest_retry = match self.services.federation.should_attempt(via).await {
+		| ShouldAttempt::No { earliest_retry } => duration_since_epoch(earliest_retry),
+		| _ => Duration::ZERO,
+	};
+
+	until(earliest_retry)
 }
 
 /// Sorts a failed `/sign` request by what answered it.
@@ -819,6 +838,7 @@ fn outbound_signature(
 fn into_error(self, via: &ServerName) -> Error {
 	match self {
 		| Self::Failed(remote) => relayed(remote),
+		| Self::Limited(remote, pause) => relayed_limit(remote, pause),
 		| Self::NotPermitted => err!(Request(Forbidden(
 			"This server's configuration does not permit contacting the room's policy server."
 		))),
@@ -894,7 +914,7 @@ where
 	}
 
 	let outcome = self
-		.fetch_policy_signature(&policy, pdu_json, &room_version)
+		.fetch_policy_signature(&policy, pdu_json, &room_version, None)
 		.await;
 
 	if let FetchOutcome::Refused(remote) = &outcome {

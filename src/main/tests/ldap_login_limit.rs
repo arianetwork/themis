@@ -4,16 +4,17 @@
 use std::fmt::Display;
 
 use reqwest::StatusCode;
+use serde_json::json;
 use tuwunel_core::{
 	Err, Result,
-	ruma::{OwnedUserId, UserId},
+	ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UserId, thirdparty::Medium},
 };
 use tuwunel_service::Services;
 
 use self::{
-	directory::{Directory, PASSWORD as DIRECTORY_PASSWORD},
+	directory::{Directory, LISTED, PASSWORD as DIRECTORY_PASSWORD},
 	fixture::boot,
-	login::{expect_error, expect_signed_in, password_login},
+	login::{expect_error, expect_signed_in, login, password_login},
 };
 
 #[expect(
@@ -68,7 +69,7 @@ fn ldap_sign_in_takes_the_login_limits() -> Result {
 		direct_bind(services, base, &directory).await
 	})?;
 
-	// The directory finds nobody, so every name falls back to a local password.
+	// Only the listed name is found; the others fall back to a local password.
 	boot("ldap-login-search", common, async |services, base| {
 		search(services, base, &directory).await
 	})
@@ -77,9 +78,17 @@ fn ldap_sign_in_takes_the_login_limits() -> Result {
 #[tracing::instrument(level = "debug", skip(services, directory))]
 async fn direct_bind(services: &Services, base: &str, directory: &Directory) -> Result {
 	let owner = local_user(services, "owner")?;
+	let migrated = local_user(services, "migrated")?;
 	let guessed = local_user(services, "guessed")?;
 
+	// An account that had a local password first signs in with the directory's.
+	services
+		.users
+		.create(&migrated, Some(PASSWORD), None)
+		.await?;
+
 	signs_in_inside_the_burst(services, base, &owner, DIRECTORY_PASSWORD).await?;
+	signs_in_inside_the_burst(services, base, &migrated, DIRECTORY_PASSWORD).await?;
 	limited_past_the_burst(services, base, directory, &guessed).await
 }
 
@@ -87,14 +96,63 @@ async fn direct_bind(services: &Services, base: &str, directory: &Directory) -> 
 async fn search(services: &Services, base: &str, directory: &Directory) -> Result {
 	let nobody = local_user(services, "nobody")?;
 	let local = local_user(services, "local")?;
+	let listed = local_user(services, LISTED)?;
 
-	services
-		.users
-		.create(&local, Some(PASSWORD), None)
-		.await?;
+	for user_id in [&local, &listed] {
+		services
+			.users
+			.create(user_id, Some(PASSWORD), None)
+			.await?;
+	}
 
 	limited_past_the_burst(services, base, directory, &nobody).await?;
-	signs_in_inside_the_burst(services, base, &local, PASSWORD).await
+	address_reaches_the_directory(services, base, directory, &listed).await?;
+	signs_in_inside_the_burst(services, base, &local, PASSWORD).await?;
+	signs_in_inside_the_burst(services, base, &listed, DIRECTORY_PASSWORD).await
+}
+
+/// A bound email address is looked up as its user, and any other not at all.
+///
+/// The stand-in counts its connections, so an unknown address must open none.
+#[tracing::instrument(level = "debug", skip(services, directory))]
+async fn address_reaches_the_directory(
+	services: &Services,
+	base: &str,
+	directory: &Directory,
+	listed: &UserId,
+) -> Result {
+	let now = MilliSecondsSinceUnixEpoch::now();
+	let sign_in = async |address: &str| {
+		let identifier =
+			json!({"type": "m.id.thirdparty", "medium": "email", "address": address});
+
+		let body = json!({
+			"type": "m.login.password",
+			"identifier": identifier,
+			"password": DIRECTORY_PASSWORD,
+		});
+
+		login(services, base, &body).await
+	};
+
+	services
+		.threepid
+		.put_binding(listed, "listed@example.test", Medium::Email, now, now)
+		.await?;
+
+	let connections = directory.connections();
+	let (status, body) = sign_in("unknown@example.test").await?;
+
+	expect_error("an unknown address", status, &body, StatusCode::FORBIDDEN, FORBIDDEN)?;
+	assert_eq!(directory.connections(), connections, "no lookup for an unknown address");
+
+	let (status, body) = sign_in("listed@example.test").await?;
+
+	expect_signed_in("a bound address", status, &body)?;
+	assert!(directory.connections() > connections, "the directory checks the password");
+	assert_eq!(body["user_id"], listed.as_str());
+
+	Ok(())
 }
 
 fn local_user(services: &Services, localpart: &str) -> Result<OwnedUserId> {

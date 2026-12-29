@@ -19,7 +19,7 @@ use tuwunel_core::{
 	utils::{BoolExt, IterStream, ReadyExt, TryReadyExt},
 	warn,
 };
-use tuwunel_database::Deserialized;
+use tuwunel_database::deserialize_from_slice;
 
 use self::{
 	Rerun::{Clear, Refuse},
@@ -36,7 +36,7 @@ use self::{
 	import_conduit_profiles::migrate as import_conduit_profiles,
 	injectivity::{fix as fix_injectivity, mark_clean as mark_clean_injectivity},
 	markers::{
-		Marker, check_unknown as check_unknown_markers, present as stamped,
+		Marker, check_unknown as check_unknown_markers, loose_present, present as stamped,
 		remove as remove_marker, remove_each as remove_markers, stamp as stamp_marker,
 	},
 	migrate_media::migrate_media,
@@ -281,6 +281,7 @@ static RERUNS: &[(&str, Rerun)] = &[
 	("sentinel-passwords", Refuse(UNVERIFIED)),
 	("forbidden-usernames", Refuse(NO_REPAIR)),
 	("forbidden-aliases", Refuse(NO_REPAIR)),
+	("alias-listing", Refuse(RELIST)),
 	("joined-members", Refuse(UNVERIFIED)),
 	("foreign-moderation", Refuse(ADOPTION)),
 	("foreign-account-status", Refuse(ADOPTION)),
@@ -299,13 +300,16 @@ static RERUNS: &[(&str, Rerun)] = &[
 
 const NO_REPAIR: &str = "it has no repair";
 
+const RELIST: &str = "it has no repair; `!admin rooms alias set --force` lists an alias again, \
+                      and makes the server user its creator";
+
 const UNVERIFIED: &str = "a second run of its repair has not been verified safe";
 
 const MEDIA_CHECKUP: &str =
 	"its repair keeps no stamp and runs at every start while media.startup_check is set";
 
 const MEDIA_RENAME: &str =
-	"a second run of its repair can lose media files when media.compat_file_link is set";
+	"a second run would also bring back imported Conduit media deleted here since";
 
 const PROFILE_COPY: &str =
 	"its step also copies profile fields from older columns over the current ones";
@@ -357,7 +361,7 @@ pub(crate) async fn migrations(services: &Services) -> Result {
 
 	// Computed before check_server_name backfills SERVER_NAME_KEY, which would
 	// otherwise mask a Conduit-lineage database (it carries no foreign marker).
-	let foreign_lineage = is_foreign_lineage(services).await;
+	let foreign_lineage = is_foreign_lineage(services).await?;
 
 	check_database_version(services, foreign_lineage).await?;
 	check_server_name(services).await?;
@@ -382,15 +386,20 @@ pub(crate) async fn migrations(services: &Services) -> Result {
 	})
 }
 
-/// Whether the database comes from a foreign (non-tuwunel) lineage: it predates
-/// our SERVER_NAME_KEY stamp, or carries a conduwuit-lineage migration marker
-/// that persists even after we stamp ours. Must be read before the server_name
-/// backfill, which removes the first signal.
-async fn is_foreign_lineage(services: &Services) -> bool {
-	let global = &services.db["global"];
+/// Whether the database comes from a foreign (non-tuwunel) lineage.
+///
+/// A database predating our SERVER_NAME_KEY stamp is foreign, as is one
+/// carrying a conduwuit-lineage migration marker, which persists even after we
+/// stamp ours. Must be read before the server_name backfill, which removes the
+/// first signal. Only a missing record is absence; a failed read propagates.
+async fn is_foreign_lineage(services: &Services) -> Result<bool> {
+	let db = &services.db;
 
-	global.get(SERVER_NAME_KEY).await.is_not_found()
-		|| global.get(FOREIGN_LINEAGE_MARKER).await.is_ok()
+	if !loose_present(db, SERVER_NAME_KEY).await? {
+		return Ok(true);
+	}
+
+	loose_present(db, FOREIGN_LINEAGE_MARKER).await
 }
 
 /// Gate the discovered schema version before migrations and the server_name
@@ -417,22 +426,29 @@ async fn check_database_version(services: &Services, foreign_lineage: bool) -> R
 	Ok(())
 }
 
-/// Matrix resource ownership is based on the server name; changing it
-/// requires recreating the database from scratch. The marker is stamped
-/// once in fresh(); pre-marker databases are backfilled by probing for
-/// any user from the configured server.
+/// Matrix resource ownership is based on the server name.
+///
+/// Changing it requires recreating the database from scratch. The marker is
+/// stamped once in fresh(); pre-marker databases are backfilled by probing for
+/// any user from the configured server. Only a missing marker is backfilled;
+/// a failed read or a marker that does not decode refuses the start.
 async fn check_server_name(services: &Services) -> Result {
 	let server_name = &services.server.name;
 
-	let existing = services.db["global"]
+	let stamp = services.db["global"]
 		.get(SERVER_NAME_KEY)
 		.await
-		.deserialized::<String>();
+		.present()?;
+
+	let existing: Option<&str> = stamp
+		.as_deref()
+		.map(deserialize_from_slice)
+		.transpose()?;
 
 	match existing {
-		| Err(_) => backfill_server_name(services).await,
-		| Ok(existing) if existing.eq(server_name) => Ok(()),
-		| Ok(existing) => Err!(Database(
+		| None => backfill_server_name(services).await,
+		| Some(existing) if existing.eq(server_name) => Ok(()),
+		| Some(existing) => Err!(Database(
 			"Database belongs to {existing}; configured server name is {server_name}. Cannot \
 			 reuse."
 		)),
@@ -722,8 +738,8 @@ where
 /// The patterns are advisory rather than enforced retroactively, so a match
 /// only names the user or the alias in the log, as the forbidden name checks
 /// report them. The aliases are walked room by room, as listed in
-/// `roomid_shortroomid`, with no read for each alias. Neither walk runs when its
-/// own pattern list is empty or once shutdown begins.
+/// `roomid_shortroomid`, each read once to confirm its room. Neither walk runs
+/// when its own pattern list is empty or once shutdown begins.
 async fn warn_forbidden_names(services: &Services) -> Result {
 	let progress = &services.server.progress;
 

@@ -8,21 +8,15 @@
 //! to the sender alone, limits, deactivation, and a scheduled event surviving
 //! a restart.
 
-use std::{
-	env::{current_exe, var},
-	fs::remove_dir_all,
-	path::{Path, PathBuf},
-	process::Command,
-	time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use futures::{StreamExt, future::join3};
 use reqwest::{Method, Response, StatusCode, header::RETRY_AFTER};
-use serde_json::{Value, json};
+use serde_json::{Value, from_str, json};
 use tokio::time::sleep;
 use tuwunel::Args;
 use tuwunel_core::{
-	Err, Result, err, implement, is_equal_to,
+	Err, Result, implement, is_equal_to,
 	ruma::{
 		OwnedRoomId, RoomAliasId, RoomId, UserId,
 		events::{
@@ -33,11 +27,14 @@ use tuwunel_core::{
 	utils::{BoolExt, future::pending_after, stream::ReadyExt, time::now_millis},
 };
 use tuwunel_matrix::Event;
-use tuwunel_service::Services;
+use tuwunel_service::{Services, delayed_events::Event as DelayedEvent};
 
 use self::{
+	answered::answered,
 	client::{Client, accepted, field, poll_until, register},
-	fixture::{boot, boot_at},
+	fixture::{DatabasePath, boot, boot_at},
+	phases::{child_phase, run_phases},
+	query::query_path,
 	refused::refused,
 	require::require,
 };
@@ -51,6 +48,12 @@ mod answered;
 #[expect(dead_code, reason = "Only the raw GET is used.")]
 #[path = "client/get.rs"]
 mod get;
+
+#[path = "fixture/phases.rs"]
+mod phases;
+
+#[path = "client/query.rs"]
+mod query;
 
 #[path = "client/refused.rs"]
 mod refused;
@@ -66,8 +69,7 @@ const CALL_MEMBER: &str = "org.matrix.msc3401.call.member";
 const DELAY_ID: &str = "org.matrix.msc4140.delay_id";
 const FLAGS: [&str; 2] = ["org.matrix.msc4140", "org.matrix.msc4140.stable"];
 const CAPABILITIES: [&str; 2] = ["m.delayed_events", "org.matrix.msc4140.delayed_events"];
-const CHILD_DATABASE_ENV: &str = "DELAYED_EVENTS_TEST_DATABASE";
-const CHILD_PHASE_ENV: &str = "DELAYED_EVENTS_TEST_PHASE";
+const TIMELINE_ONE: &str = r#"{"room":{"timeline":{"limit":1}}}"#;
 const FIRE_DEADLINE: Duration = Duration::from_secs(10);
 
 // Long enough that nothing fires while a case inspects it.
@@ -79,8 +81,8 @@ const LONG: u64 = 60_000;
 /// since a database closed by this process stays locked to it.
 #[test]
 fn delayed_events() -> Result {
-	if let Ok(phase) = var(CHILD_PHASE_ENV) {
-		return restart_phase(&phase);
+	if let Some((phase, database)) = child_phase() {
+		return restart_phase(&phase, &database);
 	}
 
 	let limited = QUIET
@@ -98,18 +100,15 @@ fn delayed_events() -> Result {
 	survive_a_restart()
 }
 
-fn restart_phase(phase: &str) -> Result {
-	let database = var(CHILD_DATABASE_ENV).expect("delayed events child database is set");
-	let database = PathBuf::from(database);
-
+fn restart_phase(phase: &str, database: &Path) -> Result {
 	match phase {
-		| "schedule" => boot_at(&database, &["fresh"], QUIET, schedule_before_restart),
+		| "schedule" => boot_at(database, &["fresh"], QUIET, schedule_before_restart),
 		| "fire" => {
 			let started = now_millis();
+			let fire =
+				async |services: &Services, _: &str| fired_after_restart(services, started).await;
 
-			boot_at(&database, &[], QUIET, async |services: &Services, _: &str| {
-				fired_after_restart(services, started).await
-			})
+			boot_at(database, &[], QUIET, fire)
 		},
 		| _ => Err!("unknown delayed events phase: {phase}"),
 	}
@@ -136,6 +135,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	refused_before_storage(&alice, &bob).await?;
 	room_auth_checked_at_schedule(&bob, &room).await?;
 	delay_id_reaches_only_its_sender(services, &alice, &bob, &alice_id).await?;
+	banned_room_refuses_a_delayed_join(services, &alice, &bob, &bob_id).await?;
 	deactivation_removes_scheduled(services, &bob, &bob_id).await
 }
 
@@ -363,11 +363,11 @@ async fn tokenless_send_on_unstable_only(
 
 	let unstable = alice.client_url(UNSTABLE, &action);
 
-	accepted(tokenless(services, &unstable).await?).await?;
+	acted(tokenless(services, &unstable).await?).await?;
 
 	let sent = call_member_id(services, room, &state_key).await?;
 
-	accepted(tokenless(services, &unstable).await?).await?;
+	acted(tokenless(services, &unstable).await?).await?;
 
 	let cancel = alice.client_url(UNSTABLE, &format!("delayed_events/{delay_id}/cancel"));
 
@@ -379,6 +379,16 @@ async fn tokenless_send_on_unstable_only(
 	let event = alice.delayed(delay_id).await?;
 
 	assert_eq!(event["finalised"]["event_id"], sent.as_str(), "{event}");
+
+	Ok(())
+}
+
+// MSC4140: an action that succeeds answers 200 with an empty object.
+async fn acted(response: Response) -> Result {
+	let body = answered(response, StatusCode::OK).await?;
+	let body: Value = from_str(&body)?;
+
+	assert_eq!(body, json!({}), "an action answered with content");
 
 	Ok(())
 }
@@ -469,21 +479,22 @@ async fn failed_sends_are_kept(
 		.schedule_dedicated(room, "m.room.message", "explicit", &json!({ "body": "x" }))
 		.await?;
 
-	// Long enough that the sender is suspended before this falls due.
-	let path = format!("rooms/{room}/send/m.room.message/fails?org.matrix.msc4140.delay=3000");
-	let reply = alice
-		.put_json(&alice.url(&path), &json!({ "body": "x" }))
+	let scheduled = services
+		.delayed_events
+		.get(&explicit, None)
 		.await?;
-
-	let due = field(&reply, "delay_id")?;
 
 	services
 		.users
 		.set_suspended(alice_id, &services.globals.server_user);
 
+	// The route refuses a suspended sender, so the event due now is stored past it.
+	let overdue = DelayedEvent { due_ms: now_millis(), ..scheduled };
+	let due = services.delayed_events.schedule(&overdue, None);
+
 	let fired = poll_until(FIRE_DEADLINE, async || {
 		alice
-			.delayed(due)
+			.delayed(&due)
 			.await
 			.is_ok_and(|event| event.get("finalised").is_some())
 	})
@@ -495,7 +506,7 @@ async fn failed_sends_are_kept(
 	require(fired, "the suspended sender's event was never finalised")?;
 	refused(refusal?, StatusCode::FORBIDDEN, "M_USER_SUSPENDED").await?;
 
-	for delay_id in [due, explicit.as_str()] {
+	for delay_id in [due.as_str(), explicit.as_str()] {
 		let event = alice.delayed(delay_id).await?;
 		let finalised = &event["finalised"];
 
@@ -628,13 +639,22 @@ async fn delay_id_reaches_only_its_sender(
 		.await?
 		.event_id;
 
-	let named = format!(r#""{DELAY_ID}":"{delay_id}""#);
+	// The timeline of one below holds this message, so the member event reaches
+	// that sync through its state section.
+	let after = alice.url(&format!("rooms/{room}/send/m.room.message/after"));
+
+	alice
+		.put_json(&after, &json!({ "body": "x" }))
+		.await?;
+
+	let named = [DELAY_ID, "delay_id"].map(|key| format!(r#""{key}":"{delay_id}""#));
 	let paths = [
 		format!("rooms/{room}/event/{event_id}"),
 		format!("rooms/{room}/state/m.room.member/{alice_id}?format=event"),
 		format!("rooms/{room}/state"),
 		format!("rooms/{room}/members"),
 		format!("rooms/{room}/messages?dir=b"),
+		query_path("sync", &[("filter", TIMELINE_ONE)])?,
 	];
 
 	for path in &paths {
@@ -647,8 +667,8 @@ async fn delay_id_reaches_only_its_sender(
 
 		assert!(sender.contains(event_id.as_str()), "{path}: {sender}");
 		assert!(member.contains(event_id.as_str()), "{path}: {member}");
-		assert!(sender.contains(&named), "{path}: {sender}");
-		assert!(!member.contains(DELAY_ID), "{path}: {member}");
+		assert!(named.iter().all(|named| sender.contains(named)), "{path}: {sender}");
+		assert!(!member.contains(delay_id), "{path}: {member}");
 	}
 
 	Ok(())
@@ -662,6 +682,49 @@ async fn displayname(services: &Services, room: &RoomId, user_id: &UserId) -> Op
 		.await
 		.ok()
 		.and_then(|content: RoomMemberEventContent| content.displayname)
+}
+
+/// A join scheduled before its room was banned is refused when it is sent.
+///
+/// The ban leaves scheduled events in place, and a leave sent after it still
+/// goes through.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn banned_room_refuses_a_delayed_join(
+	services: &Services,
+	alice: &Client<'_>,
+	bob: &Client<'_>,
+	bob_id: &UserId,
+) -> Result {
+	let room = shared_room(alice, bob).await?;
+	let path =
+		format!("rooms/{room}/state/m.room.member/{bob_id}?org.matrix.msc4140.delay={LONG}");
+
+	let url = bob.url(&path);
+
+	let leave = bob
+		.put_json(&url, &json!({ "membership": "leave" }))
+		.await?;
+
+	let join = bob
+		.put_json(&url, &json!({ "membership": "join" }))
+		.await?;
+
+	services.metadata.ban_room(&room);
+	bob.act(field(&leave, "delay_id")?, "send")
+		.await?;
+
+	let refusal = bob
+		.attempt(field(&join, "delay_id")?, "send")
+		.await?;
+
+	refused(refusal, StatusCode::FORBIDDEN, "M_FORBIDDEN").await?;
+
+	let joined = services
+		.state_cache
+		.is_joined(bob_id, &room)
+		.await;
+
+	require(joined.is_false(), "a delayed join entered a banned room")
 }
 
 async fn deactivation_removes_scheduled(
@@ -844,9 +907,11 @@ async fn disabled(services: &Services, base: &str) -> Result {
 		assert_eq!(versions["unstable_features"].get(flag), None, "{flag}: {versions}");
 	}
 
-	for name in CAPABILITIES {
-		assert_eq!(capabilities["capabilities"].get(name), None, "{name}: {capabilities}");
-	}
+	// Trixnity schedules a delayed leave wherever it finds the unstable name.
+	let zeros = json!({ "max_delay_ms": 0, "max_scheduled": 0 });
+	let told = CAPABILITIES.map(|name| capabilities["capabilities"].get(name));
+
+	assert_eq!(told, [Some(&zeros), None], "{capabilities}");
 
 	let path = format!("rooms/{room}/send/m.room.message/off?org.matrix.msc4140.delay=1000");
 	let response = alice
@@ -859,31 +924,9 @@ async fn disabled(services: &Services, base: &str) -> Result {
 }
 
 fn survive_a_restart() -> Result {
-	let database = Args::test_database_path("delayed-events-restart");
-	let outcome = run_child(&database, "schedule").and_then(|()| run_child(&database, "fire"));
+	let database = DatabasePath(Args::test_database_path("delayed-events-restart"));
 
-	remove_dir_all(database).ok();
-
-	outcome
-}
-
-fn run_child(database: &Path, phase: &str) -> Result {
-	let output = Command::new(current_exe()?)
-		.env(CHILD_DATABASE_ENV, database)
-		.env(CHILD_PHASE_ENV, phase)
-		.output()?;
-
-	if !output.status.success() {
-		let stdout = String::from_utf8_lossy(&output.stdout);
-		let stderr = String::from_utf8_lossy(&output.stderr);
-
-		return Err!(
-			"delayed events {phase} child failed with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-			output.status,
-		);
-	}
-
-	Ok(())
+	run_phases(&database.0, &["schedule", "fire"]).map(drop)
 }
 
 async fn schedule_before_restart(services: &Services, base: &str) -> Result {
@@ -998,10 +1041,7 @@ async fn delayed(&self, delay_id: &str) -> Result<Value> {
 
 #[implement(Client, params = "<'_>")]
 async fn act(&self, delay_id: &str, action: &str) -> Result {
-	accepted(self.attempt(delay_id, action).await?)
-		.await
-		.map(|_| ())
-		.map_err(|e| err!("{action} {delay_id}: {e}"))
+	acted(self.attempt(delay_id, action).await?).await
 }
 
 #[implement(Client, params = "<'_>")]

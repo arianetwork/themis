@@ -5,10 +5,17 @@
 //! the emergency password grants access to the server bot account.
 
 use serde::Deserialize;
-use tuwunel_macros::config_example_generator;
+use tuwunel_macros::{config_example_generator, implement};
 
 use super::true_fn;
 use crate::utils::url::redirect_allowlisted;
+
+/// Largest margin, in seconds, by which the minimum idle lifetime of a refresh
+/// token exceeds the access-token lifetime.
+///
+/// Three days covers a client closed over a weekend, where the access token
+/// itself lasts that long.
+const MAX_REFRESH_MARGIN: u64 = 60 * 60 * 24 * 3;
 
 /// Authentication and sessions
 ///
@@ -23,9 +30,9 @@ use crate::utils::url::redirect_allowlisted;
 /// `[global.ldap]`.
 ///
 /// Tips:
-/// - Startup refuses an empty `emergency_password` and the example value
-///   shown below; while `ldap.enable` is true the emergency password is
-///   ignored with a warning.
+/// - Startup refuses an `emergency_password` that is empty, `*` or the
+///   example value shown below; while `ldap.enable` is true the emergency
+///   password is ignored with a warning.
 /// - `mas_secret` only authorizes Matrix Authentication Service provisioning
 ///   calls under `/_synapse/mas/`. Signing in through MAS also needs an
 ///   `[[global.identity_provider]]` entry with `brand = "MAS"`; startup warns
@@ -74,7 +81,8 @@ pub struct Authentication {
 	/// For clients supporting refresh tokens, the access token supplied at
 	/// login is invalidated after this interval, soft-logging out the client
 	/// until it refreshes. Under `jwt.expire_access_token`, a JWT login expires
-	/// the same way and needs a fresh JWT instead.
+	/// the same way and needs a fresh JWT instead. A refresh does not end the
+	/// earlier access token, so this also bounds how long a leaked one works.
 	///
 	/// reloadable: yes
 	/// default: 604800
@@ -82,13 +90,15 @@ pub struct Authentication {
 	#[serde(default = "default_access_token_ttl")]
 	pub access_token_ttl: u64,
 
-	/// Allows emergency login to the server bot account, currently `@conduit`.
+	/// Allows emergency login to the server bot account, `@conduit` by default.
 	///
 	/// Use it for troubleshooting such as recovering or recreating the admin
 	/// room or inviting yourself back. Other recovery methods are described in
 	/// the [admin-room troubleshooting
 	/// guide](https://tuwunel.chat/troubleshooting/matrix.html#lost-access-to-admin-room).
-	/// Unsetting this password logs out all sessions for security.
+	///
+	/// Afterward, remove the option and restart the server. The restart logs
+	/// out every session of the server bot account. A config reload does not.
 	///
 	/// example: "F670$2CP@Hw8mG7RY1$%!#Ic7YA"
 	///
@@ -209,7 +219,8 @@ pub struct Argon2 {
 ///
 /// Tips:
 /// - `with_password = false` also turns off `[global.ldap]` sign-in, which
-///   arrives as a password login, and refuses password registration.
+///   arrives as a password login, and refuses password registration and
+///   password changes.
 /// - JWT login is switched on by `jwt.enable`, not here; password attempt
 ///   limits live in `[global.rate_limiting.login]`.
 #[expect(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
@@ -234,8 +245,9 @@ pub struct Login {
 
 	/// Enables the login-token route to accept tokens.
 	///
-	/// The server can generate tokens for authorization flows such as SSO,
-	/// which disabling this may break. This differs from
+	/// A legacy single sign-on ends with such a token, so disabling this also
+	/// stops clients from being offered single sign-on at `/login`; signing in
+	/// through OAuth is unaffected. This differs from
 	/// `authentication.login.via_existing_session` and lacks that setting's
 	/// security implications: keep this enabled while disabling the other to
 	/// prevent clients from commanding token creation without preventing the
@@ -252,7 +264,9 @@ pub struct Login {
 	/// Disable this to allow only other mechanisms, such as SSO. Disabling it
 	/// also refuses password registration, at `/register` and on the native
 	/// OIDC login page, which then offers only the identity providers;
-	/// appservice and guest registration are unaffected.
+	/// appservice and guest registration are unaffected. Users can no longer
+	/// change or reset their own password either, though an administrator still
+	/// can reset it.
 	///
 	/// reloadable: yes
 	/// default: true
@@ -264,7 +278,9 @@ pub struct Login {
 	///
 	/// These short-lived tokens serve `m.login.token`, allowing existing
 	/// sessions to create new sessions. See
-	/// `authentication.login.via_existing_session`.
+	/// `authentication.login.via_existing_session`. Time a user spends on the
+	/// single sign-on confirmation page does not count: the token is issued
+	/// when they continue.
 	///
 	/// reloadable: yes
 	/// default: 120000
@@ -591,8 +607,20 @@ pub struct RefreshToken {
 	/// Tokens are rejected after this interval;
 	/// `authentication.refresh_token.idle_only` determines whether the
 	/// deadline slides with use or stays fixed at issuance. The default 0
-	/// disables refresh-token expiry entirely. A typical enabled value is
-	/// 259200, or three days.
+	/// disables refresh-token expiry entirely.
+	///
+	/// A client may refresh only once its access token has expired, so an idle
+	/// lifetime has to exceed `authentication.access_token_ttl`. Twice as long
+	/// is always enough: 1209600, or 14 days, beside the default access token.
+	/// A lifetime too short to keep a session in use alive is raised, with a
+	/// warning. To keep a short idle limit, set
+	/// `authentication.access_token_ttl` to half of it or less. An idle session
+	/// ends between this lifetime less `authentication.access_token_ttl` and
+	/// this lifetime after its last use.
+	///
+	/// With `authentication.refresh_token.idle_only` false the value is used as
+	/// written. An access token issued before the deadline can still work until
+	/// it expires, up to `authentication.access_token_ttl` after it.
 	///
 	/// reloadable: yes
 	/// default: 0
@@ -765,6 +793,22 @@ fn default_p_cost() -> u32 { 1 }
 fn default_token_ttl() -> u64 { 2 * 60 * 1000 }
 
 fn default_reuse_grace() -> u64 { 15 }
+
+/// The refresh-token lifetime in force, in seconds; zero never expires.
+///
+/// A client may present its refresh token only once its access token has
+/// expired, so an idle lifetime is raised to outlast that by a margin: the
+/// access-token lifetime again, up to three days. An absolute lifetime is used
+/// as configured.
+#[implement(Authentication)]
+#[must_use]
+pub fn refresh_token_ttl(&self) -> u64 {
+	let RefreshToken { ttl, idle_only, .. } = self.refresh_token;
+	let margin = self.access_token_ttl.min(MAX_REFRESH_MARGIN);
+	let minimum = self.access_token_ttl.saturating_add(margin);
+
+	if ttl == 0 || !idle_only { ttl } else { ttl.max(minimum) }
+}
 
 impl Oidc {
 	/// Whether the operator vouches for a sign-in bound for `redirect_uri`.

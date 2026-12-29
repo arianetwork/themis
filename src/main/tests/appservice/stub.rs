@@ -2,8 +2,8 @@
 //!
 //! It stands apart from the appservice registration add-on, so only the
 //! binaries that read transactions compile it. The stub answers every
-//! `PUT /transactions/{txnId}` with an empty `200` and hands on the
-//! transaction ID and the body.
+//! request with an empty `200` and hands on the ID and the body of each
+//! `PUT /transactions/{txnId}`.
 
 use std::{str::from_utf8, time::Duration};
 
@@ -38,6 +38,9 @@ pub(crate) struct Stub<'a> {
 
 	/// Whether it opts into the MSC3202 transaction extensions.
 	pub(crate) msc3202: bool,
+
+	/// Whether it receives EDUs such as typing notices.
+	pub(crate) ephemeral: bool,
 }
 
 /// Register a stub appservice directly with the running server.
@@ -53,6 +56,7 @@ pub(crate) async fn register(
 		sender_localpart,
 		users,
 		msc3202,
+		ephemeral,
 	}: &Stub<'_>,
 ) -> Result {
 	let namespaces = Namespaces {
@@ -74,6 +78,7 @@ pub(crate) async fn register(
 
 	let registration = Registration {
 		msc3202_transaction_extensions: msc3202,
+		receive_ephemeral: ephemeral,
 		..registration
 	};
 
@@ -107,15 +112,18 @@ pub(crate) fn parse(body: &[u8]) -> Result<Value> {
 		.map_err(|e| err!("appservice transaction body was not json: {e}"))
 }
 
-/// Serve the stub's transaction endpoint on `listener`.
+/// Serve the stub on `listener`.
 ///
 /// Each `PUT /transactions/{txnId}` has its `{txnId}` path segment and body
-/// handed to `tx`, then gets an empty `200`.
+/// handed to `tx`. It gets an empty `200`, as does any other request, such as a
+/// query for a user the stub has not created.
 #[tracing::instrument(level = "debug", skip_all)]
 pub(crate) async fn serve(listener: TcpListener, tx: UnboundedSender<(String, Vec<u8>)>) {
 	while let Ok((mut socket, _)) = listener.accept().await {
-		if let Some((txn_id, body)) = read_request(&mut socket).await {
-			tx.send((txn_id, body)).ok();
+		if let Some((path, body)) = read_request(&mut socket).await
+			&& let Some(txn_id) = path.strip_prefix("/_matrix/app/v1/transactions/")
+		{
+			tx.send((txn_id.to_owned(), body)).ok();
 		}
 
 		socket
@@ -129,8 +137,11 @@ pub(crate) async fn serve(listener: TcpListener, tx: UnboundedSender<(String, Ve
 	}
 }
 
+/// Read one HTTP request and return its path, without the query, and its body.
+///
+/// A connection that closes early gives nothing.
 #[tracing::instrument(level = "debug", skip_all)]
-async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+pub(crate) async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
 	let mut buf = Vec::new();
 	let mut chunk = [0_u8; 4096];
 
@@ -141,10 +152,10 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
 			let body_end = body_start.checked_add(content_length)?;
 
 			if buf.len() >= body_end {
-				let txn_id = txn_id(&buf[..head_end])?;
+				let path = request_path(&buf[..head_end])?;
 				let body = buf[body_start..body_end].to_vec();
 
-				return Some((txn_id, body));
+				return Some((path, body));
 			}
 		}
 
@@ -175,15 +186,13 @@ fn content_length(head: &[u8]) -> Option<usize> {
 		.and_then(|(_, value)| value.trim().parse().ok())
 }
 
-fn txn_id(head: &[u8]) -> Option<String> {
+fn request_path(head: &[u8]) -> Option<String> {
 	from_utf8(head)
 		.ok()?
 		.lines()
 		.next()?
 		.split(' ')
 		.nth(1)?
-		.rsplit('/')
-		.next()?
 		.split('?')
 		.next()
 		.map(ToOwned::to_owned)

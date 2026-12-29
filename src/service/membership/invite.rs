@@ -99,10 +99,7 @@ pub async fn invite(
 /// be stale or absent, so the remote join is left to decide.
 #[implement(Service)]
 pub async fn join_needs_invite(&self, room_id: &RoomId, user_id: &UserId) -> bool {
-	let server_in_room = self
-		.services
-		.state_cache
-		.server_in_room(self.services.globals.server_name(), room_id);
+	let server_in_room = self.services.state_cache.resident(room_id);
 
 	let joined = self
 		.services
@@ -348,8 +345,8 @@ async fn handshake(
 ///
 /// A signature the event already holds under that server's name (the room's
 /// policy signature, when that server is the room's policy server) is kept as
-/// built and its key is never looked up, so every countersignature that
-/// verifies survives the merge.
+/// built and its key is never looked up. A countersignature is dropped if its key
+/// is unknown but another key of that server it signed with is held.
 #[implement(Service)]
 async fn countersigned(
 	&self,
@@ -458,7 +455,7 @@ pub fn remote_invitee(&self, pdu: &PduBuilder) -> Option<OwnedUserId> {
 		.filter(|_| pdu.event_type == TimelineEventType::RoomMember)
 		.and_then(|state_key| <&UserId>::try_from(state_key).ok())
 		.filter(|user_id| !self.services.globals.user_is_local(user_id))
-		.filter(|_| is_invite(&pdu.content))
+		.filter(|_| content_membership(&pdu.content) == Some(MembershipState::Invite))
 		.map(ToOwned::to_owned)
 }
 
@@ -527,10 +524,9 @@ async fn local_invite(
 	Ok(())
 }
 
-fn is_invite(content: &Content) -> bool {
-	content
-		.get_field("membership")
-		.ok()
-		.flatten()
-		.is_some_and(|membership: MembershipState| membership == MembershipState::Invite)
+/// The membership a member event's content names.
+///
+/// An absent or malformed `membership` field yields `None`.
+pub(crate) fn content_membership(content: &Content) -> Option<MembershipState> {
+	content.get_field("membership").ok().flatten()
 }

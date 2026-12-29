@@ -17,7 +17,7 @@ use tuwunel_core::{
 use tuwunel_matrix::pdu::RawPduId;
 
 use super::{
-	SendingFutures, TransactionStatus, TransactionStatuses, WakeQueue,
+	TransactionStatus, TransactionStatuses, WakeQueue, Worker,
 	wake::{arm_wake, arm_wake_in, is_armed},
 };
 use crate::{
@@ -36,20 +36,16 @@ const BOOT_ARM_PACE: Duration = Duration::from_secs(2);
 	level = "debug",
 	skip_all,
 	fields(
-		futures = %futures.len(),
+		futures = %worker.futures.len(),
 	),
 )]
-pub(super) async fn startup_netburst<'a>(
-	&'a self,
-	id: usize,
-	futures: &mut SendingFutures<'a>,
-	statuses: &mut TransactionStatuses,
-	wakes: &mut WakeQueue,
-) {
+pub(super) async fn startup_netburst<'a>(&'a self, id: usize, worker: &mut Worker<'a>) {
 	let netburst = self.server.config.sending.startup_netburst;
 	let keep = usize::try_from(self.server.config.sending.startup_netburst_keep).ok();
+	// A read-only engine cannot drop or demote a row, so nothing is trimmed there.
+	let trim = keep.filter(|_| self.db.db.is_read_only().is_false());
 	// Only an overflow consults it, and nothing overflows without a limit.
-	let sticky: StickyIds = keep
+	let sticky: StickyIds = trim
 		.is_some()
 		.then_async(|| {
 			self.services
@@ -67,7 +63,7 @@ pub(super) async fn startup_netburst<'a>(
 		.ready_fold(Txns::new(), |txns, (key, event, dest)| {
 			let len = txns.get(&dest).map_or(0, Vec::len);
 
-			match keep {
+			match trim {
 				// MSC4354: an unexpired sticky event is never dropped for volume.
 				| Some(limit) if len >= limit && is_sticky(&event, &sticky) => {
 					self.db.demote(once(&(key, event)), None);
@@ -91,33 +87,34 @@ pub(super) async fn startup_netburst<'a>(
 				| false => TransactionStatus::Pending,
 			};
 
-			statuses.insert(dest.clone(), status);
+			worker.statuses.insert(dest.clone(), status);
 			if !netburst {
 				self.mark_pending(&dest);
 			}
 
 			if netburst {
-				futures.push(self.send_events(dest, items, None));
+				worker
+					.futures
+					.push(self.send_events(dest, items, None));
 			}
 		});
 
 	let arming = self.server.config.maintenance.is_false();
 
 	if arming {
-		self.arm_inherited_destinations(id, statuses, wakes)
+		self.arm_inherited_destinations(id, &worker.statuses, &mut worker.wakes)
 			.await;
 	}
 
 	// Active transaction generations must own their queued successors before
 	// queued-only badge destinations are woken.
 	if netburst && keep != Some(0) {
-		self.wake_queued_badges(id, futures, statuses, wakes)
-			.await;
+		self.wake_queued_badges(id, worker).await;
 	}
 
 	// After the badge scan, so the statuses it installed exclude its destinations.
 	if arming {
-		self.arm_inherited_local(id, statuses, wakes)
+		self.arm_inherited_local(id, &worker.statuses, &mut worker.wakes)
 			.await;
 	}
 }
@@ -203,13 +200,7 @@ pub(super) async fn arm_startup_wake(
 
 #[implement(Service)]
 #[tracing::instrument(level = "trace", skip_all)]
-async fn wake_queued_badges<'a>(
-	&'a self,
-	id: usize,
-	futures: &mut SendingFutures<'a>,
-	statuses: &mut TransactionStatuses,
-	wakes: &mut WakeQueue,
-) {
+async fn wake_queued_badges<'a>(&'a self, id: usize, worker: &mut Worker<'a>) {
 	let destinations: Vec<_> = self
 		.db
 		.queued_badge_refresh_destinations()
@@ -224,8 +215,7 @@ async fn wake_queued_badges<'a>(
 			queue_id: Vec::new(),
 		};
 
-		self.handle_request(msg, futures, statuses, wakes)
-			.await;
+		self.handle_request(msg, worker).await;
 	}
 }
 

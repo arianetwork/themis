@@ -10,7 +10,7 @@ use ruma::{
 };
 use serde_json::json;
 use tuwunel_core::{
-	Err, Error, Result, at, boxed, debug_warn, err, implement, info,
+	Err, Error, Result, at, boxed, debug_warn, implement, info,
 	smallstr::SmallString,
 	smallvec::SmallVec,
 	trace,
@@ -32,6 +32,9 @@ use tuwunel_core::{
 use tuwunel_database::{Cbor, Deserialized, Ignore, Interfix, Json, Txn};
 
 use super::DeviceListChange;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) type DeviceLock = MutexMapGuard<(OwnedUserId, OwnedDeviceId), ()>;
 type AccessToken = SmallString<[u8; TOKEN_LENGTH]>;
@@ -60,7 +63,28 @@ pub struct NewDevice<'a> {
 
 	/// The address the device was created from.
 	pub client_ip: Option<IpAddr>,
+
+	/// The provider behind a session from the OAuth API, empty for the built-in
+	/// page; absent for any other session.
+	pub oauth_idp: Option<&'a str>,
 }
+
+/// What opens a session on a device.
+struct Session<'a> {
+	/// The access token and how long it lives.
+	access: (&'a str, Option<Duration>),
+
+	refresh_token: Option<&'a str>,
+
+	/// As in [`NewDevice`].
+	oauth_idp: Option<&'a str>,
+}
+
+/// The least time between two records of a device seen at one address.
+///
+/// The time a device shows can lag by this much, which the specification
+/// allows "for efficiency reasons".
+const LAST_SEEN_INTERVAL: Duration = Duration::from_mins(1);
 
 /// generated device ID length
 const DEVICE_ID_LENGTH: usize = 10;
@@ -80,13 +104,14 @@ pub const TOKEN_LENGTH: usize = 32;
 /// a token by this prefix, so no access token may start with it.
 pub const REFRESH_TOKEN_PREFIX: &str = "refresh_";
 
+const UNRECOGNIZED: &str = "Refresh token is unrecognized.";
+
 /// Adds a new device to a user.
 ///
 /// Without a device ID one is generated. A chosen ID is refused when longer
 /// than `MAX_DEVICE_ID_LENGTH` bytes or when it matches one of the user's
 /// cross-signing key IDs. The device is written and given its tokens under the
-/// device lock, where an expiring token without a refresh token retires any the
-/// ID already holds.
+/// device lock, where they replace any tokens the ID already holds.
 #[implement(super::Service)]
 // cross-crate codegen firewall
 #[boxed]
@@ -105,6 +130,7 @@ pub async fn create_device<'a>(
 		refresh_token,
 		initial_device_display_name,
 		client_ip,
+		oauth_idp,
 	}: NewDevice<'a>,
 ) -> Result<OwnedDeviceId> {
 	let device_id = resolve_device_id(device_id);
@@ -131,7 +157,13 @@ pub async fn create_device<'a>(
 	.await;
 
 	if let Some(access_token) = access_token {
-		self.open_session(&lock, user_id, &device_id, (access_token, expires_in), refresh_token)
+		let session = Session {
+			access: (access_token, expires_in),
+			refresh_token,
+			oauth_idp,
+		};
+
+		self.open_session(&lock, user_id, &device_id, session)
 			.await?;
 	}
 
@@ -185,30 +217,43 @@ pub(super) async fn lock_device(&self, user_id: &UserId, device_id: &DeviceId) -
 	self.updating_device.lock(&key).await
 }
 
-/// Issues the tokens that open a session on one device.
+/// Issues the tokens that open a session on one device, ending any session it
+/// already has.
 ///
-/// An expiring token given without a refresh token ends the session at its
-/// expiry, so any refresh token the device holds retires first. A rotation
-/// continues a session and keeps its refresh token on the grace path, so it
-/// never comes through here.
+/// The access and refresh tokens issued to the device before are removed first,
+/// and its OAuth mark follows the new session. A rotation continues a session
+/// and leaves its earlier access token to expire, so it never comes through
+/// here.
 #[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
 async fn open_session(
 	&self,
 	lock: &DeviceLock,
 	user_id: &UserId,
 	device_id: &DeviceId,
-	access: (&str, Option<Duration>),
-	refresh_token: Option<&str>,
+	Session { access, refresh_token, oauth_idp }: Session<'_>,
 ) -> Result {
-	let (_, expires_in) = access;
+	// Neither removal is cut short by the other's failure.
+	let (access_removed, refresh_removed) = join(
+		self.remove_access_token(user_id, device_id),
+		self.remove_refresh_token(user_id, device_id),
+	)
+	.await;
 
-	if expires_in.is_some() && refresh_token.is_none() {
-		self.remove_refresh_token(user_id, device_id)
-			.await?;
-	}
+	access_removed.and(refresh_removed)?;
 
 	self.issue_tokens(lock, user_id, device_id, access, refresh_token)
-		.await
+		.await?;
+
+	if let Some(idp_id) = oauth_idp {
+		self.mark_oidc_device(user_id, device_id, idp_id);
+	} else {
+		self.db
+			.oidcdevice_userdeviceid
+			.del((user_id, device_id));
+	}
+
+	Ok(())
 }
 
 /// Removes every device of a user except the one to keep, if any.
@@ -245,6 +290,50 @@ pub async fn remove_device(&self, user_id: &UserId, device_id: &DeviceId) {
 
 	self.remove_device_locked(&lock, user_id, device_id)
 		.await;
+}
+
+/// Removes the device whose session a token belongs to, if it still has one.
+///
+/// An expired access token still counts, and an exchanged refresh token counts
+/// during its grace window. Reading the token again under the device lock protects
+/// a newer session on the same device.
+///
+/// # Errors
+///
+/// Returns an error if the token lookup fails. The session may remain active.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn revoke_session(&self, token: &str) -> Result {
+	let Some((user_id, device_id)) = self.session_owner(token).await? else {
+		return Ok(());
+	};
+
+	let lock = self.lock_device(&user_id, &device_id).await;
+
+	if self.session_owner(token).await?.is_some() {
+		self.remove_device_locked(&lock, &user_id, &device_id)
+			.await;
+	}
+
+	Ok(())
+}
+
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn session_owner(&self, token: &str) -> Result<Option<(OwnedUserId, OwnedDeviceId)>> {
+	match self.find_from_token(token).await {
+		| Ok((user_id, device_id, _)) => return Ok(Some((user_id, device_id))),
+		| Err(error) if !error.is_missing() => return Err(error),
+		| Err(_) => {},
+	}
+
+	let spent = self.classify_refresh_token(token).await;
+	let owner = spent
+		.owner()
+		.filter(|_| spent.exchangeable())
+		.map(|(user_id, device_id)| (user_id.to_owned(), device_id.to_owned()));
+
+	Ok(owner)
 }
 
 /// Removes a device for an external provisioner unless it holds an access
@@ -433,12 +522,12 @@ pub async fn remove_tokens(&self, user_id: &UserId, device_id: &DeviceId) {
 	join(remove_access, remove_refresh).await;
 }
 
-/// Replaces the access token of one device, and its refresh token when one is
-/// given.
+/// Opens a new session on one device, ending the one it has.
 ///
 /// The tokens are issued under the device lock, and refused when the device no
-/// longer exists. An expiring token given without a refresh token is meant to
-/// end the session, so the device's own refresh token retires under that lock.
+/// longer exists. Every access and refresh token the device held before stops
+/// working, whether or not a refresh token is given. The new session comes from
+/// outside the OAuth API, so it clears the device's OAuth mark.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip(self, access_token, refresh_token))]
 pub async fn set_access_token(
@@ -451,7 +540,13 @@ pub async fn set_access_token(
 ) -> Result {
 	let lock = self.lock_device(user_id, device_id).await;
 
-	self.open_session(&lock, user_id, device_id, (access_token, expires_in), refresh_token)
+	let session = Session {
+		access: (access_token, expires_in),
+		refresh_token,
+		oauth_idp: None,
+	};
+
+	self.open_session(&lock, user_id, device_id, session)
 		.await
 }
 
@@ -465,7 +560,8 @@ pub async fn set_access_token(
 /// inside the grace window keeps its successor, each once `gate`, the caller's
 /// account check, passes. One found expired, or spent inside the grace window
 /// with an expired successor, is refused with the configured logout, and one
-/// spent meanwhile by a concurrent exchange is refused alone.
+/// spent meanwhile by a concurrent exchange is refused alone. Both that refusal
+/// and an unrecognized token's ask for a soft logout while the device remains.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn rotate_refresh_token<Gate>(
@@ -496,9 +592,14 @@ where
 	let refused =
 		|error: &Error| debug_warn!(%user_id, %device_id, %error, "Refresh token refused.");
 
+	let device_kept = self.try_device_exists(user_id, device_id).await?;
+
 	let exchangeable = token.exchangeable();
 	let kept = match token {
-		| RefreshToken::Unknown => Err!(Request(Forbidden("Refresh token is unrecognized."))),
+		// Ahead of the rest: a token row can outlive its device.
+		| _ if !device_kept => Err(Error::unknown_token(false, UNRECOGNIZED)),
+
+		| RefreshToken::Unknown => Err(Error::unknown_token(true, UNRECOGNIZED)),
 
 		| RefreshToken::Current { .. } | RefreshToken::Replayed { grace: true, .. }
 			if !exchangeable =>
@@ -508,7 +609,7 @@ where
 				.await,
 
 		| RefreshToken::Replayed { .. } if !exchangeable =>
-			Err!(Request(Forbidden("Refresh token has already been used."))),
+			Err(Error::unknown_token(true, "Refresh token has already been used.")),
 
 		| RefreshToken::Current { .. } => Ok(None),
 		| RefreshToken::Replayed { current, .. } => Ok(Some(current)),
@@ -529,15 +630,19 @@ where
 	Ok(refresh_token)
 }
 
-/// Returns the user and device a refresh token belongs to, or a forbidden error
-/// for a token with no owner.
+/// Returns the user and device a refresh token belongs to, or refuses a token
+/// with no owner.
 ///
-/// The refusal is logged only where debug logging is built in, since any client
-/// can present a token the server never issued.
+/// The refusal asks for no soft logout, since no device is known to remain. It
+/// is logged only where debug logging is built in, since any client can present
+/// a token the server never issued.
 #[implement(RefreshToken)]
 pub fn recognized_owner(&self) -> Result<(&UserId, &DeviceId)> {
-	self.owner()
-		.ok_or_else(|| err!(Request(Forbidden(debug_warn!("Refresh token is unrecognized.")))))
+	self.owner().ok_or_else(|| {
+		debug_warn!("Refresh token is unrecognized.");
+
+		Error::unknown_token(false, UNRECOGNIZED)
+	})
 }
 
 /// The user and device a recognized refresh token belongs to.
@@ -851,7 +956,7 @@ async fn set_refresh_token(
 	);
 
 	let config = &self.services.server.config;
-	let ttl = config.authentication.refresh_token.ttl;
+	let ttl = config.authentication.refresh_token_ttl();
 	let idle_only = config.authentication.refresh_token.idle_only;
 	let userdeviceid = (user_id, device_id);
 	let outgoing = self
@@ -1107,8 +1212,12 @@ pub fn generate_refresh_token() -> String {
 	format!("{REFRESH_TOKEN_PREFIX}{}", string_array::<TOKEN_LENGTH>())
 }
 
+/// Writes a to-device event to a device's inbox and returns its count.
+///
+/// The device is not checked: a row for one that does not exist is never
+/// removed, so the sending service looks the device up first.
 #[implement(super::Service)]
-pub fn add_to_device_event(
+pub(crate) fn add_to_device_event(
 	&self,
 	sender: &UserId,
 	target_user_id: &UserId,
@@ -1188,33 +1297,53 @@ pub async fn remove_to_device_events<Until>(
 		.await;
 }
 
-/// Records when and from where a device was last seen.
+/// Records that a device was seen now, and from where.
 ///
-/// An address is kept from an earlier sighting when none is given, and the
-/// time defaults to now. The device list is not notified.
+/// An address is kept from an earlier sighting when none is given. A sighting
+/// that names no new address within `LAST_SEEN_INTERVAL` of the last one
+/// recorded is not recorded, so a device's polls neither write nor wait for its
+/// lock each time. The device list is not notified.
 #[implement(super::Service)]
 pub async fn update_device_last_seen(
 	&self,
 	user_id: &UserId,
 	device_id: &DeviceId,
 	last_seen_ip: Option<IpAddr>,
-	last_seen_ts: Option<MilliSecondsSinceUnixEpoch>,
 ) -> Result {
+	let last_seen_ip = last_seen_ip.map(to_small_string);
+	let recorded = self
+		.get_device_metadata(user_id, device_id)
+		.await?;
+
+	if recorded_lately(&recorded, last_seen_ip.as_deref()) {
+		return Ok(());
+	}
+
 	self.update_device_metadata(user_id, device_id, |device| {
-		let last_seen_ip = last_seen_ip
-			.map(to_small_string)
-			.or(device.last_seen_ip);
-
-		let last_seen_ts = last_seen_ts
-			.unwrap_or_else(MilliSecondsSinceUnixEpoch::now)
-			.into();
-
+		let last_seen_ip = last_seen_ip.or(device.last_seen_ip);
+		let last_seen_ts = Some(MilliSecondsSinceUnixEpoch::now());
 		let device = Device { last_seen_ip, last_seen_ts, ..device };
 		let notify = false;
 
 		(device, notify)
 	})
 	.await
+}
+
+/// Whether a device's record already stands for a sighting now.
+///
+/// After the clock is set back, a recorded time more than the interval ahead of
+/// it is replaced without waiting for the clock to catch up.
+fn recorded_lately(Device { last_seen_ip, last_seen_ts, .. }: &Device, ip: Option<&str>) -> bool {
+	let now = MilliSecondsSinceUnixEpoch::now();
+	let same_address = ip.is_none() || ip == last_seen_ip.as_deref();
+	let seen_lately = last_seen_ts.is_some_and(|seen| {
+		let apart = u64::from(now.get()).abs_diff(seen.get().into());
+
+		Duration::from_millis(apart) < LAST_SEEN_INTERVAL
+	});
+
+	same_address && seen_lately
 }
 
 /// Renames an existing device, notifying its device list only when the name
@@ -1328,6 +1457,9 @@ pub async fn try_device_exists(&self, user_id: &UserId, device_id: &DeviceId) ->
 		.await
 }
 
+/// Whether the device's session comes from the OAuth API.
+///
+/// A sign-in on the built-in page counts, though no provider vouched for it.
 #[implement(super::Service)]
 pub async fn is_oidc_device(&self, user_id: &UserId, device_id: &DeviceId) -> bool {
 	self.db
@@ -1337,7 +1469,9 @@ pub async fn is_oidc_device(&self, user_id: &UserId, device_id: &DeviceId) -> bo
 }
 
 /// Returns the IdP that originally authenticated this device, if known.
-/// Returns `None` for devices predating the idp_id field or non-OIDC devices.
+///
+/// Returns `None` for a device that signed in through the built-in page, one
+/// predating the idp_id field, and one with no session from the OAuth API.
 #[implement(super::Service)]
 pub async fn get_oidc_device_idp(
 	&self,
@@ -1354,6 +1488,9 @@ pub async fn get_oidc_device_idp(
 		.filter(|idp| !idp.is_empty())
 }
 
+/// Records that the device's session comes from the OAuth API.
+///
+/// `idp_id` is the provider the user signed in with, empty for the built-in page.
 #[implement(super::Service)]
 pub fn mark_oidc_device(&self, user_id: &UserId, device_id: &DeviceId, idp_id: &str) {
 	self.db
@@ -1418,181 +1555,4 @@ pub fn all_devices_metadata<'a>(
 		.stream_prefix(&key)
 		.ignore_err()
 		.map(|(_, val): (Ignore, Device)| val)
-}
-
-#[cfg(test)]
-mod tests {
-	use futures::future::ready;
-	use ruma::{device_id, user_id};
-	use tracing::Level;
-	use tuwunel_core::{config::Figment, debug::logging};
-
-	use super::*;
-	use crate::{
-		test_utils::{Logs, fixture},
-		users::Service,
-	};
-
-	const REFUSED: &str = "Refresh token refused.";
-
-	#[tokio::test]
-	async fn expired_refresh_grant_is_logged_with_its_device() -> Result {
-		let Some(fixture) = fixture(Figment::new()).await? else {
-			return Ok(());
-		};
-
-		let users = &fixture.services.users;
-		let user = user_id!("@member:localhost");
-		let device = device_id!("DEVICE");
-		let refresh = open_refreshable_session(users, user, device).await?;
-		let (access, _) = users.generate_access_token(false);
-
-		fixture.services.db["token_userdeviceid"]
-			.raw_put(refresh.as_str(), (user, device, Some(1_u64)));
-
-		let logs = Logs::capture(&[Level::INFO, Level::WARN]);
-		let seen = users.classify_refresh_token(&refresh).await;
-
-		users
-			.rotate_refresh_token(&seen, &refresh, (&access, None), ready(Ok(())))
-			.await
-			.expect_err("an expired refresh token is refused");
-
-		let expired = [
-			("message", "Refresh token expired."),
-			("user_id", user.as_str()),
-			("device_id", device.as_str()),
-		];
-
-		assert_eq!(logs.logged(Level::INFO, &expired), 1);
-		assert_eq!(logs.logged(Level::WARN, &[("message", REFUSED)]), 0);
-
-		Ok(())
-	}
-
-	#[tokio::test]
-	async fn refused_refresh_grant_names_its_device() -> Result {
-		let Some(fixture) = fixture(Figment::new()).await? else {
-			return Ok(());
-		};
-
-		let users = &fixture.services.users;
-		let user = user_id!("@member:localhost");
-		let device = device_id!("DEVICE");
-		let refresh = open_refreshable_session(users, user, device).await?;
-		let (access, _) = users.generate_access_token(false);
-		let locked = ready(Err!(Request(Forbidden("The account is locked."))));
-		let logs = Logs::capture(&[Level::WARN]);
-		let seen = users.classify_refresh_token(&refresh).await;
-
-		users
-			.rotate_refresh_token(&seen, &refresh, (&access, None), locked)
-			.await
-			.expect_err("a refused account check refuses the token");
-
-		let refused =
-			[("message", REFUSED), ("user_id", user.as_str()), ("device_id", device.as_str())];
-
-		// `debug_warn!` compiles out of builds without extra debug logging.
-		assert_eq!(logs.logged(Level::WARN, &refused), usize::from(logging()));
-
-		Ok(())
-	}
-
-	#[test]
-	fn unrecognized_refresh_token_is_logged() {
-		let logs = Logs::capture(&[Level::WARN]);
-		let refusal = RefreshToken::Unknown
-			.recognized_owner()
-			.expect_err("an unrecognized token has no owner");
-
-		let refused = [("message", "Refresh token is unrecognized.")];
-
-		assert_eq!(refusal.sanitized_message(), "M_FORBIDDEN: Refresh token is unrecognized.");
-		assert_eq!(logs.logged(Level::WARN, &refused), usize::from(logging()));
-	}
-
-	#[tokio::test]
-	async fn access_lookup_only_returns_access_tokens() -> Result {
-		let Some(fixture) = fixture(Figment::new()).await? else {
-			return Ok(());
-		};
-
-		let users = &fixture.services.users;
-		let user = user_id!("@member:localhost");
-		let device = device_id!("DEVICE");
-		let (access, _) = users.generate_access_token(false);
-		let refresh = generate_refresh_token();
-
-		for token in [&access, &refresh] {
-			fixture.services.db["token_userdeviceid"]
-				.raw_put(token.as_str(), (user, device, None::<u64>));
-		}
-
-		assert_eq!(users.find_from_access_token(&access).await?.0, user);
-
-		assert!(
-			users
-				.find_from_access_token(&refresh)
-				.await
-				.is_not_found()
-		);
-
-		assert!(
-			users
-				.find_from_unexpired_token(&refresh)
-				.await
-				.is_none()
-		);
-
-		assert_eq!(users.find_from_token(&refresh).await?.0, user);
-
-		Ok(())
-	}
-
-	#[test]
-	fn absent_device_id_is_generated() {
-		let device_id = resolve_device_id(None);
-
-		assert_eq!(device_id.as_str().len(), DEVICE_ID_LENGTH);
-	}
-
-	#[test]
-	fn empty_device_id_is_generated() {
-		let device_id = resolve_device_id(Some("".into()));
-
-		assert_eq!(device_id.as_str().len(), DEVICE_ID_LENGTH);
-	}
-
-	#[test]
-	fn provided_device_id_is_preserved() {
-		let device_id = resolve_device_id(Some("HELLOWORLD".into()));
-
-		assert_eq!(device_id.as_str(), "HELLOWORLD");
-	}
-
-	/// Opens a session on a new device of a new user, returning its refresh
-	/// token.
-	///
-	/// The token classifies as current until a test rewrites its row.
-	async fn open_refreshable_session(
-		users: &Service,
-		user: &UserId,
-		device: &DeviceId,
-	) -> Result<String> {
-		let (access, expires_in) = users.generate_access_token(true);
-		let refresh = generate_refresh_token();
-		let new_device = NewDevice {
-			device_id: Some(device),
-			access_token: Some(&access),
-			expires_in,
-			refresh_token: Some(&refresh),
-			..Default::default()
-		};
-
-		users.create(user, None, None).await?;
-		users.create_device(user, new_device).await?;
-
-		Ok(refresh)
-	}
 }

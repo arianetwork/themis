@@ -20,16 +20,12 @@ use axum::{
 	http::{Method, StatusCode, header::LOCATION},
 	response::{IntoResponse, Response as AxumResponse},
 };
-use axum_server::from_tcp;
 use reqwest::Response;
 use serde_json::{Value, from_slice, json};
 use serde_urlencoded::{from_str as from_query, to_string as to_query};
-use tokio::{
-	sync::{
-		mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-		watch::{Receiver, Sender, channel},
-	},
-	task::JoinSet,
+use tokio::sync::{
+	mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+	watch::{Receiver, Sender, channel},
 };
 use tuwunel_core::{
 	Config, Result,
@@ -38,7 +34,7 @@ use tuwunel_core::{
 	http::{HeaderValue, Request as HttpRequest, header::AUTHORIZATION},
 	implement,
 	ruma::{
-		OwnedUserId, RoomId, ServerName, UserId,
+		RoomId, ServerName, UserId,
 		api::{
 			appservice::Registration,
 			federation::authentication::{XMatrix, XMatrixSigningInput},
@@ -53,14 +49,20 @@ use tuwunel_service::Services;
 use self::{
 	bridge::Bridge,
 	client::{Client, accepted, field, register},
-	common::{API_KEY, FOLDED_SLOT, SECRET, SLOT, claims, derive, refusal, with},
+	common::{API_KEY, FOLDED_SLOT, SECRET, SLOT, claims, derive, refusal, with, ws_loopback},
 	config::amend,
 	fixture::boot,
+	guest::register_guest,
 	origin::{Origin, origin},
+	plain_stub::serve,
 	state_cache::membership_update,
 };
 
 mod client;
+
+#[path = "client/guest.rs"]
+mod guest;
+
 mod fixture;
 
 #[path = "appservice/bridge.rs"]
@@ -68,6 +70,9 @@ mod bridge;
 
 #[path = "livekit/common.rs"]
 mod common;
+
+#[path = "fixture/plain_stub.rs"]
+mod plain_stub;
 
 #[path = "fixture/config.rs"]
 mod config;
@@ -160,8 +165,7 @@ struct Seen {
 /// port, so every token here proves the native route shadows the claim.
 #[test]
 fn livekit() -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let url = format!("ws://{}", listener.local_addr()?);
+	let (listener, url) = ws_loopback()?;
 	let options = [
 		format!(r#"livekit.url="{url}""#),
 		format!(r#"livekit.api_key="{API_KEY}""#),
@@ -186,22 +190,17 @@ fn livekit() -> Result {
 
 #[tracing::instrument(level = "debug", skip_all)]
 async fn exercise(services: &Services, base: &str, listener: TcpListener, url: &str) -> Result {
-	listener.set_nonblocking(true)?;
-
 	let (tx, mut seen) = unbounded_channel();
 	let (answer, answers) = channel(Answer::Room(0));
 	let app = Router::new()
 		.fallback(stand_in)
 		.with_state(StandIn { seen: tx, answer: answers });
 
-	let serving = from_tcp(listener)?.serve(app.into_make_service());
-	let mut tasks = JoinSet::new(); // The set aborts the stand-in when the exercise exits.
-
-	tasks.spawn_on(serving, services.server.runtime());
+	let _stand_in = serve(services, listener, app)?;
 
 	let member_user_id = register(services, "lkmember", MEMBER_TOKEN).await?;
 	let outsider_user_id = register(services, "lkoutsider", OUTSIDER_TOKEN).await?;
-	let guest_token = register_guest(services, base).await?;
+	let (_, guest_token) = register_guest(services, base).await?;
 	let client = |token| Client { services, base, token };
 	let callers = Callers {
 		member: client(MEMBER_TOKEN),
@@ -706,29 +705,6 @@ async fn post(
 		.await?;
 
 	Ok(response)
-}
-
-/// Register a guest through the client API and return its access token.
-///
-/// The account is checked to be a guest, so the guest case runs with a
-/// guest's token and not a member's.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn register_guest(services: &Services, base: &str) -> Result<String> {
-	let response = services
-		.client
-		.clients
-		.default
-		.post(format!("{base}/_matrix/client/v3/register?kind=guest"))
-		.json(&json!({}))
-		.send()
-		.await?;
-
-	let body = accepted(response).await?;
-	let user_id: OwnedUserId = field(&body, "user_id")?.try_into()?;
-
-	assert!(services.users.is_guest(&user_id).await, "a guest registration made no guest");
-
-	Ok(field(&body, "access_token")?.to_owned())
 }
 
 /// Register an appservice claiming the `rtc/livekit` proxy prefix.

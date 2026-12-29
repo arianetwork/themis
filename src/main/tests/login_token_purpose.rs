@@ -3,10 +3,14 @@
 
 #[expect(
 	dead_code,
-	reason = "Only listener readiness is shared with the client API harness."
+	reason = "Only registration and listener readiness are shared with the client API harness."
 )]
 mod client;
 
+mod appservice;
+
+#[path = "fixture/config.rs"]
+mod config;
 mod fixture;
 
 use std::{borrow::Cow, time::Duration};
@@ -17,14 +21,18 @@ use reqwest::{
 	redirect::Policy,
 };
 use serde_json::{Map, Value, from_value, json};
-use tuwunel_core::{
-	Result, err,
-	ruma::{OwnedUserId, UserId},
-	utils::BoolExt,
+use tuwunel_core::{Config, Result, err, ruma::UserId, utils::BoolExt};
+use tuwunel_service::{
+	Services,
+	users::{NewDevice, PASSWORD_SENTINEL},
 };
-use tuwunel_service::{Services, users::Register};
 
-use self::fixture::boot;
+use self::{
+	appservice::{Bridge, register_appservice},
+	client::{PASSWORD, register_account},
+	config::amend,
+	fixture::boot,
+};
 
 /// Each case runs against this server, at this address, with a client that
 /// does not follow redirects, so a case reads each redirect's `Location`
@@ -36,7 +44,16 @@ struct Site<'a> {
 	client: &'a Client,
 }
 
-const PASSWORD: &str = "login-token-purpose-password";
+/// An access token, and the query naming whom an appservice acts as.
+type Caller<'a> = (&'a str, &'a str);
+
+const BRIDGE: Bridge<'static> = Bridge {
+	id: "login-token-capability",
+	token: "login-token-capability-bridge-access-token",
+	sender_localpart: "capability_bridge",
+	users: Some("^@capable:.*$"),
+	aliases: None,
+};
 
 const DEACTIVATE: &str = "org.matrix.account_deactivate";
 
@@ -51,6 +68,7 @@ const PROFILE: &str = "org.matrix.profile";
 #[test]
 fn login_token_purpose() -> Result {
 	let options = [
+		"logging.enable=false",
 		"well_known.client=\"https://localhost\"",
 		"authentication.oidc.native_auth=true",
 		"authentication.login.via_token=true",
@@ -76,8 +94,196 @@ fn login_token_purpose() -> Result {
 	})
 }
 
+/// The capability tells each user whether they can get a login token.
+///
+/// That takes both settings, an account in use, and a way for its user to
+/// authenticate again. An account whose password nobody knows has such a way
+/// only while JWT sign-in is on. An appservice acting without a device needs JWT
+/// sign-in too.
+#[test]
+fn login_token_capability() -> Result {
+	let options = [
+		"logging.enable=false",
+		"authentication.login.via_token=true",
+		"authentication.login.via_existing_session=true",
+		"jwt.key=\"login-token-capability-secret\"",
+		"jwt.format=\"HMAC\"",
+		"jwt.algorithm=\"HS256\"",
+	];
+
+	boot("login-token-capability", options, capability)
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn capability(services: &Services, base: &str) -> Result {
+	let client = Client::new();
+	let site = Site { services, base, client: &client };
+	let jwt = cfg!(feature = "jwt_login");
+	let password_token = signed_in(site, "capable", Some(PASSWORD), None).await?;
+	let provided = signed_in(site, "provided", Some(PASSWORD_SENTINEL), Some("jwt")).await?;
+	let disabled = signed_in(site, "disabled", None, None).await?;
+
+	register_appservice(services, &BRIDGE).await?;
+
+	let users = [password_token.as_str(), provided.as_str(), disabled.as_str()];
+
+	offers(site, "both settings on", users, [true, false, false]).await?;
+	follows_the_device(site, "both settings on", &password_token, false).await?;
+
+	amend(services, |config| with_jwt(config, true))?;
+
+	offers(site, "JWT sign-in on", users, [true, jwt, false]).await?;
+	follows_the_device(site, "JWT sign-in on", &password_token, jwt).await?;
+
+	amend(services, |config| with_login(with_jwt(config, false), false, true))?;
+	refuses(site, "token sign-in off", users).await?;
+
+	amend(services, |config| with_login(config, true, false))?;
+	refuses(site, "existing sessions off", users).await
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn signed_in(
+	site: Site<'_>,
+	localpart: &str,
+	password: Option<&str>,
+	origin: Option<&str>,
+) -> Result<String> {
+	let users = &site.services.users;
+	let user_id = UserId::parse_with_server_name(localpart, site.services.globals.server_name())?;
+	let access_token = format!("login-token-capability-access-token-{localpart}");
+	let device = NewDevice {
+		access_token: Some(&access_token),
+		..Default::default()
+	};
+
+	users.create(&user_id, password, origin).await?;
+	users.create_device(&user_id, device).await?;
+
+	Ok(access_token)
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn offers(site: Site<'_>, case: &str, users: [&str; 3], expected: [bool; 3]) -> Result {
+	for (access_token, enabled) in users.into_iter().zip(expected) {
+		agrees(site, case, (access_token, ""), enabled).await?;
+	}
+
+	Ok(())
+}
+
+/// Checks the answers an appservice gets as a user who has a password.
+///
+/// With one of the user's devices it is told what the user is. Without one, the
+/// endpoint cannot keep a session for the password, which leaves a JWT.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn follows_the_device(
+	site: Site<'_>,
+	case: &str,
+	password_token: &str,
+	without: bool,
+) -> Result {
+	let (user_id, device_id, _) = site
+		.services
+		.users
+		.find_from_token(password_token)
+		.await?;
+
+	let user = format!("?user_id={user_id}");
+	let device = format!("{user}&device_id={device_id}");
+	let named = (BRIDGE.token, device.as_str());
+
+	let enabled = true;
+
+	agrees(site, case, named, enabled).await?;
+	told(site, case, (BRIDGE.token, &user), without).await
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn refuses(site: Site<'_>, case: &str, users: [&str; 3]) -> Result {
+	offers(site, case, users, [false; 3]).await
+}
+
+/// Checks what the capability tells a caller, and that the endpoint does as it
+/// says.
+///
+/// A caller who can get a token is asked to authenticate, with a flow to do it
+/// by. Any other is refused before that.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn agrees(site: Site<'_>, case: &str, caller: Caller<'_>, enabled: bool) -> Result {
+	told(site, case, caller, enabled).await?;
+
+	let (status, body) = get_token_unproven(site, caller).await?;
+	let holds = if enabled {
+		status == StatusCode::UNAUTHORIZED
+			&& body["flows"]
+				.as_array()
+				.is_some_and(|flows| flows.is_empty().is_false())
+	} else {
+		status == StatusCode::BAD_REQUEST && body["errcode"] == "M_FORBIDDEN"
+	};
+
+	check(holds, &format!("{case}: get_token answered {caller:?} with {status}: {body}"))
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn told(
+	site: Site<'_>,
+	case: &str,
+	(access_token, query): Caller<'_>,
+	expected: bool,
+) -> Result {
+	let capabilities: Value = site
+		.client
+		.get(format!("{}/_matrix/client/v3/capabilities{query}", site.base))
+		.bearer_auth(access_token)
+		.send()
+		.await?
+		.error_for_status()?
+		.json()
+		.await?;
+
+	let enabled = &capabilities["capabilities"]["m.get_login_token"]["enabled"];
+
+	check(
+		*enabled == expected,
+		&format!("{case}: {access_token}{query} was told {enabled}, expected {expected}"),
+	)
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn get_token_unproven(
+	site: Site<'_>,
+	(access_token, query): Caller<'_>,
+) -> Result<(StatusCode, Value)> {
+	let response = site
+		.client
+		.post(format!("{}/_matrix/client/v1/login/get_token{query}", site.base))
+		.bearer_auth(access_token)
+		.json(&json!({}))
+		.send()
+		.await?;
+
+	let status = response.status();
+
+	let body = response.json().await?;
+
+	Ok((status, body))
+}
+
+fn with_jwt(mut config: Config, enable: bool) -> Config {
+	config.jwt.enable = enable;
+	config
+}
+
+fn with_login(mut config: Config, via_token: bool, via_existing_session: bool) -> Config {
+	config.authentication.login.via_token = via_token;
+	config.authentication.login.via_existing_session = via_existing_session;
+	config
+}
+
 async fn get_token_at_account_page(site: Site<'_>) -> Result {
-	let user = register(site, "purposeclient").await?;
+	let user = register_account(site.services, "purposeclient", PASSWORD).await?;
 	let access_token = password_login(site, &user).await?;
 	let token = get_token(site, &access_token, &user).await?;
 	let status = deactivate(site, &token).await?;
@@ -94,13 +300,13 @@ async fn get_token_at_account_page(site: Site<'_>) -> Result {
 }
 
 async fn session_token_at_account_page(site: Site<'_>) -> Result {
-	let user = register(site, "purposesession").await?;
+	let user = register_account(site.services, "purposesession", PASSWORD).await?;
 	let client_id = register_client(site).await?;
 	let user_code = site
 		.services
 		.oauth
 		.get_server()?
-		.create_device_grant(&client_id, "openid")
+		.create_device_grant(&client_id, "openid urn:matrix:client:api:*")
 		.user_code;
 
 	let fields = [
@@ -138,7 +344,7 @@ async fn session_token_at_account_page(site: Site<'_>) -> Result {
 }
 
 async fn account_token_at_login(site: Site<'_>) -> Result {
-	let user = register(site, "purposeaccount").await?;
+	let user = register_account(site.services, "purposeaccount", PASSWORD).await?;
 	let fields = [("action", PROFILE), ("username", user.localpart()), ("password", PASSWORD)];
 	let signed_in = post_form(site, "native", &fields).await?;
 	let account = callback(site, &signed_in)?;
@@ -156,21 +362,6 @@ async fn account_token_at_login(site: Site<'_>) -> Result {
 		status == StatusCode::OK,
 		"an account page token no longer opens the account page",
 	)
-}
-
-async fn register(site: Site<'_>, localpart: &str) -> Result<OwnedUserId> {
-	let user = UserId::parse_with_server_name(localpart, site.services.globals.server_name())?;
-
-	site.services
-		.users
-		.full_register(Register {
-			user_id: Some(&user),
-			password: Some(PASSWORD),
-			..Default::default()
-		})
-		.await?;
-
-	Ok(user)
 }
 
 async fn password_login(site: Site<'_>, user: &UserId) -> Result<String> {

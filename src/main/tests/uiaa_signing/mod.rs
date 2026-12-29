@@ -1,3 +1,6 @@
+#[cfg(feature = "oidc")]
+pub(super) mod approval;
+
 use std::any::TypeId;
 
 use reqwest::{Response, StatusCode};
@@ -10,6 +13,8 @@ use tuwunel_core::{
 	},
 };
 use tuwunel_service::{Services, users::NewDevice};
+
+use super::cross_signing::signing_keys;
 
 const SIGNING: TypeId = TypeId::of::<SigningRequest>();
 
@@ -42,10 +47,10 @@ async fn exercise_case(services: &Services, base: &str, case: &str) -> Result {
 		.await?;
 
 	let url = format!("{base}/_matrix/client/v3/keys/device_signing/upload");
-	let original = keys(&user, "A", 0);
-	let replacement = keys(&user, "B", 0);
+	let original = signing_keys(&user)?;
+	let replacement = signing_keys(&user)?;
 	let padding = if case == "oversized" { 8192 } else { 0 };
-	let initial = keys(&user, "B", padding);
+	let initial = padded(replacement.clone(), padding);
 
 	let response = upload(services, &url, &token, &original).await?;
 
@@ -168,23 +173,9 @@ async fn profile_keeps_only_supplied_fields(
 	Ok(())
 }
 
-fn keys(user: &UserId, material: &str, padding: usize) -> Value {
-	let key = |usage, suffix| {
-		let material = format!("{}{suffix}", material.repeat(42));
-
-		json!({
-			"user_id": user,
-			"usage": [usage],
-			"keys": {format!("ed25519:{material}"): material},
-		})
-	};
-
-	json!({
-		"master_key": key("master", "A"),
-		"self_signing_key": key("self_signing", "E"),
-		"user_signing_key": key("user_signing", "I"),
-		"padding": "x".repeat(padding),
-	})
+fn padded(mut keys: Value, padding: usize) -> Value {
+	keys["padding"] = json!("x".repeat(padding));
+	keys
 }
 
 async fn upload(services: &Services, url: &str, token: &str, body: &Value) -> Result<Response> {
@@ -202,12 +193,12 @@ async fn upload(services: &Services, url: &str, token: &str, body: &Value) -> Re
 async fn assert_keys(services: &Services, user: &UserId, expected: &Value) -> Result {
 	let primary = services
 		.users
-		.get_master_key(Some(user), user, &|_| true)
+		.get_master_key(user, &|_| true)
 		.await?;
 
 	let own = services
 		.users
-		.get_self_signing_key(Some(user), user, &|_| true)
+		.get_self_signing_key(user, &|_| true)
 		.await?;
 
 	let others = services.users.get_user_signing_key(user).await?;

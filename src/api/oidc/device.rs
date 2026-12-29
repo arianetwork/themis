@@ -1,11 +1,12 @@
 mod consent;
 mod entry;
 mod error;
-mod result;
+
+use std::net::IpAddr;
 
 use axum::{
 	Json,
-	extract::{Form, Request, State},
+	extract::{Form, Request, State, rejection::FormRejection},
 	response::{Html, IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
@@ -16,6 +17,7 @@ use http::{
 use ruma::UserId;
 use serde::Deserialize;
 use serde_json::json;
+use tuwunel_api::router::message_page;
 use tuwunel_core::{Err, Error, Result, err};
 use tuwunel_service::{
 	Services,
@@ -26,19 +28,20 @@ use tuwunel_service::{
 };
 use url::Url;
 
-use self::{consent::consent_html, entry::entry_html, error::error_html, result::result_html};
+use self::{
+	consent::{Consent, consent_html},
+	entry::entry_html,
+	error::error_html,
+};
 use super::{
 	browser_session::{removal_cookie, session_token, session_user},
-	consume_login_token_with_provider, login_token_url, oauth_error,
-	peek_login_token_with_provider, refresh_html, require_account_usable, sso_redirect_url,
-	url_encode,
+	consume_login_token_with_provider, invalid_scope, login_token_url, oauth_error, oauth_form,
+	oauth_limited, peek_login_token_with_provider, policy_links, refresh_html, requested_scope,
+	require_account_usable, sso_redirect_url, url_encode,
 };
 use crate::ClientIp;
 
-static DEVICE_HEAD: &str = r#"
-	<meta charset="UTF-8">
-	<link rel="stylesheet" href="/_tuwunel/oidc/account.css">
-"#;
+const LIMITED: &str = "Too many requests. Please wait and try again.";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeviceAuthRequest {
@@ -66,18 +69,18 @@ pub(crate) struct DeviceCallbackParams {
 pub(crate) async fn device_authorization_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	Form(body): Form<DeviceAuthRequest>,
+	form: Result<Form<DeviceAuthRequest>, FormRejection>,
 ) -> impl IntoResponse {
-	let inner = if services
-		.oauth
-		.check_device_rate_limit(client)
-		.is_err()
-	{
-		oauth_error(StatusCode::TOO_MANY_REQUESTS, "slow_down", "Too many requests")
+	let inner = if let Err(limited) = services.oauth.check_device_rate_limit(client) {
+		oauth_limited(&limited, "Too many requests")
 	} else {
-		device_authorization(&services, &body)
-			.await
-			.unwrap_or_else(device_authorization_error)
+		match oauth_form(form) {
+			| Ok(body) => device_authorization(&services, &body)
+				.await
+				.unwrap_or_else(device_authorization_error),
+
+			| Err(refusal) => refusal,
+		}
 	};
 
 	([(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")], inner).into_response()
@@ -95,6 +98,11 @@ async fn device_authorization(services: &Services, body: &DeviceAuthRequest) -> 
 	}
 
 	let scope = body.scope.as_deref().unwrap_or_default();
+
+	if let Err(error) = requested_scope(services, scope) {
+		return Ok(invalid_scope(&error));
+	}
+
 	let grant = server.create_device_grant(client_id, scope);
 	let user_code = format_user_code(&grant.user_code);
 
@@ -140,15 +148,8 @@ pub(crate) async fn get_device_route(
 	cookies: CookieJar,
 	request: Request,
 ) -> impl IntoResponse {
-	if services
-		.oauth
-		.check_device_rate_limit(client)
-		.is_err()
-	{
-		return device_html_response(
-			StatusCode::TOO_MANY_REQUESTS,
-			entry_html(Some("Too many requests. Please wait and try again.")),
-		);
+	if let Err(limited) = services.oauth.check_device_rate_limit(client) {
+		return limited_page(&limited, entry_html(Some(LIMITED)));
 	}
 
 	let params: DeviceVerifyParams =
@@ -163,6 +164,12 @@ pub(crate) async fn get_device_route(
 		| Ok(response) => response,
 		| Err(e) => device_error_response(&e),
 	}
+}
+
+fn limited_page(limited: &Error, html: String) -> Response {
+	let page = device_html_response(StatusCode::TOO_MANY_REQUESTS, html);
+
+	(limited.retry_after_header(), page).into_response()
 }
 
 async fn handle_device_verify(
@@ -264,7 +271,7 @@ fn device_sso_url(services: &Services, user_code: &str, idp_id: Option<&str>) ->
 		.url(base, [("user_code", user_code)])
 		.map_err(|_| err!(Request(InvalidParam("Failed to build device callback URL"))))?;
 
-	sso_redirect_url(base, idp_id, &callback_url)
+	sso_redirect_url(base, idp_id, &callback_url, None)
 }
 
 /// The authentication return target: renders consent for the authenticated
@@ -274,15 +281,8 @@ pub(crate) async fn get_device_callback_route(
 	ClientIp(client): ClientIp,
 	request: Request,
 ) -> impl IntoResponse {
-	if services
-		.oauth
-		.check_device_rate_limit(client)
-		.is_err()
-	{
-		return device_html_response(
-			StatusCode::TOO_MANY_REQUESTS,
-			error_html("Too many requests. Please wait and try again."),
-		);
+	if let Some(refusal) = limited_callback(&services, client) {
+		return refusal;
 	}
 
 	let params: DeviceCallbackParams =
@@ -295,6 +295,18 @@ pub(crate) async fn get_device_callback_route(
 		| Ok(html) => device_html_response(StatusCode::OK, html),
 		| Err(e) => device_error_response(&e),
 	}
+}
+
+/// Refuses either form of the callback to a client past the device limit.
+///
+/// Both answer with the same page, and a client within the limit gets none.
+fn limited_callback(services: &Services, client: IpAddr) -> Option<Response> {
+	let limited = services
+		.oauth
+		.check_device_rate_limit(client)
+		.err()?;
+
+	limited_page(&limited, error_html(LIMITED)).into()
 }
 
 async fn handle_device_callback_get(
@@ -324,22 +336,23 @@ async fn handle_device_callback_get(
 		},
 	};
 
-	let client_name = server
-		.get_client(&grant.client_id)
-		.await
-		.ok()
-		.and_then(|client| client.client_name);
+	let client = server.get_client(&grant.client_id).await.ok();
+	let client_label = client
+		.as_ref()
+		.and_then(|client| client.client_name.as_deref())
+		.unwrap_or(&grant.client_id);
 
-	let client_label = client_name.as_deref().unwrap_or(&grant.client_id);
-
-	Ok(consent_html(
-		&user_id,
+	let consent = Consent {
+		user_id: &user_id,
 		client_label,
-		&grant.user_code,
-		&grant.scope,
-		token.unwrap_or_default(),
-		services.config.authentication.oidc.native_auth,
-	))
+		user_code: &grant.user_code,
+		scope: &grant.scope,
+		links: &policy_links(client.as_ref()),
+		login_token: token.unwrap_or_default(),
+		switch: services.config.authentication.oidc.native_auth,
+	};
+
+	Ok(consent_html(consent))
 }
 
 pub(crate) async fn post_device_callback_route(
@@ -348,15 +361,8 @@ pub(crate) async fn post_device_callback_route(
 	cookies: CookieJar,
 	Form(body): Form<DeviceCallbackParams>,
 ) -> impl IntoResponse {
-	if services
-		.oauth
-		.check_device_rate_limit(client)
-		.is_err()
-	{
-		return device_html_response(
-			StatusCode::TOO_MANY_REQUESTS,
-			error_html("Too many requests. Please wait and try again."),
-		);
+	if let Some(refusal) = limited_callback(&services, client) {
+		return refusal;
 	}
 
 	match handle_device_callback_post(&services, body, session_token(&cookies)).await {
@@ -386,7 +392,7 @@ async fn handle_device_callback_post(
 				.approve_device_grant(user_code, user_id, idp_id)
 				.await?;
 
-			let html = result_html(
+			let html = message_page(
 				"Device approved",
 				"You have signed in. Return to your device; it will continue automatically.",
 			);
@@ -399,7 +405,7 @@ async fn handle_device_callback_post(
 				.deny_device_grant(user_code, user_id, idp_id)
 				.await?;
 
-			let html = result_html(
+			let html = message_page(
 				"Sign-in denied",
 				"The sign-in request was denied. You can close this page.",
 			);

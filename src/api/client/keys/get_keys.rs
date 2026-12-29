@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+	collections::{BTreeMap, HashMap},
+	pin::pin,
+	time::Duration,
+};
 
 use axum::extract::State;
 use futures::{
@@ -23,7 +27,6 @@ use tuwunel_core::{
 	utils::{
 		BoolExt, IterStream,
 		future::TryExtExt,
-		json,
 		stream::{BroadbandExt, ReadyExt},
 	},
 	warn,
@@ -31,11 +34,32 @@ use tuwunel_core::{
 use tuwunel_service::{
 	Services,
 	federation::feds::{Outcome, OutcomeExt, fanout_with},
-	users::parse_master_key,
+	users::{add_signatures, parse_master_key, visible_signatures},
 };
 
 use super::{FailureMap, federation_failures, federation_opts};
 use crate::RumaInline;
+
+/// A query for the keys of any users, by one of ours or another server.
+///
+/// Other servers get an entry for every local user they name, while a client's
+/// answer leaves out those nobody here knows.
+pub struct Query<'a, F> {
+	/// The local user asking, or none for another server.
+	pub sender_user: Option<&'a UserId>,
+
+	/// The devices asked about, all of a user's where the list is empty.
+	pub device_keys: &'a DeviceLists,
+
+	/// Whose signatures the answer includes beside each key owner's.
+	pub allowed_signatures: F,
+
+	/// Adds device names, which local users always see of each other.
+	pub include_display_names: bool,
+
+	/// Shortens the wait for each other server.
+	pub timeout: Option<Duration>,
+}
 
 #[derive(Default)]
 struct Keys {
@@ -66,31 +90,35 @@ pub(crate) async fn get_keys_route(
 ) -> Result<get_keys::v3::Response> {
 	let sender_user = body.sender_user();
 
-	get_keys_helper(
-		&services,
-		Some(sender_user),
-		&body.device_keys,
-		|u| u == sender_user,
-		true, // Always allow local users to see device names of other local users
-	)
-	.await
+	let query = Query {
+		sender_user: Some(sender_user),
+		device_keys: &body.device_keys,
+		allowed_signatures: |u: &UserId| u == sender_user,
+		include_display_names: true,
+		timeout: body.timeout,
+	};
+
+	get_keys_helper(&services, query).await
 }
 
 /// Queries device and cross-signing keys for the requested users.
 ///
-/// The signature predicate filters returned signatures, and the display-name
-/// switch selects configured device names rather than device IDs.
+/// Local users' keys are read here, and those of others asked of their servers
+/// at the same time.
 pub async fn get_keys_helper<F>(
 	services: &Services,
-	sender_user: Option<&UserId>,
-	device_keys_input: &DeviceLists,
-	allowed_signatures: F,
-	include_display_names: bool,
+	Query {
+		sender_user,
+		device_keys,
+		allowed_signatures,
+		include_display_names,
+		timeout,
+	}: Query<'_, F>,
 ) -> Result<get_keys::v3::Response>
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
 {
-	let (local_users, remote_users): (Vec<LocalDeviceUser<'_>>, Vec<_>) = device_keys_input
+	let (local_users, remote_users): (Vec<LocalDeviceUser<'_>>, Vec<_>) = device_keys
 		.iter()
 		.map(|(uid, dids)| (uid.as_ref(), dids))
 		.partition(|(user_id, _)| services.globals.user_is_local(user_id));
@@ -113,7 +141,7 @@ where
 		include_display_names,
 	);
 
-	let federation = collect_federation_keys(services, server, sender_user, &allowed_signatures);
+	let federation = collect_federation_keys(services, server, &allowed_signatures, timeout);
 
 	let (local, federation) = join(local, federation).await;
 	Ok(local.merge(federation).into_response())
@@ -164,12 +192,12 @@ where
 
 	let master_key = services
 		.users
-		.get_master_key(sender_user, user_id, allowed_signatures)
+		.get_master_key(user_id, allowed_signatures)
 		.ok();
 
 	let self_signing_key = services
 		.users
-		.get_self_signing_key(sender_user, user_id, allowed_signatures)
+		.get_self_signing_key(user_id, allowed_signatures)
 		.ok();
 
 	let user_signing_key = (Some(user_id) == sender_user)
@@ -178,6 +206,13 @@ where
 
 	let (device_keys, master_key, self_signing_key, user_signing_key) =
 		join4(device_keys, master_key, self_signing_key, user_signing_key).await;
+
+	if device_keys.is_empty()
+		&& master_key.is_none()
+		&& !is_known(services, sender_user, user_id).await
+	{
+		return Keys::default();
+	}
 
 	let owned = || user_id.to_owned();
 	Keys {
@@ -199,6 +234,31 @@ where
 
 		..Default::default()
 	}
+}
+
+/// Whether the answer names a local user who has no keys.
+///
+/// Only a client's answer leaves an unknown user out. A room member without an
+/// account keeps an empty entry, or Element's apps would wait five seconds
+/// before each encrypted message. So does a name a bridge has yet to register,
+/// or Element Web would encrypt a new direct chat with it.
+async fn is_known(services: &Services, sender_user: Option<&UserId>, user_id: &UserId) -> bool {
+	sender_user.is_none_or(|sender| sender == user_id)
+		|| services.users.exists(user_id).await
+		|| services
+			.appservice
+			.is_exclusive_user_id(user_id)
+			.await
+		|| in_any_room(services, user_id).await
+}
+
+async fn in_any_room(services: &Services, user_id: &UserId) -> bool {
+	let memberships = services.state_cache.all_user_memberships(user_id);
+
+	pin!(memberships)
+		.next()
+		.map(|membership| membership.is_some())
+		.await
 }
 
 async fn collect_local_device_keys(
@@ -256,8 +316,8 @@ async fn get_local_device_keys(
 async fn collect_federation_keys<F>(
 	services: &Services,
 	server: ServerDevices<'_>,
-	sender_user: Option<&UserId>,
 	allowed_signatures: &F,
+	timeout: Option<Duration>,
 ) -> Keys
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
@@ -275,10 +335,10 @@ where
 				.execute_keys(&server, request)
 				.await
 		},
-		federation_opts(services),
+		federation_opts(services, timeout),
 	)
 	.broad_then(async |outcome| {
-		process_federation_outcome(services, sender_user, allowed_signatures, outcome).await
+		process_federation_outcome(services, allowed_signatures, outcome).await
 	});
 
 	let (keys, faults) = outcomes.merge(Keys::default(), Keys::merge).await;
@@ -291,7 +351,6 @@ where
 
 async fn process_federation_outcome<F>(
 	services: &Services,
-	sender_user: Option<&UserId>,
 	allowed_signatures: &F,
 	outcome: Outcome<FederationResponse>,
 ) -> Outcome<Keys>
@@ -303,9 +362,7 @@ where
 		| Err(fault) => Err(fault),
 		| Ok(response) => {
 			let response = retain_origin_users(&origin, response);
-			let keys =
-				process_federation_response(services, sender_user, allowed_signatures, response)
-					.await;
+			let keys = process_federation_response(services, allowed_signatures, response).await;
 
 			Ok(keys)
 		},
@@ -339,7 +396,6 @@ fn retain_origin_users(
 
 async fn process_federation_response<F>(
 	services: &Services,
-	sender_user: Option<&UserId>,
 	allowed_signatures: &F,
 	response: FederationResponse,
 ) -> Keys
@@ -356,7 +412,7 @@ where
 		.into_iter()
 		.stream()
 		.broad_filter_map(async |(user, master_key)| {
-			merge_remote_master_key(services, sender_user, allowed_signatures, &user, master_key)
+			merge_remote_master_key(services, allowed_signatures, &user, master_key)
 				.await
 				.inspect_err(|e| debug_warn!(?user, "skipping master key from federation: {e}"))
 				.map(|raw| (user, raw))
@@ -364,6 +420,21 @@ where
 		})
 		.collect()
 		.await;
+
+	let self_signing_keys = retain_visible(self_signing_keys, |user, key| {
+		visible_signatures(key, user, allowed_signatures).ok()
+	});
+
+	let device_keys = device_keys
+		.into_iter()
+		.map(|(user, devices)| {
+			let devices = retain_visible(devices, |_, key| {
+				visible_signatures(key, &user, allowed_signatures).ok()
+			});
+
+			(user, devices)
+		})
+		.collect();
 
 	Keys {
 		device_keys,
@@ -374,14 +445,30 @@ where
 	}
 }
 
+fn retain_visible<Id, T, Visible>(
+	mut keys: BTreeMap<Id, Raw<T>>,
+	visible: Visible,
+) -> BTreeMap<Id, Raw<T>>
+where
+	Id: Ord,
+	Visible: Fn(&Id, &Raw<T>) -> Option<Raw<T>>,
+{
+	keys.retain(|id, key| {
+		visible(id, key)
+			.map(|visible| *key = visible)
+			.is_some()
+	});
+
+	keys
+}
+
 /// Merges our cached signatures onto a remote-supplied master key.
 ///
-/// The returned copy carries only the cached signatures the requester may see,
-/// while the stored copy carries every signature of our cached key. A failed
-/// store is logged and leaves the returned copy as it is.
+/// The requester sees only the signatures they may, from either server. The
+/// stored copy keeps every signature of our cached key. A failed store is
+/// logged and leaves the returned copy as it is.
 async fn merge_remote_master_key<F>(
 	services: &Services,
-	sender_user: Option<&UserId>,
 	allowed_signatures: &F,
 	user: &UserId,
 	master_key_raw: Raw<CrossSigningKey>,
@@ -389,14 +476,11 @@ async fn merge_remote_master_key<F>(
 where
 	F: Fn(&UserId) -> bool + Send + Sync,
 {
-	let (row_key, master_key) = parse_master_key(user, &master_key_raw)?;
-	let our_raw = services
+	let (row_key, _) = parse_master_key(user, &master_key_raw)?;
+	let ours = services
 		.users
-		.get_key(&row_key, sender_user, user, allowed_signatures)
+		.get_key(&row_key, user, allowed_signatures)
 		.await;
-
-	let master_key = merge_signatures(user, master_key, our_raw);
-	let raw = json::to_raw(&master_key)?;
 
 	services
 		.users
@@ -405,21 +489,12 @@ where
 		.inspect_err(|error| warn!(%user, %error, "Not storing a master key from federation."))
 		.ok();
 
-	Ok(raw)
-}
+	let visible = visible_signatures(&master_key_raw, user, allowed_signatures)?;
+	let merged = ours
+		.and_then(|ours| add_signatures(user, &visible, &ours))
+		.unwrap_or(visible);
 
-fn merge_signatures(
-	user: &UserId,
-	mut master_key: CrossSigningKey,
-	our_raw: Result<Raw<CrossSigningKey>>,
-) -> CrossSigningKey {
-	if let Ok(our_raw) = our_raw
-		&& let Ok((_, mut ours)) = parse_master_key(user, &our_raw)
-	{
-		master_key.signatures.append(&mut ours.signatures);
-	}
-
-	master_key
+	Ok(merged)
 }
 
 fn add_unsigned_device_display_name(
@@ -427,7 +502,10 @@ fn add_unsigned_device_display_name(
 	metadata: Device,
 	include_display_names: bool,
 ) -> Result {
-	let Some(display_name) = metadata.display_name else {
+	let Some(display_name) = metadata
+		.display_name
+		.filter(|_| include_display_names)
+	else {
 		return Ok(());
 	};
 
@@ -437,11 +515,7 @@ fn add_unsigned_device_display_name(
 		.entry("unsigned".into())
 		.or_insert_with(|| CanonicalJsonObject::default().into())
 	{
-		let display_name = if include_display_names {
-			CanonicalJsonValue::String(display_name.to_string())
-		} else {
-			CanonicalJsonValue::String(metadata.device_id.into())
-		};
+		let display_name = CanonicalJsonValue::String(display_name.to_string());
 
 		unsigned.insert("device_display_name".into(), display_name);
 	}

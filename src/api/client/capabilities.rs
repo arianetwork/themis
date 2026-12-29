@@ -1,6 +1,7 @@
 use std::future::ready;
 
 use axum::extract::State;
+use futures::FutureExt;
 #[expect(deprecated)]
 use ruma::api::client::discovery::get_capabilities::v3::{
 	SetAvatarUrlCapability, SetDisplayNameCapability,
@@ -16,10 +17,28 @@ use ruma::{
 	profile::ProfileFieldName,
 };
 use serde_json::json;
+use tokio::sync::OnceCell;
 use tuwunel_core::{Result, utils::BoolExt};
 use tuwunel_service::{Services, delayed_events::Limits};
 
-use crate::RumaInline;
+use crate::{
+	RumaInline,
+	profile::is_limited_guest,
+	utils::{can_reauthenticate, may_get_login_token},
+};
+
+/// The capabilities that depend on the user who asks.
+///
+/// The rest follow from the configuration alone.
+struct UserCapabilities {
+	set_displayname: bool,
+	set_avatar_url: bool,
+	profile_fields: ProfileFieldsCapability,
+	thirdparty_id_changes: ThirdPartyIdChangesCapability,
+	get_login_token: GetLoginTokenCapability,
+	change_password: ChangePasswordCapability,
+	account_moderation: bool,
+}
 
 /// # `GET /_matrix/client/v3/capabilities`
 ///
@@ -29,12 +48,11 @@ pub(crate) async fn get_capabilities_route(
 	State(services): State<crate::State>,
 	body: RumaInline<Request>,
 ) -> Result<Response> {
+	let sender_user = body.sender_user();
+
 	// MSC4323: advertise admin moderation only to admins; absence implies
 	// neither suspend nor lock is available to the caller.
-	let account_moderation = services
-		.admin
-		.user_is_admin(body.sender_user())
-		.await;
+	let account_moderation = services.admin.user_is_admin(sender_user).await;
 
 	let appservice = body.appservice_info.is_some();
 	let may_set = async |field| {
@@ -44,19 +62,101 @@ pub(crate) async fn get_capabilities_route(
 			.await
 	};
 
-	let set_displayname = may_set(ProfileFieldName::DisplayName).await;
-	let set_avatar_url = may_set(ProfileFieldName::AvatarUrl).await;
+	// MSC3823: refused to administrators and bridged users as well.
+	let suspended = services.users.is_suspended(sender_user).await;
+	let limited = suspended || is_limited_guest(&services, &body).await;
+	let set_displayname = !suspended && may_set(ProfileFieldName::DisplayName).await;
+	let set_avatar_url = !limited && may_set(ProfileFieldName::AvatarUrl).await;
+	let profile_fields = profile_fields(set_displayname, set_avatar_url, limited);
 
-	capabilities(&services, set_displayname, set_avatar_url, account_moderation)
-		.map(Response::new)
+	let thirdparty_id_changes = ThirdPartyIdChangesCapability {
+		enabled: !suspended && services.sendmail.is_enabled(),
+	};
+
+	// Both answers below cost at most one look at the user's stages.
+	let sender_device = body.sender_device.as_deref();
+	let answer = OnceCell::new();
+	let can_reauthenticate = || {
+		answer
+			.get_or_init(|| can_reauthenticate(&services, sender_user, sender_device))
+			.map(|&can| can)
+	};
+
+	let enabled = may_get_login_token(&services, sender_user, can_reauthenticate()).await;
+	let get_login_token = GetLoginTokenCapability { enabled };
+
+	// The endpoint serves no appservice acting as a user.
+	let enabled = !appservice
+		&& services
+			.users
+			.may_change_password(sender_user)
+			.await
+		&& can_reauthenticate().await;
+
+	let change_password = ChangePasswordCapability { enabled };
+
+	let user = UserCapabilities {
+		set_displayname,
+		set_avatar_url,
+		profile_fields,
+		thirdparty_id_changes,
+		get_login_token,
+		change_password,
+		account_moderation,
+	};
+
+	capabilities(&services, user).map(Response::new)
+}
+
+/// The profile field policy, which Matrix 1.16 clients read in place of the
+/// two older capabilities.
+///
+/// A suspended account can change no field, and a limited guest its display
+/// name alone. Where that is closed too, the capability is off. Anyone else is
+/// told the fields the server's options close.
+fn profile_fields(
+	set_displayname: bool,
+	set_avatar_url: bool,
+	limited: bool,
+) -> ProfileFieldsCapability {
+	let displayname = ProfileFieldName::DisplayName;
+	let avatar_url = ProfileFieldName::AvatarUrl;
+
+	if limited {
+		return ProfileFieldsCapability {
+			allowed: set_displayname.then(|| vec![displayname]),
+			..ProfileFieldsCapability::new(set_displayname)
+		};
+	}
+
+	let disallowed: Vec<_> = [(set_displayname, displayname), (set_avatar_url, avatar_url)]
+		.into_iter()
+		.filter_map(|(allowed, field)| allowed.is_false().then_some(field))
+		.collect();
+
+	let disallowed = disallowed
+		.is_empty()
+		.is_false()
+		.then_some(disallowed);
+
+	ProfileFieldsCapability {
+		disallowed,
+		..ProfileFieldsCapability::new(true)
+	}
 }
 
 #[expect(deprecated)]
 fn capabilities(
 	services: &Services,
-	set_displayname: bool,
-	set_avatar_url: bool,
-	account_moderation: bool,
+	UserCapabilities {
+		set_displayname,
+		set_avatar_url,
+		profile_fields,
+		thirdparty_id_changes,
+		get_login_token,
+		change_password,
+		account_moderation,
+	}: UserCapabilities,
 ) -> Result<Capabilities> {
 	let available = services
 		.config
@@ -70,20 +170,6 @@ fn capabilities(
 		.default_version
 		.clone();
 
-	// Matrix 1.16 clients read the profile field policy from m.profile_fields.
-	let disallowed: Vec<_> = [
-		(set_displayname, ProfileFieldName::DisplayName),
-		(set_avatar_url, ProfileFieldName::AvatarUrl),
-	]
-	.into_iter()
-	.filter_map(|(allowed, field)| allowed.is_false().then_some(field))
-	.collect();
-
-	let disallowed = disallowed
-		.is_empty()
-		.is_false()
-		.then_some(disallowed);
-
 	let mut capabilities = Capabilities::default(); // non_exhaustive: no struct literal
 
 	capabilities.room_versions = RoomVersionsCapability { available, default };
@@ -92,33 +178,13 @@ fn capabilities(
 	capabilities.set_displayname = SetDisplayNameCapability::new(set_displayname);
 	capabilities.set_avatar_url = SetAvatarUrlCapability::new(set_avatar_url);
 
-	// 3PID add/remove is available only when the email subsystem can send.
-	capabilities.thirdparty_id_changes =
-		ThirdPartyIdChangesCapability { enabled: services.sendmail.is_enabled() };
+	capabilities.thirdparty_id_changes = thirdparty_id_changes;
 
-	let enabled = services
-		.server
-		.config
-		.authentication
-		.login
-		.via_existing_session;
+	capabilities.get_login_token = get_login_token;
 
-	capabilities.get_login_token = GetLoginTokenCapability { enabled };
+	capabilities.profile_fields = profile_fields.into();
 
-	capabilities.profile_fields = ProfileFieldsCapability {
-		disallowed,
-		..ProfileFieldsCapability::new(true)
-	}
-	.into();
-
-	let enabled = services
-		.server
-		.config
-		.authentication
-		.login
-		.with_password;
-
-	capabilities.change_password = ChangePasswordCapability { enabled };
+	capabilities.change_password = change_password;
 
 	capabilities.forget_forced_upon_leave =
 		ForgetForcedUponLeaveCapability::new(services.config.rooms.forget_forced_upon_leave);
@@ -141,15 +207,15 @@ fn capabilities(
 		capabilities.account_moderation = AccountModerationCapability::new(true, true);
 	}
 
-	// MSC4140: absent while disabled; current clients skip a delayed leave
-	// without one of the two names.
-	let delayed_events = services
-		.delayed_events
-		.limits()
-		.map(|limits| delayed_events_capability(DelayedEventsCapability::default(), limits));
+	// MSC4140: current clients skip a delayed leave without one of the two names.
+	// While disabled the unstable one is absent, since Trixnity takes its presence
+	// for support whatever the limits.
+	let limits = services.delayed_events.limits();
+	let capability =
+		|limits| delayed_events_capability(DelayedEventsCapability::default(), limits);
 
-	capabilities.delayed_events = delayed_events;
-	capabilities.unstable_delayed_events = delayed_events;
+	capabilities.delayed_events = Some(capability(limits.unwrap_or_default()));
+	capabilities.unstable_delayed_events = limits.map(capability);
 
 	// MSC4174: absent while Web Push is off; the stable name waits for the merge.
 	capabilities.unstable_webpush = services
@@ -185,7 +251,19 @@ fn delayed_events_capability(
 mod tests {
 	use serde_json::to_value;
 
-	use super::{Capabilities, json, set_preview_url};
+	use super::{Capabilities, ProfileFieldName, json, profile_fields, set_preview_url};
+
+	#[test]
+	fn a_limited_guest_is_told_what_it_may_change() {
+		let policy = |set_displayname| profile_fields(set_displayname, false, true);
+
+		assert_eq!(policy(true).allowed, Some(vec![ProfileFieldName::DisplayName]));
+		assert_eq!(policy(true).disallowed, None);
+		assert!(policy(true).enabled);
+		assert!(!policy(false).enabled);
+		assert_eq!(policy(false).allowed, None);
+		assert_eq!(policy(false).disallowed, None);
+	}
 
 	#[test]
 	fn preview_url_capability_names_agree() {

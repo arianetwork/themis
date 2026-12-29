@@ -62,6 +62,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64};
 use bytesize::ByteSize;
 use derive_more::Debug;
 use figment::{
@@ -73,7 +74,7 @@ use itertools::Itertools;
 use regex::RegexSet;
 pub use rocksdb::Rocksdb;
 use ruma::{
-	OwnedMxcUri, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId,
+	MxcUri, OwnedMxcUri, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId,
 	api::client::discovery::discover_support::ContactRole,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -134,7 +135,8 @@ use crate::{
 	utils::{
 		self, BoolExt,
 		bytes::{deserialize_bytesize_u64, deserialize_bytesize_usize},
-		hash::Cost,
+		hash::{Cost, sha256::hash as sha256},
+		string::is_opaque_id,
 		sys,
 	},
 };
@@ -857,11 +859,15 @@ pub struct WellKnownConfig {
 	/// transport, and MSC4143 reads that order as the server's preference.
 	/// With `[global.livekit]` set, startup warns about a LiveKit entry with a
 	/// `url` but no `livekit_service_url` whose `url` is not `livekit.url`:
-	/// clients would ask this server for a token it cannot issue. Each `type`
-	/// must be 1 to 255 characters from `[a-z0-9._-]`, starting with a
-	/// lowercase letter (the Matrix namespaced identifier grammar); an entry
-	/// that breaks this, or is not a table with a string `type`, stops
-	/// startup, and a config reload carrying one is refused.
+	/// clients would ask this server for a token it cannot issue. A `livekit`
+	/// or `m.livekit` entry carries only `url` and `livekit_service_url`.
+	/// Startup and a config reload also warn about any other key in such an
+	/// entry, which clients are never sent, and about a `livekit_service_url`
+	/// that is not an absolute `https://` URL with a host. Each `type` must be
+	/// 1 to 255 characters from `[a-z0-9._-]`, starting with a lowercase
+	/// letter (the Matrix namespaced identifier grammar); an entry that breaks
+	/// this, or is not a table with a string `type`, stops startup, and a
+	/// config reload carrying one is refused.
 	///
 	/// Example:
 	/// ```toml
@@ -1020,6 +1026,10 @@ pub struct TermsPolicy {
 	/// require an `m.login.terms` stage listing every such document; the
 	/// `<ID>` is the policy id sent to clients.
 	///
+	/// Use 1 to 255 characters from `0-9 a-z A-Z . _ ~ -`. Any other character
+	/// is published as `-`, and startup and a configuration reload warn about
+	/// it.
+	///
 	/// example: "1.2"
 	/// reloadable: yes
 	pub version: String,
@@ -1119,6 +1129,10 @@ impl From<SupportPolicyTranslation>
 pub struct SupportContact {
 	/// The name of the support role.
 	///
+	/// Another role is 1 to 255 characters from `a-z 0-9 . _ -`, starting with a
+	/// letter. A role that breaks this is published as `m.role.admin`, with a
+	/// warning at startup and at a configuration reload.
+	///
 	/// example: "m.role.admin"
 	pub role: ContactRole,
 
@@ -1142,19 +1156,14 @@ pub struct SupportContact {
 	/// As this is a spec proposal (MSC4439), the identifier/prefix for this
 	/// field is currently "dev.zirco.msc4439.pgp_key"
 	///
+	/// A web address must use `https://`: a key fetched over `http://` can be
+	/// replaced on the way, so such an address is left out of the published
+	/// contact, with a warning. So is a `data:` address, which holds the key
+	/// itself. Set `email_address` too, since the key is meant
+	/// for mail.
+	///
 	/// example: "openpgp4fpr:8B77919975EAFA5E2456EE03665FE73077489DB0"
 	pub pgp_key: Option<String>,
-}
-
-impl From<SupportContact> for ruma::api::client::discovery::discover_support::Contact {
-	fn from(conf: SupportContact) -> Self {
-		Self {
-			role: conf.role,
-			matrix_id: conf.matrix_id,
-			email_address: conf.email_address,
-			pgp_key: conf.pgp_key,
-		}
-	}
 }
 
 /// LDAP login
@@ -1240,6 +1249,9 @@ pub struct LdapConfig {
 	pub bind_password_file: Option<PathBuf>,
 
 	/// Search filter to limit user searches.
+	///
+	/// The server adds the match on `uid_attribute`, so the filter need not
+	/// name the user.
 	///
 	/// You can use the variable `{username}` that will be replaced by the
 	/// entered username for more complex filters.
@@ -1423,9 +1435,10 @@ pub struct JwtConfig {
 	#[serde(default = "true_fn")]
 	pub validate_exp: bool,
 
-	/// Validate not-before time of the token when present. Whether or not it is
-	/// required depends on require_nbf, but when present this ensures the token
-	/// is not used before a time.
+	/// Validate the not-before and issued-at times of the token when present.
+	///
+	/// This ensures the token is not used before either time. Whether or not a
+	/// not-before time is required depends on require_nbf.
 	///
 	/// reloadable: yes
 	/// default: true
@@ -1663,6 +1676,8 @@ pub struct LoginAccountRateLimit {
 ///   `well_known.client`; the reverse proxy must forward that path.
 /// - The built-in OIDC sign-up page cannot collect an email address, so it
 ///   refuses registration while an email is required.
+/// - Changing `connection_uri` or `sender` requires a restart. Until then the
+///   change prevents the entire configuration from reloading.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[config_example_generator(filename = "tuwunel-example.toml", section = "global.smtp")]
 pub struct SmtpConfig {
@@ -1686,12 +1701,14 @@ pub struct SmtpConfig {
 	/// way.
 	///
 	/// display: uri-userinfo
+	/// reloadable: no
 	/// example: "smtps://user:pass@mail.example.com:465"
 	pub connection_uri: Option<String>,
 
 	/// The mailbox that outbound verification messages are sent from. Accepts
 	/// either a bare address or a display-name form.
 	///
+	/// reloadable: no
 	/// example: "Example <noreply@example.com>"
 	pub sender: Option<String>,
 
@@ -1759,13 +1776,16 @@ pub struct SmtpConfig {
 /// ```
 ///
 /// Tips:
-/// - With several providers, mark one `default = true`; otherwise the first
-///   entry serves the bare SSO redirect, and startup warns unless
+/// - With several providers, mark one `default = true`; otherwise startup warns
+///   and the bare SSO redirect asks the user to choose one, unless
+///   `authentication.login.single_sso` or
 ///   `authentication.login.sso_custom_providers_page` is set.
 /// - Discovery runs on first use, not at startup: a missing `issuer_url`, or
 ///   one that differs from the issuer the provider reports, fails sign-in.
 /// - New accounts from a provider follow its `registration` key, not
 ///   `registration.enable`.
+/// - A configuration reload applies changes to these entries from the next
+///   sign-in on.
 #[derive(Clone, Debug, Deserialize)]
 #[config_example_generator(
 	filename = "tuwunel-example.toml",
@@ -1797,6 +1817,12 @@ pub struct IdentityProvider {
 	/// there is a single provider configured for a `brand`. Note carefully that
 	/// multiple providers configured with the same `brand` is not an error and
 	/// this provider will simply not be found when querying by `brand`.
+	///
+	/// Clients are given this ID when it is 1 to 255 characters from `0-9 a-z
+	/// A-Z . _ ~ -`, the set the Matrix specification allows. Otherwise they are
+	/// given its SHA-256 digest in URL-safe base64. Links, sessions and the
+	/// callback URL keep the `client_id`, and a sign-in that names either one
+	/// finds this provider.
 	pub client_id: String,
 
 	/// Secret key the provider generated for you along with the `client_id`
@@ -1839,8 +1865,9 @@ pub struct IdentityProvider {
 	/// old derived URL rejects until the new one is registered there. A
 	/// `callback_url` naming the legacy path
 	/// `/_matrix/client/unstable/login/sso/callback/<client_id>` keeps working
-	/// until 3.0 with a startup warning. A change takes effect on restart, not
-	/// on reload.
+	/// until 3.0 with a startup warning. Its route is mounted at startup only
+	/// if a provider needs it then, so changing `callback_url` to the legacy
+	/// path may take a restart; a reload applies any other change.
 	pub callback_url: Option<Url>,
 
 	/// When more than one identity_provider has been configured and
@@ -1850,11 +1877,11 @@ pub struct IdentityProvider {
 	/// endpoint (note the url lacks a trailing `client_id`).
 	///
 	/// When only one identity_provider is configured it will be interpreted
-	/// as the default and this does not need to be set. Otherwise a default
-	/// *must* be selected for some clients (e.g. fluffychat) to work properly
-	/// when the above conditions require it. To operate out-of-the-box we
-	/// default to one configured provider if none are explicitly default; a
-	/// warning will be logged on startup for this condition.
+	/// as the default and this does not need to be set. With several and none
+	/// marked, that endpoint shows a page where the user chooses one. A flow
+	/// that cannot ask takes the first configured provider, such as an OAuth
+	/// sign-in without the built-in login page. A warning is logged on startup
+	/// for this condition.
 	///
 	/// (EXPERIMENTAL) Multiple providers can be set to default. All providers
 	/// configured with this option set to `true` will associate with the same
@@ -1872,10 +1899,11 @@ pub struct IdentityProvider {
 	/// using the same `brand` this can be set to distinguish them.
 	pub name: Option<String>,
 
-	/// Optional icon for the provider. The canonical providers have a default
-	/// icon based on the `brand` supplied above when this is not supplied. Note
-	/// that it uses an MXC url which is curious in the auth-media era and may
-	/// not be reliable.
+	/// Optional icon for the provider, as the `mxc://` address of an image.
+	///
+	/// Clients get no icon without one. An address in another form is left out,
+	/// with a warning at startup and at a configuration reload. Clients that
+	/// load media only once signed in may not show it.
 	pub icon: Option<OwnedMxcUri>,
 
 	/// Optional list of scopes to authorize.
@@ -2100,6 +2128,11 @@ pub struct IdentityProvider {
 	/// `extra_authorization_parameters` still applies in that case. An
 	/// action-derived `prompt` takes precedence over one configured there.
 	///
+	/// `prompt=create` in a request to this server's own authorization endpoint
+	/// is forwarded in the same way. Clients are told that they may send it when
+	/// this is the default provider, its `registration` is enabled, and
+	/// `authentication.oidc.native_auth` is disabled.
+	///
 	/// Leave this disabled unless the provider supports the `prompt=create`
 	/// registration extension; a provider that does not may reject or ignore
 	/// the request.
@@ -2135,6 +2168,34 @@ impl IdentityProvider {
 
 		Ok(client_secret.trim().to_owned())
 	}
+}
+
+/// Returns the identifier clients are given for this provider.
+///
+/// It is the client ID when that is a valid opaque identifier, otherwise the
+/// client ID's SHA-256 digest in URL-safe base64. It changes only when the
+/// client ID does.
+#[implement(IdentityProvider)]
+#[must_use]
+pub fn published_id(&self) -> Cow<'_, str> {
+	let id = self.id();
+
+	if is_opaque_id(id) {
+		return id.into();
+	}
+
+	b64.encode(sha256(id.as_bytes())).into()
+}
+
+/// Returns the icon clients are given for this provider.
+///
+/// They can only load an `mxc://` address, so any other is left out.
+#[implement(IdentityProvider)]
+#[must_use]
+pub fn published_icon(&self) -> Option<&MxcUri> {
+	self.icon
+		.as_deref()
+		.filter(|icon| icon.is_valid())
 }
 
 /// Returns the name shown to a user choosing between providers.
@@ -2244,9 +2305,8 @@ pub struct StorageProviderLocal {
 	/// local directory.
 	///
 	/// The check runs in the background while the server starts. If it fails,
-	/// the server logs an error and keeps running, then exits with status 1
-	/// when stopped, unless the failure coincides with shutdown. Checks are
-	/// skipped in maintenance mode (`--maintenance` or `--read-only`).
+	/// the server logs an error and keeps running. Checks are skipped in
+	/// maintenance mode (`--maintenance` or `--read-only`).
 	///
 	/// default: true
 	#[serde(default = "true_fn")]
@@ -2414,9 +2474,8 @@ pub struct StorageProviderS3 {
 	/// provider.
 	///
 	/// The check runs in the background while the server starts. If it fails,
-	/// the server logs an error and keeps running, then exits with status 1
-	/// when stopped, unless the failure coincides with shutdown. With the check
-	/// disabled, a provider error surfaces only when an operation hits it.
+	/// the server logs an error and keeps running. With the check disabled, a
+	/// provider error surfaces only when an operation hits it.
 	///
 	/// Only set this to false if you expect a provider to be down at startup or
 	/// for development/testing purposes. Checks are skipped in maintenance mode
@@ -2520,9 +2579,8 @@ pub struct StorageProviderGcs {
 	/// provider.
 	///
 	/// The check runs in the background while the server starts. If it fails,
-	/// the server logs an error and keeps running, then exits with status 1
-	/// when stopped, unless the failure coincides with shutdown. With the check
-	/// disabled, a provider error surfaces only when an operation hits it.
+	/// the server logs an error and keeps running. With the check disabled, a
+	/// provider error surfaces only when an operation hits it.
 	/// Checks are skipped in maintenance mode (`--maintenance` or
 	/// `--read-only`).
 	///
@@ -3002,6 +3060,21 @@ pub fn lists_identity_providers(&self) -> bool {
 		&& !self.authentication.login.single_sso
 }
 
+/// Returns whether a sign-in that names no provider lets the user choose one.
+///
+/// It does where login screens list several providers and none of them is marked
+/// `default`.
+#[implement(Config)]
+#[must_use]
+pub fn offers_provider_choice(&self) -> bool {
+	self.lists_identity_providers()
+		&& self.identity_provider.len() > 1
+		&& !self
+			.identity_provider
+			.values()
+			.any(|provider| provider.default)
+}
+
 /// Returns whether the legacy callback route for identity providers is mounted.
 ///
 /// A provider whose `callback_url` names the legacy path still sends users
@@ -3075,6 +3148,22 @@ fn legacy_callback_parts(url: &Url) -> Option<(&str, &str)> {
 #[must_use]
 pub fn allows_password_registration(&self) -> bool {
 	self.registration.enable && self.authentication.login.with_password
+}
+
+/// Returns whether a new account must bring a verified email address.
+///
+/// `token_required` says whether registration asks for a token, which some
+/// servers accept only together with an email. Without a mail server no address
+/// can be verified, so none is required.
+#[implement(Config)]
+#[inline]
+#[must_use]
+pub fn registration_requires_email(&self, token_required: bool) -> bool {
+	let smtp = &self.smtp;
+
+	smtp.connection_uri.is_some()
+		&& (smtp.require_email_for_registration
+			|| (token_required && smtp.require_email_for_token_registration))
 }
 
 /// Lists the storage provider sections the storage service builds from.

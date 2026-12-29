@@ -43,10 +43,10 @@ startup_check = true
 
 | Field | Default | Description |
 |---|---|---|
-| `base_path` | required | Absolute path to the storage directory. |
-| `create_if_missing` | `false` | Create the directory if it does not exist. Disabled by default to surface misconfiguration rather than silently creating a wrong path. |
+| `base_path` | required | Absolute path to the storage directory. The directory must exist, or Tuwunel does not start, unless `create_if_missing` is `true`. |
+| `create_if_missing` | `false` | Create the directory if it does not exist. It is off by default so that a mistyped path stops startup instead of creating a new directory in the wrong place. |
 | `delete_empty_directories` | `true` | Remove directories that become empty after a file is deleted. |
-| `startup_check` | `true` | Verify the directory is accessible at startup. If it fails, the server logs an error and keeps running, then exits with status 1 when stopped, unless the failure coincides with shutdown. Skipped in maintenance mode (`--maintenance` or `--read-only`). |
+| `startup_check` | `true` | Check at startup that the directory is accessible. A passing check logs `Connected to storage provider`. A failing check logs `Failed to connect to storage provider`, and the server keeps running. Skipped in maintenance mode (`--maintenance` or `--read-only`). |
 
 ### S3 and S3-compatible storage
 
@@ -86,7 +86,7 @@ secret    = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 | `use_bucket_key` | none | Enable S3 Bucket Keys for KMS encryption. Should match the bucket setting. |
 | `use_vhost_request` | none | Turn virtual-hosted-style requests on or off. A virtual-hosted AWS `url` (`https://<bucket>.s3.<region>.amazonaws.com`) turns them on regardless. |
 | `use_https` | `true` | Require HTTPS. Set `false` only for local development with HTTP-only test endpoints. |
-| `startup_check` | `true` | Ping the bucket at startup to confirm connectivity. If it fails, the server logs an error and keeps running, then exits with status 1 when stopped, unless the failure coincides with shutdown. Set `false` if the provider may be unavailable during startup. Skipped in maintenance mode (`--maintenance` or `--read-only`). |
+| `startup_check` | `true` | Contact the bucket at startup to check the connection. A passing check logs `Connected to storage provider`. A failing check logs `Failed to connect to storage provider`, and the server keeps running. Set `false` if the provider may be unavailable during startup. Skipped in maintenance mode (`--maintenance` or `--read-only`). |
 
 ### Google Cloud Storage
 
@@ -128,18 +128,17 @@ not be applied as a prefix.
 | `bucket` | None | Bucket name. Required; an unset bucket disables the provider. |
 | `base_path` | None | Object prefix within the bucket. Alias: `path`. |
 | `service_account_path` | None | Path to a service account key file. Leave unset to use the environment, which on GCE/GKE ends at the metadata server, the keyless and recommended configuration. |
-| `application_credentials_path` | None | Path to an application default credentials file. Only service-account and authorized-user documents are recognised. |
+| `application_credentials_path` | None | Path to an application default credentials file. Only service-account and authorized-user documents are recognized. |
 | `multipart_threshold` | 100 MiB | Upload size above which multipart upload is used. |
 | `multipart_part_size` | 10 MiB | Size of each part within a multipart upload. |
-| `startup_check` | true | Ping the provider at startup. If it fails, the server logs an error and keeps running, then exits with status 1 when stopped, unless the failure coincides with shutdown. The probe is a listing operation, so it requires `storage.objects.list`, passes on an empty bucket, and proves neither write nor delete. Skipped in maintenance mode (`--maintenance` or `--read-only`). |
+| `startup_check` | true | Contact the provider at startup. A passing check logs `Connected to storage provider`. A failing check logs `Failed to connect to storage provider`, and the server keeps running. The check lists the bucket, so it requires `storage.objects.list`, passes on an empty bucket, and proves neither write nor delete. Skipped in maintenance mode (`--maintenance` or `--read-only`). |
 
-Credential file settings are applied to the environment-derived builder. Do not
-combine `service_account_path` with `GOOGLE_SERVICE_ACCOUNT_KEY`; the underlying
-client rejects simultaneous service-account path and inline-key credentials.
-Environment service-account credentials take priority over
+Do not combine `service_account_path` with `GOOGLE_SERVICE_ACCOUNT_KEY`. The
+storage client rejects a service account key file and an inline key together.
+Service account credentials from the environment take priority over
 `application_credentials_path`.
 
-Media redirects (`media_allow_redirect`) work without a key as well: with no
+Media redirects (`media_allow_redirect`) also work without a key. With no
 private key configured, signing goes through the IAM `signBlob` API, where
 Google holds the key. That path additionally needs the IAM Service Account
 Credentials API enabled and `iam.serviceAccounts.signBlob` on the service
@@ -251,9 +250,7 @@ storage.
 - `POST /_synapse/admin/v1/media/delete?before_ts=<ms>` permanently deletes
   local uploads. It checks only the object of each upload's original file and
   skips an upload whose original is already missing. By default it keeps
-  every room's avatar and each local user's current avatar. The exceptions
-  are accounts with no password at all, such as the users an appservice
-  registers for a bridge, and guests. It deletes their avatars.
+  every room's avatar and each local user's current avatar.
 - `POST /_synapse/admin/v1/purge_media_cache?before_ts=<ms>` deletes cached
   remote media. It checks the original and each stored thumbnail separately,
   skipping any whose object is missing. When any one of them is old enough,
@@ -307,13 +304,18 @@ store_on_providers = []
 This applies only if you are moving from Conduit (see
 [Deployment](../deploying.md)) and Conduit kept its media in an S3 bucket
 instead of on local disk. Tuwunel imports that media on first boot, the same way
-it imports filesystem-backed Conduit media. You name the source bucket as a
-storage provider, and you list only your destination in `storage_providers` so
-the import does not write back into the source.
+it imports filesystem-backed Conduit media.
 
-The example below imports a Conduit S3 bucket into Tuwunel's own S3 bucket. A
-local destination works the same way; only the destination provider differs.
-Add the settings to your Tuwunel configuration file before the first boot.
+Add the settings below to your Tuwunel configuration file before the first boot.
+They name Conduit's bucket as a second storage provider, the source. The example
+imports into Tuwunel's own S3 bucket. A local destination works the same way, and
+only the destination provider differs.
+
+> [!IMPORTANT]
+> List only your destination in `storage_providers`. If the source is listed too,
+> the import also writes a second copy of every file into the Conduit bucket, and
+> normal uploads keep going there afterward. The copies are harmless, because the
+> key namespaces differ, but they waste space.
 
 ```toml
 [global.media]
@@ -351,34 +353,43 @@ secret    = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 base_path = "media"   # Conduit's media.path prefix; omit if it had none
 ```
 
-On first boot Tuwunel reads each original from the source bucket and re-uploads
-it to the destination through its normal media path. To find each file, it
-rebuilds the source object key from the content hash, using `directory_depth`
-and `directory_length` from `[global.media.import.conduit]`. These must match
-where Conduit stored the files, so read them off one object key in the source
-bucket, as the comment in the example describes. Both default to 2, Conduit's
-default layout. Tuwunel refuses to start when `directory_depth` is above 0 and
-`directory_length` is 0, or when the two multiplied reach 64 or more.
+Set these to match your Conduit server:
 
-If Conduit used a path prefix (its `media.path`), set the source provider's
-`base_path` to it.
+- `directory_depth` and `directory_length`: Tuwunel rebuilds each source object
+  key from the file's content hash with these two values. Read them off one object
+  key in the source bucket, as the comment in the example describes. Both default
+  to 2, Conduit's default layout. Tuwunel refuses to start when `directory_depth`
+  is above 0 and `directory_length` is 0, or when the two multiplied reach 64 or
+  more.
+- `base_path` on the source provider: if Conduit used a path prefix (its
+  `media.path`), set it here.
+- `use_vhost_request = false` on the source provider: set this if Conduit used
+  path-style requests (`bucket_use_path = true`).
 
-- Set `storage_providers` to the destination only. Otherwise the importer also
-  writes a second copy of every file into the read-only source bucket, and keeps
-  doing so for normal uploads afterward. The copies are harmless, because the
-  key namespaces differ, but they waste space.
-- If Conduit used path-style requests (`bucket_use_path = true`), set
-  `use_vhost_request = false` on the source provider.
-- Only original files are copied. Tuwunel regenerates thumbnails on demand.
-- If the source bucket is unreachable, Tuwunel tries each file twice, then stops
-  startup with an error message instead of dropping media. It does not mark the
-  import as done, so fix the bucket and restart, and the import runs again from
-  the beginning. A genuinely missing object (a metadata entry whose file was
-  already deleted) is skipped and is not an error.
-- The import copies and does not move. The source bucket is left untouched. Once
-  the migration completes and you have verified your media, remove the
-  `conduit_source` provider and the `[global.media.import.conduit]` section. You
-  can then delete the old objects from the source bucket whenever you like.
+Then start Tuwunel. It copies each original file from the source bucket to the
+destination and regenerates thumbnails on demand. The log line
+`Imported Conduit media originals` means the import is done.
+
+### If the import fails or finds nothing
+
+If the source bucket is unreachable, Tuwunel tries each file twice, then stops
+startup with an error message instead of dropping media. It does not mark the
+import as done. Fix the bucket and restart, and the import runs again from the
+beginning.
+
+A genuinely missing object (a metadata entry whose file was already deleted) is
+skipped and is not an error. If Tuwunel finds none of the files, it logs
+`None of the Conduit media originals was found` and starts without them. This
+usually means a wrong `base_path`, `directory_depth` or `directory_length`. The
+import is not marked as done, so the next start asks the bucket for every object
+again before it accepts connections. Correct the settings before you restart.
+
+### After the import
+
+The import copies and does not move. The source bucket is left untouched. Once
+the migration completes and you have verified your media, remove the
+`conduit_source` provider and the `[global.media.import.conduit]` section. You
+can then delete the old objects from the source bucket whenever you like.
 
 ## Storage admin commands
 
@@ -409,8 +420,16 @@ where the implicit `media` provider keeps its files, whatever providers you
 configure. The former top-level names `media_startup_check`,
 `prune_missing_media` and `media_compat_file_link` are still accepted.
 
+> [!WARNING]
+> `prune_missing` deletes database records for good. Tuwunel deletes nothing at a
+> start that finds none of the recorded files in `<database_path>/media`, as when
+> the volume is not mounted. That protects one start only. A server left running
+> without its volume stores new files in the empty directory, and the next start
+> then deletes the metadata of everything else. If only some of the files are
+> missing, their metadata is deleted for good.
+
 | Option | Default | Description |
 |---|---|---|
 | `startup_check` | `true` | Scan `<database_path>/media` at startup. Removes database entries for files that no longer exist there (when `prune_missing` is enabled), and upgrades Conduit-era symlinks (when `compat_file_link` is enabled). Disable if startup is slow due to a large media directory and neither check applies to you. |
-| `prune_missing` | `false` | During the startup scan, delete database metadata for any media file that is missing from `<database_path>/media`. **Do not enable it if your media is stored anywhere else**, such as in an S3 or GCS bucket or under a local provider with another `base_path`: it would delete the metadata of every file not in that directory. **Caution:** if the directory is temporarily inaccessible or miss-mounted, this will permanently destroy metadata for all affected files. |
+| `prune_missing` | `false` | During the startup scan, delete database metadata for any media file that is missing from `<database_path>/media`. Requires `startup_check = true`. It does nothing while media is read from anywhere else, such as an S3 or GCS bucket or a local provider with another `base_path`. Tuwunel logs a warning instead. |
 | `compat_file_link` | `false` | Create Conduit-compatible symlinks alongside Tuwunel's media files. Only needed if you intend to switch back to Conduit. Requires `startup_check = true` to take effect. |

@@ -133,7 +133,7 @@ pub(crate) use self::{
 		joined_members_route, joined_rooms_route, kick_user_route, knock_room_route,
 		leave_room_route, unban_user_route,
 	},
-	message::{get_message_events_route, ignored_filter, is_ignored_pdu},
+	message::{get_message_events_route, ignored_filter},
 	openid::create_openid_token_route,
 	presence::{get_presence_route, set_presence_route},
 	profile::{
@@ -167,9 +167,11 @@ pub(crate) use self::{
 	rtc::{get_transports_route, get_transports_unstable_route},
 	search::search_events_route,
 	session::{
-		get_login_types_route, login_route, login_token_route, logout_all_route, logout_route,
-		refresh_token_route, sso_callback_route, sso_complete_js_route, sso_css_route,
-		sso_fallback_route, sso_login_route, sso_login_with_provider_route,
+		get_login_types_route, login_fallback_js_route, login_fallback_route, login_route,
+		login_token_route, logout_all_route, logout_route, refresh_token_route,
+		sso_callback_route, sso_complete_js_route, sso_continue_route, sso_css_route,
+		sso_login_route, sso_login_with_provider_route, uiaa_fallback_route,
+		uiaa_fallback_submit_route,
 	},
 	space::get_hierarchy_route,
 	state::{
@@ -195,9 +197,9 @@ pub(crate) use self::{
 pub use self::{
 	context::{ContextArgs, event_context},
 	directory::get_public_rooms_filtered_helper,
-	keys::{claim_keys_helper, get_keys_helper},
+	keys::{KeyQuery, claim_keys_helper, get_keys_helper},
 	message::{MessagesArgs, get_messages, with_membership},
-	notice::room_is_notice,
+	notice::{notice_create_event, room_is_notice},
 	space::{HierarchyArgs, get_client_hierarchy},
 	sync::calculate_heroes,
 };

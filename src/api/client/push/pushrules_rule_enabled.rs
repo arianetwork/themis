@@ -1,6 +1,9 @@
 use axum::extract::State;
-use ruma::api::client::push::{get_pushrule_enabled, set_pushrule_enabled};
-use tuwunel_core::{Err, Result, err};
+use ruma::{
+	api::client::push::{get_pushrule_enabled, set_pushrule_enabled},
+	push::AnyPushRuleRef,
+};
+use tuwunel_core::{Result, err};
 
 use crate::Ruma;
 
@@ -11,19 +14,14 @@ pub(crate) async fn get_pushrule_enabled_route(
 	State(services): State<crate::State>,
 	body: Ruma<get_pushrule_enabled::v3::Request>,
 ) -> Result<get_pushrule_enabled::v3::Response> {
-	let sender_user = body.sender_user();
+	let ruleset = services
+		.account_data
+		.current_push_rules(body.sender_user())
+		.await?;
 
-	if super::is_deprecated_mention_rule(body.rule_id.as_str()) {
-		return Ok(get_pushrule_enabled::v3::Response { enabled: false });
-	}
-
-	let event = super::load_push_rules(&services, sender_user).await?;
-
-	let enabled = event
-		.content
-		.global
+	let enabled = ruleset
 		.get(body.kind.clone(), &body.rule_id)
-		.map(ruma::push::AnyPushRuleRef::enabled)
+		.map(AnyPushRuleRef::enabled)
 		.ok_or_else(|| err!(Request(NotFound("Push rule not found."))))?;
 
 	Ok(get_pushrule_enabled::v3::Response { enabled })
@@ -37,18 +35,15 @@ pub(crate) async fn set_pushrule_enabled_route(
 	body: Ruma<set_pushrule_enabled::v3::Request>,
 ) -> Result<set_pushrule_enabled::v3::Response> {
 	let sender_user = body.sender_user();
-	let mut account_data = super::load_push_rules(&services, sender_user).await?;
 
-	if account_data
-		.content
-		.global
-		.set_enabled(body.kind.clone(), &body.rule_id, body.enabled)
-		.is_err()
-	{
-		return Err!(Request(NotFound("Push rule not found.")));
-	}
-
-	super::save_push_rules(&services, sender_user, &account_data).await?;
+	services
+		.account_data
+		.modify_push_rules(sender_user, |ruleset| {
+			ruleset
+				.set_enabled(body.kind.clone(), &body.rule_id, body.enabled)
+				.map_err(|_| err!(Request(NotFound("Push rule not found."))))
+		})
+		.await?;
 
 	Ok(set_pushrule_enabled::v3::Response {})
 }

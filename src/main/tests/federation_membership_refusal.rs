@@ -10,14 +10,18 @@ use serde_json::{
 use tuwunel_core::{
 	Result,
 	debug::logging,
+	itertools::Itertools,
 	log::{Capture, Level, capture::Data},
 	ruma::{
-		CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId,
+		CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedRoomId, RoomId,
 		RoomVersionId, UserId,
 		api::federation::membership::{
 			create_join_event::v2::Request as JoinRequest,
 			create_knock_event::v1::Request as KnockRequest,
 			create_leave_event::v2::Request as LeaveRequest,
+			prepare_join_event::v1::Request as MakeJoinRequest,
+			prepare_knock_event::v1::Request as MakeKnockRequest,
+			prepare_leave_event::v1::Request as MakeLeaveRequest,
 		},
 		events::{
 			StateEventContent,
@@ -30,21 +34,16 @@ use tuwunel_core::{
 	},
 };
 use tuwunel_matrix::{event::gen_event_id, pdu::PduBuilder};
-use tuwunel_service::{
-	Services,
-	membership::Join,
-	users::{NewDevice, Register},
-};
+use tuwunel_service::{Services, membership::Join};
 
 use self::{
-	client::Client,
-	federation::submit,
+	client::{Client, PASSWORD, register, register_account},
+	federation::{send, submit},
 	fixture::boot,
 	membership_pdu::{Prepared, prepare},
 	timeline::timelined,
 };
 
-#[expect(dead_code)] // Only room creation and the readiness probe are used from the harness.
 mod client;
 mod federation;
 mod fixture;
@@ -71,29 +70,19 @@ enum Route {
 fn membership_nonacceptance_is_forbidden() -> Result { boot("membership-refusal", [], exercise) }
 
 async fn exercise(services: &Services, base: &str) -> Result {
-	let admin = register(services, "membership-admin").await?;
 	let token = "membership-refusal-regression-token";
-
-	let new_device = NewDevice {
-		access_token: Some(token),
-		..Default::default()
-	};
-
-	services
-		.users
-		.create_device(&admin, new_device)
-		.await?;
+	let admin = register(services, "membership-admin", token).await?;
 
 	let room_id = create_room(services, base, token).await?;
 
-	let joining = register(services, "joining-refusal").await?;
+	let joining = register_account(services, "joining-refusal", PASSWORD).await?;
 	let join_event = prepare(services, &joining, &room_id, MembershipState::Join).await?;
 
 	assert_malformed(services, base, Route::Join, &room_id, &join_event).await?;
 	ban(services, &admin, &joining, &room_id).await?;
 	assert_refused(services, base, Route::Join, &room_id, &join_event).await?;
 
-	let leaving = register(services, "leaving-refusal").await?;
+	let leaving = register_account(services, "leaving-refusal", PASSWORD).await?;
 
 	join_room(services, &leaving, &room_id).await?;
 	let leave_event = prepare(services, &leaving, &room_id, MembershipState::Leave).await?;
@@ -105,7 +94,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 	set_knock_rule(services, &admin, &room_id).await?;
 
-	let knocking = register(services, "knocking-refusal").await?;
+	let knocking = register_account(services, "knocking-refusal", PASSWORD).await?;
 	let knock_event = prepare(services, &knocking, &room_id, MembershipState::Knock).await?;
 
 	assert_malformed(services, base, Route::Knock, &room_id, &knock_event).await?;
@@ -113,12 +102,16 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	assert_refused(services, base, Route::Knock, &room_id, &knock_event).await?;
 
 	let replay_room = create_room(services, base, token).await?;
-	let replaying = register(services, "replaying-refusal").await?;
+	let replaying = register_account(services, "replaying-refusal", PASSWORD).await?;
 
 	assert_replay_needs_membership(services, base, &admin, &replay_room, &replaying).await?;
 
+	let retried_room = create_room(services, base, token).await?;
+
+	assert_replay_answers_the_stored_join(services, base, &admin, &retried_room).await?;
+
 	let disabled_room = create_room(services, base, token).await?;
-	let outsider = register(services, "joining-disabled").await?;
+	let outsider = register_account(services, "joining-disabled", PASSWORD).await?;
 	let outsider_join =
 		prepare(services, &outsider, &disabled_room, MembershipState::Join).await?;
 
@@ -127,22 +120,11 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 	let origin_room = create_room(services, base, token).await?;
 
-	assert_origin_authenticated(services, base, &admin, &origin_room).await
-}
+	assert_origin_authenticated(services, base, &admin, &origin_room).await?;
 
-async fn register(services: &Services, localpart: &str) -> Result<OwnedUserId> {
-	let user_id = UserId::parse_with_server_name(localpart, services.globals.server_name())?;
+	let template_room = create_room(services, base, token).await?;
 
-	services
-		.users
-		.full_register(Register {
-			user_id: Some(&user_id),
-			password: Some("membership-refusal-password"),
-			..Default::default()
-		})
-		.await?;
-
-	Ok(user_id)
+	assert_templates_unsigned(services, base, &admin, &template_room).await
 }
 
 async fn create_room(services: &Services, base: &str, token: &str) -> Result<OwnedRoomId> {
@@ -200,6 +182,11 @@ where
 		.map(drop)
 }
 
+/// Refuses a signed event with one field that does not fit the route.
+///
+/// Each case changes one field and signs the event again, so only the check of
+/// that field can refuse it, and the answer names the fault.
+#[tracing::instrument(level = "debug", skip_all)]
 async fn assert_malformed(
 	services: &Services,
 	base: &str,
@@ -207,15 +194,38 @@ async fn assert_malformed(
 	room_id: &RoomId,
 	event: &Prepared,
 ) -> Result {
-	let mut pdu: Value = serde_json::from_str(event.pdu.get())?;
+	let text = |value: &str| Some(CanonicalJsonValue::String(value.into()));
+	let ban = CanonicalJsonObject::from([("membership".into(), "ban".to_owned().into())]);
+	let cases = [
+		("room_id", text("!another:localhost"), "for another room"),
+		("type", text("m.room.topic"), "type"),
+		("content", Some(ban.into()), "membership"),
+		("sender", text("@someone:elsewhere.example"), "server"),
+		("state_key", text("@someone:localhost"), "state_key"),
+		("state_key", text("nobody"), "readable"),
+		("sender", None, "sender"),
+	];
 
-	pdu["type"] = json!("m.room.topic");
+	let mut answers = Vec::new();
 
-	let response = route
-		.send(services, base, room_id, &event.event_id, to_raw_value(&pdu)?)
-		.await?;
+	for (key, value, fault) in cases {
+		let altered = with_field(services, room_id, event, key, value.clone()).await?;
+		let (status, body) = route
+			.send(services, base, room_id, &altered.event_id, altered.pdu)
+			.await?;
 
-	assert_eq!(response.0, 400, "{route:?}: {}", response.1);
+		let named = body["error"]
+			.as_str()
+			.is_some_and(|error| error.contains(fault));
+
+		answers.push((key, value.is_some(), status, body["errcode"].clone(), named, body));
+	}
+
+	let refused = |(_, _, status, errcode, named, _): &(_, _, u16, Value, bool, Value)| {
+		*status == 400 && errcode == "M_INVALID_PARAM" && *named
+	};
+
+	assert!(answers.iter().all(refused), "{route:?}: {answers:#?}");
 
 	Ok(())
 }
@@ -351,6 +361,138 @@ async fn assert_replay_needs_membership(
 
 	ban(services, admin, user_id, room_id).await?;
 	assert_replay_refused(services, base, room_id, &join_event).await
+}
+
+/// A join replayed through `send_join` is answered from the stored join and the
+/// state before it.
+///
+/// Before the replay the room's state moves on, and the replayed copy gains a
+/// key its event ID does not cover, so an answer built from either one differs.
+/// A join without a recorded state is answered with the room's present state,
+/// and one stored without this server's signature gains it.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn assert_replay_answers_the_stored_join(
+	services: &Services,
+	base: &str,
+	admin: &UserId,
+	room_id: &RoomId,
+) -> Result {
+	let user_id = register_account(services, "retried-join", PASSWORD).await?;
+	let join_event = prepare(services, &user_id, room_id, MembershipState::Join).await?;
+	let retry = with_displayname(&join_event)?;
+	let first =
+		answered(services, base, Route::Join, room_id, &join_event, StatusCode::OK).await?;
+
+	set_knock_rule(services, admin, room_id).await?;
+
+	let stored = &first["event"];
+	let state = events(&first["state"]);
+	let replay = replayed(services, base, room_id, &retry, stored).await?;
+
+	assert!(!state.is_empty(), "{first}");
+	assert_eq!(events(&replay["state"]), state, "not the state before the join");
+
+	let cites_join_rule = events(&replay["auth_chain"])
+		.iter()
+		.any(|event| event.contains("m.room.join_rules"));
+
+	assert!(cites_join_rule, "the chain lacks the join rule the join cites: {replay}");
+
+	let shorteventid = services
+		.short
+		.get_shorteventid(&join_event.event_id)
+		.await?;
+
+	services.db["shorteventid_shortstatehash"].remove(&shorteventid.to_be_bytes());
+
+	let replay = replayed(services, base, room_id, &retry, stored).await?;
+
+	assert_ne!(events(&replay["state"]), state, "the join still has a recorded state");
+
+	let pdu_id = services
+		.timeline
+		.get_pdu_id(&join_event.event_id)
+		.await?;
+
+	let pdu = services
+		.timeline
+		.get_pdu_json_from_id(&pdu_id)
+		.await?;
+
+	let elsewhere = serde_json::to_vec(&redacted_elsewhere(pdu))?;
+
+	services.db["pduid_pdu"].insert(&pdu_id, elsewhere);
+
+	let replay = answered(services, base, Route::Join, room_id, &retry, StatusCode::OK).await?;
+	let ours = services.globals.server_name().as_str();
+	let signature = &stored["signatures"][ours];
+
+	for key in ["content", "hashes"] {
+		assert_eq!(replay["event"][key], stored[key], "{key} of another event: {replay}");
+	}
+
+	assert!(signature.is_object(), "{first}");
+	assert_eq!(
+		&replay["event"]["signatures"][ours], signature,
+		"not our signature of the stored join: {replay}"
+	);
+
+	Ok(())
+}
+
+/// Adds a display name to a join, leaving its hashes, signatures and ID as
+/// they were.
+///
+/// The ID covers the redacted event, and redaction drops the name.
+fn with_displayname(event: &Prepared) -> Result<Prepared> {
+	let mut pdu: Value = serde_json::from_str(event.pdu.get())?;
+
+	pdu["content"]["displayname"] = json!("Retried");
+
+	Ok(Prepared {
+		event_id: event.event_id.clone(),
+		pdu: to_raw_value(&pdu)?,
+	})
+}
+
+async fn replayed(
+	services: &Services,
+	base: &str,
+	room_id: &RoomId,
+	retry: &Prepared,
+	stored: &Value,
+) -> Result<Value> {
+	let replay = answered(services, base, Route::Join, room_id, retry, StatusCode::OK).await?;
+
+	assert_eq!(&replay["event"], stored, "the replayed copy came back");
+
+	Ok(replay)
+}
+
+/// The events of a response's list as sorted JSON text.
+///
+/// The route answers them in no fixed order.
+fn events(list: &Value) -> Vec<String> {
+	list.as_array()
+		.into_iter()
+		.flatten()
+		.map(ToString::to_string)
+		.sorted_unstable()
+		.collect()
+}
+
+/// Makes a join one that came through another resident and was then redacted.
+///
+/// It lacks this server's signature, and its content hash no longer matches,
+/// since redaction dropped its `origin`.
+fn redacted_elsewhere(mut pdu: CanonicalJsonObject) -> CanonicalJsonObject {
+	let signature = CanonicalJsonValue::String("signature".into());
+	let keys = CanonicalJsonValue::Object([("ed25519:1".into(), signature)].into());
+	let signatures = CanonicalJsonValue::Object([(DENIED_ORIGIN.into(), keys)].into());
+
+	pdu.remove("origin");
+	pdu.insert("signatures".into(), signatures);
+	pdu
 }
 
 async fn accepted(
@@ -524,25 +666,27 @@ async fn submission(
 	localpart: &str,
 	origin: Option<CanonicalJsonValue>,
 ) -> Result<Prepared> {
-	let user_id = register(services, localpart).await?;
+	let user_id = register_account(services, localpart, PASSWORD).await?;
 	let event = prepare(services, &user_id, room_id, route.membership()).await?;
 
-	with_origin(services, room_id, &event, origin).await
+	with_field(services, room_id, &event, "origin", origin).await
 }
 
-/// Rebuilds the event with `origin` set to the given value, or removed.
+/// Rebuilds the event with a field set to the given value, or removed.
 ///
 /// The content hash, signature and event ID are computed again after the
 /// change, so the route receives a validly signed event.
-async fn with_origin(
+#[tracing::instrument(level = "debug", skip_all)]
+async fn with_field(
 	services: &Services,
 	room_id: &RoomId,
 	event: &Prepared,
-	origin: Option<CanonicalJsonValue>,
+	key: &str,
+	value: Option<CanonicalJsonValue>,
 ) -> Result<Prepared> {
 	let room_version = services.state.get_room_version(room_id).await?;
 	let pdu: CanonicalJsonObject = serde_json::from_str(event.pdu.get())?;
-	let pdu = resigned(services, pdu, origin, &room_version)?;
+	let pdu = resigned(services, pdu, key, value, &room_version)?;
 	let event_id = gen_event_id(&pdu, &room_version)?;
 	let pdu = to_raw_value(&pdu)?;
 
@@ -552,12 +696,13 @@ async fn with_origin(
 fn resigned(
 	services: &Services,
 	mut pdu: CanonicalJsonObject,
-	origin: Option<CanonicalJsonValue>,
+	key: &str,
+	value: Option<CanonicalJsonValue>,
 	room_version: &RoomVersionId,
 ) -> Result<CanonicalJsonObject> {
-	match origin {
-		| Some(origin) => pdu.insert("origin".into(), origin),
-		| None => pdu.remove("origin"),
+	match value {
+		| Some(value) => pdu.insert(key.into(), value),
+		| None => pdu.remove(key),
 	};
 
 	services
@@ -565,6 +710,48 @@ fn resigned(
 		.hash_and_sign_event(&mut pdu, room_version)?;
 
 	Ok(pdu)
+}
+
+/// A membership template is served without a signature or a content hash on
+/// all three routes.
+///
+/// This server's signature on a restricted join is its authorisation, which
+/// only `send_join` gives.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn assert_templates_unsigned(
+	services: &Services,
+	base: &str,
+	admin: &UserId,
+	room_id: &RoomId,
+) -> Result {
+	let user_id = register_account(services, "template-user", PASSWORD).await?;
+	let ver = vec![services.state.get_room_version(room_id).await?];
+	let mut join = MakeJoinRequest::new(room_id.to_owned(), user_id.clone()); // non_exhaustive
+	let mut knock = MakeKnockRequest::new(room_id.to_owned(), user_id); // non_exhaustive
+	let leave = MakeLeaveRequest::new(room_id.to_owned(), admin.to_owned());
+
+	join.ver.clone_from(&ver);
+	knock.ver = ver;
+
+	assert_unsigned(Route::Join, send(services, base, join).await?)?;
+	assert_unsigned(Route::Leave, send(services, base, leave).await?)?;
+	set_knock_rule(services, admin, room_id).await?;
+	assert_unsigned(Route::Knock, send(services, base, knock).await?)
+}
+
+fn assert_unsigned(route: Route, (status, body): (u16, String)) -> Result {
+	let answer: Value = serde_json::from_str(&body)?;
+	let event = &answer["event"];
+
+	assert_eq!(status, 200, "{route:?}: {body}");
+	assert_eq!(event["type"], "m.room.member", "{route:?}: {body}");
+	assert!(event.get("signatures").is_none(), "{route:?}: the template is signed: {body}");
+	assert!(
+		event.get("hashes").is_none(),
+		"{route:?}: the template has a content hash: {body}"
+	);
+
+	Ok(())
 }
 
 /// Submits the event through the route and asserts a 403 `M_FORBIDDEN`.

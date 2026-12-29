@@ -35,7 +35,10 @@ use tuwunel_service::{
 	rooms::timeline::Local,
 };
 
-use crate::{Ruma, RumaInline, RumaResponse, utils::invite_check, with_membership};
+use crate::{
+	Ruma, RumaInline, RumaResponse, notice::check_notice_rejection, utils::invite_check,
+	with_membership,
+};
 
 /// # `PUT /_matrix/client/*/rooms/{roomId}/state/{eventType}/{stateKey}`
 ///
@@ -302,7 +305,10 @@ pub(crate) async fn check_member_content_size(
 	state_key: &str,
 	json: &Raw<AnyStateEventContent>,
 ) -> Result {
-	let content = json.deserialize_as_unchecked::<CanonicalJsonObject>()?;
+	let content = json
+		.deserialize_as_unchecked::<CanonicalJsonObject>()
+		.map_err(|e| err!(Request(BadJson("Invalid member event content: {e}"))))?;
+
 	let max_bytes = services.config.profile.member_event_max_bytes;
 	let length = serialized_len(&content)?;
 
@@ -608,6 +614,10 @@ async fn validate_member(
 		return Err!(Request(UserSuspended("Account is suspended.")));
 	}
 
+	if membership_content.membership == MembershipState::Leave && target_user == sender {
+		check_notice_rejection(services, sender, room_id).await?;
+	}
+
 	if !matches!(membership_content.membership, MembershipState::Leave | MembershipState::Ban)
 		&& services.metadata.is_banned(room_id).await
 		&& !services.admin.user_is_admin(sender).await
@@ -618,7 +628,7 @@ async fn validate_member(
 	let invite = membership_content.membership == MembershipState::Invite;
 
 	if invite {
-		invite_check(services, sender, room_id).await?;
+		invite_check(services, sender, Some(room_id)).await?;
 	}
 
 	if invite

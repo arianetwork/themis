@@ -1,12 +1,19 @@
+#[cfg(test)]
+mod tests;
+
 use std::{fmt::Debug, time::Duration};
 
-use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
+use futures::TryFutureExt;
+use http::{
+	StatusCode,
+	header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue},
+};
 use ruma::{
-	Mxc, ServerName,
+	Mxc, MxcUri, ServerName,
 	api::{
 		OutgoingRequest,
 		client::media,
-		error::ErrorKind::{NotFound, Unrecognized},
+		error::ErrorKind::{NotFound, NotYetUploaded, TooLarge, Unknown, Unrecognized},
 		federation,
 		federation::authenticated_media::{Content, FileOrLocation},
 	},
@@ -14,11 +21,15 @@ use ruma::{
 };
 use tuwunel_core::{
 	Err, Error, Result, debug_warn, err, implement,
-	utils::content_disposition::make_content_disposition,
+	utils::{BoolExt, content_disposition::make_content_disposition},
 };
 use url::Url;
 
-use super::{Animate, Dim, Fetched, Media, preview::Agent, thumbnail::sequence};
+use super::{
+	Animate, Dim, Fetched, MAX_UPLOAD_WAIT, Media,
+	preview::Agent,
+	thumbnail::{sequence, unsupported},
+};
 use crate::{
 	client::read_response_capped,
 	federation::scheme::{FedAuth, FedPath},
@@ -52,6 +63,7 @@ pub async fn fetch_remote_thumbnail(
 ) -> Result<Fetched> {
 	self.check_fetch_authorized(mxc)?;
 
+	let timeout_ms = timeout_ms.min(MAX_UPLOAD_WAIT);
 	let result = self
 		.fetch_thumbnail_authenticated(mxc, server, timeout_ms, dim, animate)
 		.await;
@@ -83,6 +95,7 @@ pub async fn fetch_remote_content(
 ) -> Result<Fetched> {
 	self.check_fetch_authorized(mxc)?;
 
+	let timeout_ms = timeout_ms.min(MAX_UPLOAD_WAIT);
 	let result = self
 		.fetch_content_authenticated(mxc, server, timeout_ms)
 		.await;
@@ -120,7 +133,8 @@ async fn fetch_thumbnail_authenticated(
 
 	let Response { content, .. } = self
 		.federation_request(mxc, server, request)
-		.await?;
+		.await
+		.map_err(|error| handle_thumbnail_error(mxc, server, error))?;
 
 	match content {
 		| FileOrLocation::File(content) =>
@@ -146,7 +160,8 @@ async fn fetch_content_authenticated(
 
 	let Response { content, .. } = self
 		.federation_request(mxc, server, request)
-		.await?;
+		.await
+		.map_err(|error| handle_federation_error(mxc, server, error))?;
 
 	match content {
 		| FileOrLocation::File(content) => self.handle_content_file(mxc, content).await,
@@ -182,7 +197,8 @@ async fn fetch_thumbnail_unauthenticated(
 		file, content_type, content_disposition, ..
 	} = self
 		.federation_request(mxc, server, request)
-		.await?;
+		.await
+		.map_err(|error| handle_thumbnail_error(mxc, server, error))?;
 
 	let content = Content { file, content_type, content_disposition };
 
@@ -212,7 +228,8 @@ async fn fetch_content_unauthenticated(
 		file, content_type, content_disposition, ..
 	} = self
 		.federation_request(mxc, server, request)
-		.await?;
+		.await
+		.map_err(|error| handle_federation_error(mxc, server, error))?;
 
 	let content = Content { file, content_type, content_disposition };
 
@@ -232,16 +249,36 @@ async fn handle_thumbnail_file(
 		None,
 	);
 
-	let walk = sequence(&content.file);
-	let content_type = walk.stored_type(content.content_type.as_deref());
+	let animates = self
+		.keeps_remote()
+		.await
+		.then_async(async || {
+			let file = &content.file;
+			let walk = sequence(file);
+			let content_type = walk.stored_type(content.content_type.as_deref());
 
-	self.upload_thumbnail(mxc, Some(&content_disposition), content_type, dim, &content.file)
-		.await?;
+			self.upload_thumbnail(mxc, Some(&content_disposition), content_type, dim, file)
+				.map_ok(|()| walk.animates())
+				.await
+		})
+		.await
+		.transpose()?;
 
-	let animates = Some(walk.animates());
 	let media = fetched_media(content, content_disposition);
 
 	Ok(Fetched { media, animates })
+}
+
+/// Whether media from other servers is stored once fetched.
+///
+/// It is served either way. Only a check that finds storage short of space
+/// keeps it from being stored.
+#[implement(super::Service)]
+async fn keeps_remote(&self) -> bool {
+	self.storage_is_short()
+		.unwrap_or_else(|_| false)
+		.await
+		.is_false()
 }
 
 #[implement(super::Service)]
@@ -253,15 +290,19 @@ async fn handle_content_file(&self, mxc: &Mxc<'_>, content: Content) -> Result<F
 	);
 
 	let animates = self
-		.create(
-			mxc,
-			None,
-			Some(&content_disposition),
-			content.content_type.as_deref(),
-			&content.file,
-		)
+		.keeps_remote()
 		.await
-		.map(Some)?;
+		.then_async(|| {
+			self.create(
+				mxc,
+				None,
+				Some(&content_disposition),
+				content.content_type.as_deref(),
+				&content.file,
+			)
+		})
+		.await
+		.transpose()?;
 
 	let media = fetched_media(content, content_disposition);
 
@@ -281,11 +322,10 @@ async fn handle_location(&self, mxc: &Mxc<'_>, location: &str) -> Result<Fetched
 	let media = self
 		.location_request(Fetch::Extern, location, limit)
 		.await
-		.map_err(|error| {
-			err!(Request(NotFound(
-				debug_warn!(%mxc, ?location, ?error, "Fetching media from location failed")
-			)))
-		})?;
+		.inspect_err(|error| {
+			debug_warn!(%mxc, ?location, ?error, "Fetching media from location failed");
+		})
+		.map_err(|error| handle_federation_error(mxc, None, error))?;
 
 	// nothing files a redirected object, so no walk of it has happened and the
 	// one caller that asks pays for its own
@@ -295,12 +335,18 @@ async fn handle_location(&self, mxc: &Mxc<'_>, location: &str) -> Result<Fetched
 /// Assembles what a peer answered into media under the disposition it was
 /// filed with.
 ///
-/// The type reported is the one the peer declared, where the row it was filed
-/// under carries whatever its own container named instead.
+/// The type reported is the one the peer declared, where a thumbnail's row
+/// carries whatever its own container named instead. An empty type declares
+/// nothing.
 fn fetched_media(content: Content, content_disposition: ContentDisposition) -> Media {
+	let content_type = content
+		.content_type
+		.map(Into::into)
+		.filter(|content_type: &String| !content_type.is_empty());
+
 	Media {
 		content: content.file,
-		content_type: content.content_type.map(Into::into),
+		content_type,
 		content_disposition: Some(content_disposition),
 	}
 }
@@ -344,6 +390,7 @@ pub(super) async fn location_request(
 		.get(CONTENT_TYPE)
 		.map(HeaderValue::to_str)
 		.and_then(Result::ok)
+		.filter(|content_type| !content_type.is_empty())
 		.map(str::to_owned);
 
 	let content_disposition = response
@@ -385,9 +432,22 @@ where
 			.execute(server.unwrap_or(mxc.server_name), request),
 	);
 
-	fetch
-		.await
-		.map_err(|error| handle_federation_error(mxc, server, error))
+	fetch.await
+}
+
+// A peer that refuses a thumbnail answers for its media on every endpoint.
+fn handle_thumbnail_error(mxc: &Mxc<'_>, server: Option<&ServerName>, error: Error) -> Error {
+	let is_refusal = matches!(
+		&error,
+		Error::Federation(_, response)
+			if response.status_code == StatusCode::BAD_REQUEST
+				&& response.error_kind() == Some(&Unknown)
+	);
+
+	match is_refusal {
+		| true => unsupported(),
+		| false => handle_federation_error(mxc, server, error),
+	}
 }
 
 // Handles and adjusts the error for the caller to determine if they should
@@ -396,23 +456,25 @@ fn handle_federation_error(mxc: &Mxc<'_>, server: Option<&ServerName>, error: Er
 	let fallback =
 		|| err!(Request(NotFound(debug_error!(%mxc, ?server, ?error, "Remote media not found"))));
 
-	// Matrix server responses for fallback always taken.
-	if error.kind() == NotFound || error.kind() == Unrecognized {
-		return fallback();
-	}
+	let kind = error.kind();
+	let status = error.status_code();
 
-	// If we get these from any middleware we'll try the other endpoint rather than
-	// giving up too early.
-	if error.status_code().is_redirection()
-		|| error.status_code().is_client_error()
-		|| error.status_code().is_server_error()
-	{
-		return fallback();
-	}
+	match kind {
+		// The peer has the media, or will, so its other endpoint is not asked.
+		| NotYetUploaded => err!(Request(NotYetUploaded("Media has not been uploaded yet."))),
 
-	// Reached for 5xx errors. This is where we don't fallback given the likelihood
-	// the other endpoint will also be a 5xx and we're wasting time.
-	error
+		| _ if kind == TooLarge || matches!(error, Error::ResponseTooLarge(_)) =>
+			err!(RequestStatus(BAD_GATEWAY, TooLarge("The remote media is too large."))),
+
+		| NotFound | Unrecognized => fallback(),
+
+		// If we get these from any middleware we'll try the other endpoint rather than
+		// giving up too early.
+		| _ if status.is_redirection() || status.is_client_error() || status.is_server_error() =>
+			fallback(),
+
+		| _ => error,
+	}
 }
 
 /// Fetches a thumbnail from the origin server over the legacy media API.
@@ -510,6 +572,11 @@ fn check_fetch_authorized(&self, mxc: &Mxc<'_>) -> Result {
 		// we'll lie to the client and say the blocked server's media was not found and
 		// log. the client has no way of telling anyways so this is a security bonus.
 		debug_warn!(%mxc, "Received request for media on blocklisted server");
+		return Err!(Request(NotFound("Media not found.")));
+	}
+
+	// only a fetch needs a valid ID; a stored file is served whatever its own is
+	if !<&MxcUri>::from(mxc.to_string().as_str()).is_valid() {
 		return Err!(Request(NotFound("Media not found.")));
 	}
 

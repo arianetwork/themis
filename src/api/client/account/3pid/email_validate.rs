@@ -12,12 +12,10 @@ use http::{
 use serde::Deserialize;
 use tuwunel_core::utils::html::escape as html_escape;
 
-use crate::RateLimitIp;
-
-static VALIDATE_HEAD: &str = r#"
-	<meta charset="UTF-8">
-	<link rel="stylesheet" href="/_tuwunel/oidc/account.css">
-"#;
+use crate::{
+	RateLimitIp,
+	router::{ACCOUNT_HEAD, message_page},
+};
 
 static GENERIC_FAILURE: &str =
 	"This verification link is invalid or has expired. Request a new one from your client.";
@@ -74,28 +72,32 @@ pub(crate) async fn post_email_validate_route(
 		.validate_pending_token(sid, client_secret, token)
 		.await
 	{
-		| Ok(()) => validate_html(
-			StatusCode::OK,
-			result_html(
+		| Err(_) => validate_html(StatusCode::OK, error_html(GENERIC_FAILURE)),
+		| Ok(()) => {
+			let html = message_page(
 				"Email verified",
 				"Your email address has been verified. Return to your client to continue.",
-			),
-		),
-		| Err(_) => validate_html(StatusCode::OK, error_html(GENERIC_FAILURE)),
+			);
+
+			validate_html(StatusCode::OK, html)
+		},
 	}
 }
 
 fn rate_limited(services: crate::State, client: IpAddr) -> Option<Response> {
-	services
+	let limited = services
 		.threepid
 		.check_ip_rate_limit(client)
-		.is_err()
-		.then(|| {
-			validate_html(
-				StatusCode::TOO_MANY_REQUESTS,
-				error_html("Too many requests. Please wait and try again."),
-			)
-		})
+		.err()?;
+
+	let page = validate_html(
+		StatusCode::TOO_MANY_REQUESTS,
+		error_html("Too many requests. Please wait and try again."),
+	);
+
+	(limited.retry_after_header(), page)
+		.into_response()
+		.into()
 }
 
 fn confirm_html(params: &ValidateParams) -> String {
@@ -113,7 +115,7 @@ static CONFIRM_HTML: &str = const_format!(
 <!DOCTYPE html>
 <html lang="en">
 	<head>
-		{VALIDATE_HEAD}
+		{ACCOUNT_HEAD}
 		<title>Verify your email address</title>
 	</head>
 	<body>
@@ -129,27 +131,6 @@ static CONFIRM_HTML: &str = const_format!(
 </html>"#
 );
 
-fn result_html(title: &str, message: &str) -> String {
-	RESULT_HTML
-		.replace("{title}", &html_escape(title))
-		.replace("{message}", &html_escape(message))
-}
-
-static RESULT_HTML: &str = const_format!(
-	r#"
-<!DOCTYPE html>
-<html lang="en">
-	<head>
-		{VALIDATE_HEAD}
-		<title>{{title}}</title>
-	</head>
-	<body>
-		<h1>{{title}}</h1>
-		<p>{{message}}</p>
-	</body>
-</html>"#
-);
-
 fn error_html(message: &str) -> String { ERROR_HTML.replace("{msg}", &html_escape(message)) }
 
 static ERROR_HTML: &str = const_format!(
@@ -157,7 +138,7 @@ static ERROR_HTML: &str = const_format!(
 <!DOCTYPE html>
 <html lang="en">
 	<head>
-		{VALIDATE_HEAD}
+		{ACCOUNT_HEAD}
 		<title>Verification failed</title>
 	</head>
 	<body>

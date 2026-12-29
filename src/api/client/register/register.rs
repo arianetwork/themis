@@ -16,10 +16,10 @@ use tuwunel_service::{
 	users::{NewDevice, Register, device::generate_refresh_token},
 };
 
-use super::{Closed, SESSION_ID_LENGTH, check_registration_open, is_matrix_appservice_irc};
+use super::{SESSION_ID_LENGTH, is_matrix_appservice_irc};
 use crate::{
 	ClientIp, Ruma,
-	utils::{bind_new_account_email, check_email_domain},
+	utils::{Closed, bind_new_account_email, check_email_domain, check_registration_open},
 };
 
 const RANDOM_USER_ID_LENGTH: usize = 10;
@@ -73,7 +73,8 @@ pub(crate) async fn register_route(
 	let user_id =
 		resolve_registration_user_id(services, &body, is_guest, emergency_mode_enabled).await?;
 
-	check_appservice_namespace(services, &body, &user_id, emergency_mode_enabled).await?;
+	check_appservice_namespace(services, &body, &user_id, is_guest, emergency_mode_enabled)
+		.await?;
 
 	let device_id = body
 		.device_id
@@ -128,7 +129,7 @@ pub(crate) async fn register_route(
 	// Generate new token for the device
 	let (access_token, expires_in) = services
 		.users
-		.generate_access_token(body.refresh_token);
+		.generate_access_token(body.refresh_token && !is_guest);
 
 	// Generate a new refresh_token if requested by client
 	let refresh_token = expires_in.is_some().then(generate_refresh_token);
@@ -141,6 +142,7 @@ pub(crate) async fn register_route(
 		refresh_token: refresh_token.as_deref(),
 		initial_device_display_name: body.initial_device_display_name.as_deref(),
 		client_ip: Some(client),
+		oauth_idp: None,
 	};
 
 	let device_id = services
@@ -176,7 +178,7 @@ fn gate_registration_allowed(
 		.as_deref()
 		.unwrap_or("");
 
-	match check_registration_open(services, body.appservice_info.as_ref()) {
+	match check_registration_open(&services, body.appservice_info.as_ref()) {
 		| Ok(()) => {},
 		| Err(Closed::Password) if is_guest => {},
 		| Err(closed @ Closed::Registration) => {
@@ -233,16 +235,6 @@ async fn resolve_registration_user_id(
 
 	let is_irc = is_matrix_appservice_irc(body.appservice_info.as_ref());
 
-	if services
-		.config
-		.registration
-		.forbidden_usernames
-		.is_match(username)
-		&& !emergency_mode_enabled
-	{
-		return Err!(Request(Forbidden("Username is forbidden")));
-	}
-
 	// don't force the username lowercase if it's from matrix-appservice-irc
 	let body_username = if is_irc {
 		username.clone()
@@ -274,6 +266,18 @@ async fn resolve_registration_user_id(
 			},
 		};
 
+	services.users.require_local(&proposed_user_id)?;
+
+	if services
+		.config
+		.registration
+		.forbidden_usernames
+		.is_match(proposed_user_id.localpart())
+		&& !emergency_mode_enabled
+	{
+		return Err!(Request(InvalidUsername("Username is forbidden")));
+	}
+
 	if services.users.exists(&proposed_user_id).await {
 		return Err!(Request(UserInUse("User ID is not available.")));
 	}
@@ -286,13 +290,18 @@ async fn resolve_registration_user_id(
 	Ok(proposed_user_id)
 }
 
+/// Refuses a name that belongs to an appservice other than the caller.
+///
+/// A guest's login type is ignored, as everything it sends but a display name
+/// for its device is.
 async fn check_appservice_namespace(
 	services: crate::State,
 	body: &Ruma<register::v3::Request>,
 	user_id: &UserId,
+	is_guest: bool,
 	emergency_mode_enabled: bool,
 ) -> Result {
-	if body.body.login_type == Some(LoginType::ApplicationService) {
+	if !is_guest && body.body.login_type == Some(LoginType::ApplicationService) {
 		match body.appservice_info {
 			| Some(ref info) =>
 				if !info.is_user_match(user_id) && !emergency_mode_enabled {
@@ -328,10 +337,9 @@ async fn enforce_uiaa(
 	let token_required = services.registration_tokens.is_enabled().await;
 	let terms = services.config.login_terms_params();
 
-	let smtp = &services.config.smtp;
-	let email_required = smtp.connection_uri.is_some()
-		&& (smtp.require_email_for_registration
-			|| (token_required && smtp.require_email_for_token_registration));
+	let email_required = services
+		.config
+		.registration_requires_email(token_required);
 
 	let stages: Vec<AuthType> = [
 		token_required.then_some(AuthType::RegistrationToken),
@@ -495,7 +503,11 @@ async fn bind_registration_email(
 		return;
 	};
 
-	if let Err(error) = bind_new_account_email(&services, user_id, &association.address).await {
+	let validated_at = Some(association.validated_at);
+
+	if let Err(error) =
+		bind_new_account_email(&services, user_id, &association.address, validated_at).await
+	{
 		warn!(%user_id, %error, "Skipping registration email binding");
 	}
 }

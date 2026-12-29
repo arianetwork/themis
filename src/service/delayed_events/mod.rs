@@ -18,7 +18,8 @@ use futures::{
 };
 use ruma::{
 	EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
-	api::client::delayed_events::get_delayed_event::v1::Finalized, events::TimelineEventType,
+	api::client::delayed_events::get_delayed_event::v1::Finalized,
+	events::{TimelineEventType, room::member::MembershipState},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Notify, time::timeout};
@@ -30,7 +31,7 @@ use tuwunel_core::{
 		MutexMap, MutexMapGuard,
 		rand::string_array,
 		stream::{BroadbandExt, ReadyExt, TryIgnore, WidebandExt, automatic_width},
-		time::now_millis,
+		time::{now_millis, until},
 	},
 	warn,
 };
@@ -42,7 +43,7 @@ use tuwunel_matrix::{
 };
 
 use crate::{
-	membership::RemoteInvite,
+	membership::{RemoteInvite, content_membership},
 	rooms::timeline::Local,
 	service::make_name,
 	transaction_ids::{RoomScope, RoomTxn},
@@ -136,8 +137,9 @@ pub struct Event {
 /// The limits a client is told about and held to.
 ///
 /// Both come from the server configuration, and [`Service::limits`] reports
-/// none while either is zero.
-#[derive(Clone, Copy, Debug)]
+/// none while either is zero. The default, both zero, is how clients are told
+/// that delayed events are disabled.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
 	/// The longest delay a client may request, in milliseconds.
 	pub max_delay_ms: u64,
@@ -214,7 +216,7 @@ pub fn limits(&self) -> Option<Limits> {
 /// Callers hold the user's lock through the insert, so the count cannot be
 /// overshot. At the cap, entries left by dropped records are reclaimed before
 /// refusing. The refusal's `Retry-After` is the time until the user's next
-/// event falls due, rounded up to a second.
+/// event falls due, or one second when no event of theirs can be read.
 #[implement(Service)]
 pub async fn check_capacity(&self, user_id: &UserId, max_scheduled: usize) -> Result {
 	let scheduled = self
@@ -227,15 +229,15 @@ pub async fn check_capacity(&self, user_id: &UserId, max_scheduled: usize) -> Re
 		return Ok(());
 	}
 
-	let retry_after = self
+	let due = self
 		.next_due_of(user_id)
 		.await
-		.map(|due| due.saturating_sub(now_millis()).div_ceil(1000))
-		.map(Duration::from_secs);
+		.unwrap_or_default();
 
-	let message = "The maximum number of delayed events has been reached.";
-
-	Err(Error::limit_exceeded(retry_after, message))
+	Err(Error::limit_exceeded(
+		until(Duration::from_millis(due)),
+		"The maximum number of delayed events has been reached.",
+	))
 }
 
 /// Returns the `delay_id` an earlier scheduling with this transaction stored.
@@ -527,12 +529,17 @@ async fn send_and_finalise(&self, delay_id: &str, event: Event) -> Result<OwnedE
 /// Appends an event through the ordinary local send path.
 ///
 /// A suspended sender is refused here, since the suspension may postdate the
-/// scheduling. A member invite to a user on another server goes through the
-/// invite handshake, as an immediate send does, so a refusal from that server,
-/// or no answer within `INVITE_ANSWER_WITHIN`, becomes the outcome. The event
-/// names its delay ID in its unsigned data, which the serving paths show to its
-/// sender alone (MSC4140). Once the event is stored, the append succeeds even
-/// if a later step, such as thread indexing, fails.
+/// scheduling. So is a join to a room the server has banned since, checked
+/// under the room's lock, which a ban takes too: the join is either refused or
+/// stored in time for the ban to undo it. A member invite to a user on another
+/// server goes through the invite handshake, as an immediate send does, so a
+/// refusal from that server, or no answer within `INVITE_ANSWER_WITHIN`,
+/// becomes the outcome.
+///
+/// The event names its delay ID in its unsigned data, under the unstable and
+/// the stable key, which the serving paths show to its sender alone (MSC4140).
+/// Once the event is stored, the append succeeds even if a later step, such as
+/// thread indexing, fails.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 async fn append(&self, delay_id: &str, event: &Event) -> Result<OwnedEventId> {
@@ -542,10 +549,11 @@ async fn append(&self, delay_id: &str, event: &Event) -> Result<OwnedEventId> {
 		return Err!(Request(UserSuspended("Cannot send delayed events while suspended.")));
 	}
 
+	let unsigned = [DELAY_ID, "delay_id"].map(|key| (key.to_owned(), delay_id.into()));
 	let pdu = PduBuilder {
 		event_type: event.event_type.clone(),
 		content: event.content.clone(),
-		unsigned: Some(BTreeMap::from([(DELAY_ID.to_owned(), delay_id.into())])),
+		unsigned: Some(BTreeMap::from(unsigned)),
 		state_key: event.state_key.clone(),
 		redacts: event.redacts.clone(),
 		timestamp: event.timestamp,
@@ -553,6 +561,14 @@ async fn append(&self, delay_id: &str, event: &Event) -> Result<OwnedEventId> {
 	};
 
 	let state_lock = self.services.state.mutex.lock(room_id).await;
+
+	if event.is_own_join() {
+		self.services
+			.membership
+			.check_room_ban(user_id, room_id)
+			.await?;
+	}
+
 	let (event_id, appended) = match self.services.membership.remote_invitee(&pdu) {
 		| Some(invitee) =>
 			self.services
@@ -598,6 +614,16 @@ async fn append(&self, delay_id: &str, event: &Event) -> Result<OwnedEventId> {
 pub fn sticky(&self) -> Option<Sticky> {
 	self.sticky_duration_ms
 		.map(|duration_ms| Sticky { duration_ms })
+}
+
+/// Whether the event joins its own sender to the room.
+///
+/// A joined user's profile change is such an event too.
+#[implement(Event)]
+fn is_own_join(&self) -> bool {
+	self.event_type == TimelineEventType::RoomMember
+		&& self.state_key.as_deref() == Some(self.user_id.as_str())
+		&& content_membership(&self.content) == Some(MembershipState::Join)
 }
 
 /// Logs a failed send, at warning level only when the server is at fault.
@@ -654,18 +680,17 @@ async fn reclaim_orphans(&self, user_id: &UserId) -> usize {
 #[implement(Service)]
 #[tracing::instrument(level = "trace", skip(self))]
 async fn next_due_after(&self, now: u64) -> Option<u64> {
-	pin!(
-		self.db
-			.dueat_delayid
-			.keys_from(&(now.saturating_add(1),))
-	)
-	.next()
-	.await
-	.and_then(|key| {
-		key.inspect_err(|e| error!(%e, "Unreadable delayed event index entry"))
-			.ok()
-	})
-	.map(|(due, _): (u64, Ignore)| due)
+	let keys = self
+		.db
+		.dueat_delayid
+		.keys_from(&(now.saturating_add(1),))
+		.map(|key| {
+			key.inspect_err(|e| error!(%e, "Unreadable delayed event index entry"))
+				.map(|(due, _): (u64, Ignore)| due)
+				.ok()
+		});
+
+	pin!(keys).next().await.flatten()
 }
 
 /// Returns when the user's next event falls due.

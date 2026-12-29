@@ -11,9 +11,12 @@ use tuwunel_core::{
 use tuwunel_service::{
 	Services,
 	oauth::{Session, UserInfo},
+	registration_tokens::{TokenExpires, TokenInfo},
 	users::{NewDevice, PASSWORD_SENTINEL},
 };
 
+#[cfg(feature = "oidc")]
+use self::uiaa_signing::approval::exercise as exercise_approval;
 use self::{
 	Link::{Missing, Pending, Resolved, Unreadable},
 	fixture::boot,
@@ -25,6 +28,8 @@ use self::{
 	reason = "Only listener readiness is shared with the client API harness."
 )]
 mod client;
+#[path = "fixture/cross_signing.rs"]
+mod cross_signing;
 mod fixture;
 mod uiaa_signing;
 
@@ -66,12 +71,13 @@ fn uiaa_password_flows_match_account_credentials() -> Result {
 ///
 /// With several providers configured, a link by exact client ID outranks one by
 /// brand, and within each the default wins, then the first in configured order;
-/// a device's own OIDC tag wins over all. A session whose provider never
-/// resolved an identity links nothing, and an account linked to none, or only
-/// to a provider no longer configured, is offered no SSO flow. A brand two
-/// providers share links neither, and an unreadable or missing session is
-/// passed over without hiding the account's other links. No challenge's stored
-/// session starts with a stage completed.
+/// a device's own OIDC tag wins over all while its provider is configured, and
+/// names it by client ID alone. A session whose provider never resolved an
+/// identity links nothing. An account with neither a tag nor a link to a
+/// configured provider is offered no SSO flow. A brand two providers share links
+/// neither, and an unreadable or missing session is passed over without hiding
+/// the account's other links. No challenge's stored session starts with a stage
+/// completed.
 #[test]
 fn uiaa_sso_binds_a_linked_provider() -> Result {
 	let brands = [("alpha", "alpha"), ("beta", "beta"), ("gamma", "gamma"), ("delta", "alpha")];
@@ -95,6 +101,37 @@ fn uiaa_sso_binds_a_linked_provider() -> Result {
 	.collect();
 
 	boot("uiaa-linked-provider", options.iter().map(String::as_str), exercise_linked)
+}
+
+/// The approval of a key reset counts for the key upload alone.
+///
+/// Other endpoints refuse both the stage the client sends and the one the
+/// single sign-on callback completes. Once the approval has run out, the upload
+/// asks for authentication again.
+#[cfg(feature = "oidc")]
+#[test]
+fn uiaa_key_reset_approval_passes_the_upload_alone() -> Result {
+	let options = [
+		"logging.global_default=false",
+		"well_known.client=\"https://localhost\"",
+		"authentication.oidc.native_auth=true",
+		"identity_provider.test.client_id=\"test\"",
+		"identity_provider.test.client_secret=\"test-secret\"",
+		"identity_provider.test.brand=\"test\"",
+		"identity_provider.test.issuer_url=\"https://idp.invalid\"",
+		"identity_provider.test.discovery=false",
+	];
+
+	let email =
+		["smtp.connection_uri=\"smtp://127.0.0.1:1\"", "smtp.sender=\"server@localhost\""];
+
+	let options = options.into_iter().chain(
+		email
+			.into_iter()
+			.filter(|_| cfg!(feature = "email")),
+	);
+
+	boot("uiaa-key-reset-approval", options, exercise_approval)
 }
 
 fn exercise_server(ldap_enabled: bool) -> Result {
@@ -132,7 +169,7 @@ async fn exercise(services: &Services, base: &str, ldap_enabled: bool) -> Result
 		("ldap", PASSWORD_SENTINEL, "ldap", ldap),
 		("sso", PASSWORD_SENTINEL, "sso", &sso),
 		("sso-local", "test-password", "sso", &password_and_sso),
-		("passwordless", PASSWORD_SENTINEL, "password", &no_flows),
+		("passwordless", "test-password", "password", &no_flows),
 	] {
 		let user_id = UserId::parse_with_server_name(localpart, services.globals.server_name())?;
 		services
@@ -144,6 +181,19 @@ async fn exercise(services: &Services, base: &str, ldap_enabled: bool) -> Result
 		// SSO origin here to cover accounts with both persisted credentials.
 		if origin == "sso" && credential != PASSWORD_SENTINEL {
 			services.db["userid_origin"].insert(&user_id, origin);
+		}
+
+		// Only a reactivation leaves a password-origin account without a password.
+		if localpart == "passwordless" {
+			services
+				.users
+				.set_password(&user_id, None)
+				.await?;
+
+			services
+				.users
+				.reactivate_account(&user_id)
+				.await?;
 		}
 
 		let challenge = deactivate_challenge(services, base, &user_id, None).await?;
@@ -172,6 +222,7 @@ async fn exercise(services: &Services, base: &str, ldap_enabled: bool) -> Result
 	}
 
 	exercise_retention(services, base).await?;
+	registration_stages_stay_there(services, base).await?;
 
 	exercise_signing(services, base).await
 }
@@ -321,6 +372,76 @@ async fn exercise_retention(services: &Services, base: &str) -> Result {
 	Ok(())
 }
 
+/// A signed-in user's request takes no stage of a registration.
+///
+/// The refusal records nothing and spends no use of the token, whether or not the
+/// client sends the session it was given.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn registration_stages_stay_there(services: &Services, base: &str) -> Result {
+	let user_id = UserId::parse_with_server_name("stages", services.globals.server_name())?;
+	let access_token = "uiaa-registration-stages-test-access-token";
+	let expires = TokenExpires { max_uses: Some(8), max_age: None };
+	let (token, _) = services
+		.registration_tokens
+		.create_token(None, None, expires)
+		.await?;
+
+	services
+		.users
+		.create(&user_id, Some("stages-password"), None)
+		.await?;
+
+	let new_device = NewDevice {
+		access_token: Some(access_token),
+		..Default::default()
+	};
+
+	services
+		.users
+		.create_device(&user_id, new_device)
+		.await?;
+
+	let deactivate = async |body: &Value| {
+		services
+			.client
+			.clients
+			.default
+			.post(format!("{base}/_matrix/client/v3/account/deactivate"))
+			.bearer_auth(access_token)
+			.json(body)
+			.send()
+			.await
+	};
+
+	let challenge: Value = deactivate(&json!({})).await?.json().await?;
+	let session = &challenge["session"];
+
+	for auth in [
+		json!({"type": "m.login.registration_token", "token": token}),
+		json!({"type": "m.login.registration_token", "token": token, "session": session}),
+		json!({"type": "m.login.terms", "session": session}),
+		json!({"type": "m.login.dummy", "session": session}),
+	] {
+		let response = deactivate(&json!({"auth": auth})).await?;
+		let status = response.status();
+		let answer: Value = response.json().await?;
+
+		assert_eq!(status, StatusCode::UNAUTHORIZED, "{auth}: {answer}");
+		assert_eq!(answer["errcode"], "M_FORBIDDEN", "{auth}: {answer}");
+		assert_eq!(answer["completed"], Value::Null, "{auth}: {answer}");
+	}
+
+	let info = services
+		.registration_tokens
+		.get_token_info(&token)
+		.await?;
+
+	assert!(matches!(info, TokenInfo::Database(info) if info.uses == 0));
+	assert!(services.users.is_active_local(&user_id).await);
+
+	Ok(())
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 async fn exercise_linked(services: &Services, base: &str) -> Result {
 	let password = json!({"stages": ["m.login.password"]});
@@ -340,6 +461,9 @@ async fn exercise_linked(services: &Services, base: &str) -> Result {
 		("default", PASSWORD_SENTINEL, None, &[alpha, gamma][..], Some("gamma")),
 		("ordered", PASSWORD_SENTINEL, None, &[beta, alpha][..], Some("alpha")),
 		("tagged", PASSWORD_SENTINEL, Some("alpha"), &[gamma][..], Some("alpha")),
+		("retagged", PASSWORD_SENTINEL, Some("gone"), &[gamma][..], Some("gamma")),
+		("orphaned", PASSWORD_SENTINEL, Some("gone"), &[][..], None),
+		("namesake", PASSWORD_SENTINEL, Some("gamma-brand"), &[beta][..], Some("beta")),
 		("pending", PASSWORD_SENTINEL, None, &[beta, pending_gamma][..], Some("beta")),
 		("exact", PASSWORD_SENTINEL, None, &[beta, gamma_brand][..], Some("beta")),
 		("unlinked", PASSWORD_SENTINEL, None, &[][..], None),

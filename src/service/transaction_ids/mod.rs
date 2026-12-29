@@ -4,16 +4,20 @@
 //! identifier. Room operations add a domain tag, the room, and a scope (the
 //! event type of a send, the target of a redaction) so independent scopes
 //! cannot replay one another's responses. To-device sends add their own tag
-//! and the event type.
+//! and the event type. A remote server has one record of its own, holding the
+//! message IDs of its latest to-device transaction.
 
 use std::sync::Arc;
 
-use ruma::{DeviceId, EventId, OwnedTransactionId, RoomId, TransactionId, UserId};
+use ruma::{
+	DeviceId, EventId, OwnedServerName, OwnedTransactionId, RoomId, ServerName, TransactionId,
+	UserId,
+};
 use tuwunel_core::{
-	Result, implement,
+	Result, implement, is_equal_to,
 	utils::{MutexMap, MutexMapGuard},
 };
-use tuwunel_database::{Handle, Map, Txn};
+use tuwunel_database::{Handle, Map, SEP, Txn};
 
 /// Persistent transaction-response lookup service.
 ///
@@ -21,13 +25,18 @@ use tuwunel_database::{Handle, Map, Txn};
 /// expiry. Adding a response for an existing key replaces the stored bytes.
 /// Lookup and insertion are separate operations; a route whose lookup is not
 /// already serialized by a room lock holds [`Service::lock`] from its lookup
-/// through its response.
+/// through its response. A server's to-device record has a lock of its own,
+/// [`Service::lock_to_device_record`].
 pub struct Service {
 	db: Data,
 
 	/// Serializes requests under one transaction identifier; an entry lives
 	/// only while held.
 	locks: MutexMap<OwnedTransactionId, ()>,
+
+	/// Serializes the to-device messages of one server; an entry lives only
+	/// while held.
+	record_locks: MutexMap<OwnedServerName, ()>,
 }
 
 /// A client transaction against one room.
@@ -88,6 +97,11 @@ pub enum ClientTxn<'a> {
 	},
 }
 
+/// The message IDs of a server's latest to-device transaction.
+///
+/// It is empty for a server without one.
+pub struct ToDeviceRecord<'a>(Option<Handle<'a>>);
+
 struct Data {
 	userdevicetxnid_response: Arc<Map>,
 }
@@ -105,10 +119,32 @@ type RoomKey<'a> = (
 type ToDeviceKey<'a> =
 	(&'a UserId, Option<&'a DeviceId>, &'a TransactionId, &'static str, &'a str);
 
+type ToDeviceRecordKey<'a> = (&'a ServerName, &'static str);
+
 const ROOM_SEND_TAG: &str = "room-send";
 const ROOM_REDACT_TAG: &str = "room-redact";
 const ROOM_DELAYED_TAG: &str = "room-delayed";
 const TO_DEVICE_TAG: &str = "to-device";
+
+/// The longest message ID a server's record keeps, in bytes.
+///
+/// The specification allows 32 codepoints. The record is read again on the
+/// server's next to-device transaction, so its size must not be the server's to
+/// choose.
+const RECORDED_ID_MAX: usize = 255;
+
+impl ToDeviceRecord<'_> {
+	/// Reports whether the record holds a message ID.
+	///
+	/// Only a whole ID matches, and an empty record holds none.
+	#[must_use]
+	pub fn contains(&self, message_id: &TransactionId) -> bool {
+		self.0
+			.iter()
+			.flat_map(|ids| ids.split(is_equal_to!(&SEP)))
+			.any(is_equal_to!(message_id.as_bytes()))
+	}
+}
 
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
@@ -117,6 +153,7 @@ impl crate::Service for Service {
 				userdevicetxnid_response: args.db["userdevicetxnid_response"].clone(),
 			},
 			locks: MutexMap::new(),
+			record_locks: MutexMap::new(),
 		}))
 	}
 
@@ -146,26 +183,6 @@ pub fn add_client_txnid_batch(&self, batch: &mut Txn, client_txn: ClientTxn<'_>,
 			batch.put_raw(&self.db.userdevicetxnid_response, key, data);
 		},
 	}
-}
-
-#[implement(Service)]
-/// Records a response under the legacy transaction scope.
-///
-/// The key contains the user, optional device, and transaction identifier.
-/// Writing the same key again replaces its opaque response bytes while
-/// preserving the original non-room key layout.
-pub fn add_txnid(
-	&self,
-	user_id: &UserId,
-	device_id: Option<&DeviceId>,
-	txn_id: &TransactionId,
-	data: &[u8],
-) {
-	let key = txnid_key(user_id, device_id, txn_id);
-
-	self.db
-		.userdevicetxnid_response
-		.put_raw(key, data);
 }
 
 #[implement(Service)]
@@ -267,6 +284,69 @@ pub async fn existing_to_device_txnid(
 	self.db.userdevicetxnid_response.qry(&key).await
 }
 
+/// Locks a server's record against its other transactions.
+///
+/// Held from the lookup of the record to its replacement, so a resend arriving
+/// meanwhile finds what the first copy delivered.
+#[implement(Service)]
+pub async fn lock_to_device_record(
+	&self,
+	origin: &ServerName,
+) -> MutexMapGuard<OwnedServerName, ()> {
+	self.record_locks.lock(origin).await
+}
+
+/// Reads the message IDs of a server's latest to-device transaction.
+///
+/// The latest one is enough for a server that waits for its answer before it
+/// sends another, as it must, and resends from the oldest unanswered message
+/// until then, as servers are seen to do. One that does not, or whose first copy
+/// was cut short or reaches its messages only after a later transaction, can have
+/// a transaction's messages delivered again: at most its 100 EDUs each time, where
+/// a row per message repeated one. Such a late copy also puts its older record
+/// back, so the next resend can repeat too. A failed read counts as no record,
+/// which repeats messages and never loses one.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub async fn to_device_record(&self, origin: &ServerName) -> ToDeviceRecord<'_> {
+	let key = to_device_record_key(origin);
+
+	let record = self
+		.db
+		.userdevicetxnid_response
+		.qry(&key)
+		.await
+		.ok();
+
+	ToDeviceRecord(record)
+}
+
+/// Replaces a server's record with the message IDs of one transaction.
+///
+/// The caller writes it after delivery, and only for a transaction that brought
+/// something new: a shorter resend would otherwise drop IDs still to be resent.
+/// An ID too long to keep is left out, and a transaction with no other leaves
+/// the record as it was.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub fn set_to_device_record<'a, Ids>(&self, origin: &ServerName, message_ids: Ids)
+where
+	Ids: Iterator<Item = &'a TransactionId>,
+{
+	let message_ids: Vec<_> = message_ids
+		.map(TransactionId::as_bytes)
+		.filter(|id| id.len().le(&RECORDED_ID_MAX))
+		.collect();
+
+	if message_ids.is_empty() {
+		return;
+	}
+
+	self.db
+		.userdevicetxnid_response
+		.put_raw(to_device_record_key(origin), message_ids.join(&SEP));
+}
+
 fn txnid_key<'a>(
 	user_id: &'a UserId,
 	device_id: Option<&'a DeviceId>,
@@ -293,6 +373,9 @@ fn to_device_txnid_key<'a>(
 ) -> ToDeviceKey<'a> {
 	(user_id, device_id, txn_id, TO_DEVICE_TAG, event_type)
 }
+
+// A server name never starts with '@', so this meets no user's key.
+fn to_device_record_key(origin: &ServerName) -> ToDeviceRecordKey<'_> { (origin, TO_DEVICE_TAG) }
 
 #[cfg(test)]
 mod tests;

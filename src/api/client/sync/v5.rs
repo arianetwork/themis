@@ -55,7 +55,7 @@ use self::{
 	range::collect as collect_ranges,
 	selector::selector,
 };
-use super::{joined_since, share_encrypted_room};
+use super::{joined_since, listable, share_encrypted_room};
 use crate::{ClientIp, RumaInline, utils::poll_deadline};
 
 #[derive(Copy, Clone)]
@@ -174,6 +174,12 @@ pub(crate) async fn sync_events_v5_route(
 			.sync
 			.store_connection(&conn_key, &conn_val, &conn)
 			.await?;
+
+		// A first sync serves the rules that events are judged by.
+		services
+			.account_data
+			.refresh_push_rules(sender_user)
+			.await;
 
 		debug_warn!(?conn_key, "Client cleared cache and reloaded.");
 	}

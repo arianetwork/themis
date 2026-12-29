@@ -150,15 +150,16 @@ required by default; see `oidc_require_pkce`.
 
 ### Device authorization grant (RFC 8628)
 
-For clients that cannot easily host a browser redirect (a TV app, a CLI, a
-constrained device), Tuwunel supports the device grant. A client that uses only
-this grant registers `grant_types` of
+The device grant is for clients that have no good way to receive a browser
+redirect, such as a TV app, a command-line tool or a constrained device. A
+client that uses only this grant registers `grant_types` of
 `urn:ietf:params:oauth:grant-type:device_code` and `refresh_token`. It needs no
-`redirect_uris`. The flow:
+`redirect_uris`.
 
 1. The device calls `POST /_tuwunel/oidc/device_authorization` with its
-   `client_id` (and optional `scope`). Tuwunel responds with a `device_code`, a
-   short human-readable `user_code`, a `verification_uri`
+   `client_id` and `scope`. The scope must ask for API access (see
+   [Authorization hardening](#authorization-hardening)). Tuwunel responds with a
+   `device_code`, a short human-readable `user_code`, a `verification_uri`
    (`/_tuwunel/oidc/device`), a `verification_uri_complete` that embeds the
    user code, an `expires_in`, and a polling `interval`.
 2. The device shows the user the `user_code` and asks them to visit the
@@ -171,16 +172,24 @@ this grant registers `grant_types` of
 4. Tuwunel checks the code after sign-in. The user then approves the request
    on the consent page.
 5. Meanwhile the device polls `POST /_tuwunel/oidc/token` with
-   `grant_type=urn:ietf:params:oauth:grant-type:device_code` and its
-   `device_code`. Until the user approves, the token endpoint answers
-   `authorization_pending`; once approved it returns the tokens.
+   `grant_type=urn:ietf:params:oauth:grant-type:device_code`, its
+   `device_code` and its `client_id`. Once the user approves, the endpoint
+   returns the tokens.
+
+While the request waits for the user, the token endpoint answers
+`authorization_pending`. A device that polls again less than four seconds after
+its last `authorization_pending` gets `slow_down`.
+
+The endpoint answers `access_denied` if the user refuses the request, and
+`expired_token` once the grant has expired. The device gets these two answers
+however soon it polls. After either one, it has to start again at step 1.
 
 User codes are ten characters drawn from a twenty-letter consonant alphabet and
-displayed grouped with a single hyphen (for example `BCDFG-HJKLM`). Input is
-normalized, so case, spaces, and hyphens entered by the user do not matter. A
-grant lives for thirty minutes, the suggested poll interval is five seconds, and
-each grant bounds how many times its code may be brought to the consent step
-before it self-invalidates.
+displayed grouped with a single hyphen (for example `BCDFG-HJKLM`). Case,
+spaces and hyphens do not matter when the user types a code. A grant lives for
+thirty minutes, and the suggested poll interval is five seconds. Each grant also
+limits how many times its code can be brought to the consent step. Past that
+limit, the grant stops working.
 
 The device-grant endpoints share the same per-IP throttle as the rest of the
 OIDC surface (see [Rate limiting](#rate-limiting)).
@@ -193,28 +202,119 @@ behavior, so an existing deployment is unaffected until you opt in.
 
 ### Token and session lifetimes
 
-| Option | Default | Description |
-|---|---|---|
-| `access_token_ttl` | `604800` | Access-token lifetime in seconds (7 days). After expiry a refresh-capable client is soft-logged-out until it refreshes. Shared with legacy refresh-token logins, and with JWT logins under [`jwt.expire_access_token`](jwt.md#session-lifetime). |
-| `refresh_token_ttl` | `0` | Refresh-token lifetime in seconds. `0` disables refresh-token expiry entirely. A typical enabled value is `259200` (three days). |
-| `refresh_token_idle_only` | `true` | When `true`, each successful refresh slides the deadline forward, so a session in continuous use never expires. When `false`, the deadline is fixed at first issuance and the user must re-authenticate after `refresh_token_ttl` regardless of activity. |
-| `refresh_token_hard_logout` | `false` | What happens to the session when its refresh token expires. When `false`, the device stays and only its refresh token is removed, so the client keeps its E2EE keys and can resume the same device after the user logs in again. When `true`, expiry deletes the device, so the next session is a fresh device. A refresh through `POST /_matrix/client/v3/refresh` is rejected with `M_UNKNOWN_TOKEN`, which carries `soft_logout: true` only when the device stays. The OAuth token endpoint answers `400 invalid_grant` under either setting and sends no `soft_logout` field. |
-| `refresh_token_reuse_grace` | `15` | Time in seconds during which a client can retry a refresh after losing the response. Set to `0` to disable this grace window. See the retry behavior below. |
-| `refresh_token_reuse_revoke` | `true` | When `true`, a refresh token replayed outside the grace window removes the device. When `false`, the replay is rejected but the device is left intact, which an operator fronting another OAuth client may prefer. |
+A signed-in client sends an access token with each request. When that token
+expires, the client trades its refresh token for a new pair. The options below
+set how long each one lasts and what happens when a refresh token expires or is
+used twice.
 
-When a client retries with a refresh token that has already been used, Tuwunel
-can issue a fresh access token and keep the replacement refresh token. This
-requires the retry to arrive within `refresh_token_reuse_grace` and the
-replacement token to still be current and unexpired.
+Set them under `[global]` in your configuration file. Log messages use longer
+names for the same settings: `authentication.access_token_ttl`, and
+`authentication.refresh_token.ttl` (likewise `idle_only`, `hard_logout`,
+`reuse_grace` and `reuse_revoke`) for the `refresh_token_*` options.
+
+| Option | Default | What it sets |
+|---|---|---|
+| `access_token_ttl` | `604800` | Access-token lifetime in seconds (7 days). |
+| `refresh_token_ttl` | `0` | Refresh-token lifetime in seconds. `0` disables refresh-token expiry entirely. |
+| `refresh_token_idle_only` | `true` | Whether that lifetime limits idle time (`true`) or the age of the session (`false`). |
+| `refresh_token_hard_logout` | `false` | Whether an expired refresh token also deletes the device. |
+| `refresh_token_reuse_grace` | `15` | Time in seconds during which a client can retry a refresh after losing the response. `0` disables this grace window. |
+| `refresh_token_reuse_revoke` | `true` | Whether a used refresh token sent again outside the grace window removes the device. |
+
+#### Access token lifetime
+
+`access_token_ttl` applies to sessions that hold a refresh token. After the
+access token expires, a refresh-capable client is soft-logged-out until it
+refreshes. A soft logout tells the client that it can keep its device and
+encryption keys.
+
+A refresh does not end the earlier access token. `access_token_ttl` therefore
+also bounds how long a leaked access token works. The setting is shared with
+legacy (non-OAuth) logins that use refresh tokens, and with JWT logins under
+[`jwt.expire_access_token`](jwt.md#session-lifetime).
+
+#### Idle and fixed expiry
+
+A nonzero `refresh_token_ttl` gives each refresh token a deadline, the time at
+which it expires. `refresh_token_idle_only` sets whether that deadline moves
+when the client refreshes. With the default `refresh_token_ttl = 0`, there is no
+deadline.
+
+With `refresh_token_idle_only = true`, each new refresh token moves the deadline
+forward, so a session in continuous use never expires. A
+[retry](#retries-and-reused-refresh-tokens) that returns the same replacement
+token leaves the deadline where it was.
+
+In this mode `refresh_token_ttl` has to exceed `access_token_ttl`, because a
+client may refresh only once its access token has expired. Twice as long is
+always enough. With the default access-token lifetime, twice as long is
+`1209600` (14 days).
+
+Tuwunel raises a value that is too short to keep a session in use alive. The
+minimum is `access_token_ttl` plus the same amount again, where the added part
+is at most `259200` (3 days). With the default `access_token_ttl`, the minimum
+is `864000` (10 days). When Tuwunel raises your value, the log warns that
+`authentication.refresh_token.ttl is too short beside
+authentication.access_token_ttl`.
+
+An idle session ends some time after its last use. The earliest is
+`refresh_token_ttl` minus `access_token_ttl`, and the latest is
+`refresh_token_ttl`, counting the raised value if Tuwunel raised yours. To keep
+a short idle limit, set `access_token_ttl` to half of it or less.
+
+With `refresh_token_idle_only = false`, the deadline is fixed when the first
+refresh token is issued. The user must sign in again after `refresh_token_ttl`,
+however active they are. Tuwunel uses your value as written. An access token
+issued before the deadline can still work until it expires, so the user may stay
+signed in for up to `access_token_ttl` after the deadline.
+
+#### Signing in again on a device
+
+When a new sign-in names the ID of an existing device, Tuwunel ends the session
+that device had. All access and refresh tokens issued to it before stop working
+at once. The device keeps its encryption keys. This applies to OAuth and legacy
+logins alike.
+
+Two programs that sign in as the same user with the same device ID therefore
+sign each other out. Give each program its own device ID.
+
+#### When a refresh token expires
+
+With `refresh_token_hard_logout = false`, Tuwunel removes only the refresh
+token. The device stays, so the client keeps its end-to-end encryption keys and
+can resume the same device after the user logs in again.
+
+With `refresh_token_hard_logout = true`, expiry deletes the device. The next
+session is a new device.
+
+A refresh with the expired token through `POST /_matrix/client/v3/refresh` is
+rejected with `M_UNKNOWN_TOKEN`. The error carries `soft_logout: true` only when
+the device stays. The OAuth token endpoint answers `400 invalid_grant` under
+either setting and sends no `soft_logout` field.
+
+#### Retries and reused refresh tokens
+
+A client that loses the response to a refresh may send the same refresh token
+again. Tuwunel can then issue a fresh access token and keep the replacement
+refresh token. The retry must arrive within `refresh_token_reuse_grace`, and the
+replacement token must still be current and unexpired.
 
 If the replacement token has expired, a retry within the grace window triggers
-the logout behavior selected by `refresh_token_hard_logout`. If Tuwunel can no
-longer look up the replacement token, it rejects the retry without changing
-anything.
+the logout that `refresh_token_hard_logout` selects. If Tuwunel can no longer
+look up the replacement token, it rejects the retry without changing anything.
+
+A used token sent again outside the grace window removes the device when
+`refresh_token_reuse_revoke` is `true`. When it is `false`, Tuwunel rejects the
+request and leaves the device in place. You may prefer that if you use
+another OAuth client.
+
+Tuwunel remembers only one used token for each device, the most recent. It
+rejects any older token as unknown and leaves the device in place, whether
+`refresh_token_reuse_revoke` is `true` or `false`.
 
 Two requests can also try to refresh the same token at the same time. The
-request that loses that race can be rejected without revoking the device,
-even when `refresh_token_reuse_grace` is `0`.
+request that loses that race can be rejected without revoking the device, even
+when `refresh_token_reuse_grace` is `0`.
 
 ### Native authentication
 
@@ -226,18 +326,40 @@ With native auth enabled, an authorization request that selects no provider is
 served `GET /_tuwunel/oidc/native` instead of an automatic SSO redirect. With
 `single_sso` or `sso_custom_providers_page` set, the page offers one single
 sign-on entry for the default provider in place of the provider list. Once a
-provider is chosen, the request can only finish through that provider. A
-request with `prompt=create` opens the registration view. Registration there
-enforces the same `allow_registration`,
-registration-token, and `registration_terms` policy as the Matrix registration
-endpoint, and the metadata document advertises `prompt_values_supported =
-["create"]` so clients can offer account creation. With
-`login_with_password = false` the page drops its password form and registration
-view, offering only the configured providers, and `create` is not advertised.
-Enabling this knob where the OIDC server was not already running takes effect
-on the next restart.
+provider is chosen, the request can only finish through that provider.
+
+A request with `prompt=create` and no `idp_id` opens the registration view.
+A provider chosen on the built-in page receives no sign-up hint. Registration
+in this view enforces the same `allow_registration`, registration-token, and
+`registration_terms` policy as the Matrix registration endpoint. The metadata
+document advertises `prompt_values_supported = ["create"]` so clients can offer
+account creation.
+
+The page offers no registration, and `create` is not advertised, in these cases:
+
+- Registration is disabled (`allow_registration`).
+- Registration requires an email address, which the page cannot collect. The
+  settings are `require_email_for_registration` and, when registration uses
+  tokens, `require_email_for_token_registration`. Both are under
+  `[global.smtp]` and apply once `connection_uri` is set there.
+- `login_with_password` is `false`. The page also drops its password form and
+  offers only the configured providers.
+
+With native auth disabled, a request that selects no provider goes to the
+default provider. That is the one marked `default = true`, or else the
+[first one](providers.md#multiple-providers). Tuwunel advertises `create` if
+both `forward_action_prompt` and `registration` are enabled on it. See
+[Registration hints](providers.md#registration-hints-for-oauth-aware-clients).
+
+> [!NOTE]
+> If the OIDC server was not already running, enabling `oidc_native_auth` takes
+> effect on the next restart.
 
 ### Authorization hardening
+
+Every sign-in must ask for the `urn:matrix:client:api:*` scope, or its older
+spelling `urn:matrix:org.matrix.msc2967.client:api:*`. Tuwunel refuses one that
+does not with `invalid_scope`, whatever the settings below say.
 
 | Option | Default | Description |
 |---|---|---|
@@ -349,21 +471,39 @@ one: they only require a client's own metadata to be self-consistent, and an
 attacker's metadata describes an attacker's domain consistently.
 
 So by default Tuwunel asks. When the redirect target of a sign-in is not vetted,
-the user is shown a page naming the client, its website, and where the sign-in
-is about to be handed, with Continue and Cancel buttons; the authorization code
-is minted only on Continue. A client counts as vetted when its redirect URI
-matches `oidc_registration_allowed_redirect_hosts` or
-`authentication.oidc.approved_redirect_hosts`. An initial access token
-deliberately does not vet anything, because closing registration says nothing
-about the clients that were already registered when you closed it.
+the user sees a page naming the client, its website, and where the sign-in is
+about to be handed, with Continue and Cancel buttons. Tuwunel creates the
+authorization code only on Continue. Cancel shows a "Sign-in cancelled" page,
+with a link that takes the refusal back to the application.
 
-List the clients you serve to restore a sign-in with no extra step. Which list
-to use depends on whether registration stays open. The registration allowlist
-turns away every client whose redirect URI it does not name, so use it only on
-a server that serves just the clients it lists. A server that stays open to
-every Matrix client lists the clients it serves in
-`authentication.oidc.approved_redirect_hosts` instead, which places no limit on
-registration. For example, a server that serves Element Web on its own host,
+A client counts as vetted when its redirect URI matches
+`oidc_registration_allowed_redirect_hosts` or
+`authentication.oidc.approved_redirect_hosts`. An initial access token (see
+[Closing registration entirely](#closing-registration-entirely)) deliberately
+does not vet anything. Closing registration says nothing about the clients that
+were already registered when you closed it.
+
+To remove the extra step, list the clients you serve. Which list to use depends
+on whether registration stays open:
+
+- If your server serves only the clients you list, use
+  `oidc_registration_allowed_redirect_hosts`. It turns away every client whose
+  redirect URI it does not name.
+- If your server stays open to every Matrix client, use
+  `authentication.oidc.approved_redirect_hosts`. It places no limit on
+  registration.
+
+> [!WARNING]
+> An entry in either list vouches for more than it may appear to. A scheme entry
+> covers any app on the device that claims that scheme (RFC 8252 §8.6). A host
+> entry covers every path and port on that exact host, an open redirector or a
+> page of user content included, but none of its subdomains. Listing the
+> server's own host vouches for everything served there, so list it only when no
+> path on it serves content that untrusted users can script or redirects to an
+> address taken from the request. See the warning under
+> [Protocol flow reference](providers.md#protocol-flow-reference).
+
+For example, a server that stays open and serves Element Web on its own host,
 `matrix.example.com`, sets:
 
 ```toml
@@ -376,24 +516,15 @@ stays open, and every sign-in whose redirect URI matches neither list shows the
 prompt, each time, as Matrix Authentication Service does for every
 authorization-code sign-in.
 
-An entry in either list vouches for more than it may appear to. A scheme entry
-covers any app on the device that claims that scheme (RFC 8252 §8.6). A host
-entry covers every path and port on that exact host, an open redirector or a
-page of user content included, but none of its subdomains. Listing the server's
-own host vouches for everything served there, so list it only when no path on
-it serves content that untrusted users can script or redirects to an address
-taken from the request. See the warning under
-[Protocol flow reference](providers.md#protocol-flow-reference).
+The user has `login_token_ttl` to answer the prompt, two minutes by default.
+Someone who leaves the page open longer has to start the sign-in again. Raise
+the setting on a server that shows the prompt routinely.
 
-The prompt is a step a person takes, inside a window sized for a machine:
-`login_token_ttl` defaults to two minutes, and a user who leaves the page
-sitting past it has to start the sign-in again. Raise it on a server that shows
-the prompt routinely.
-
-Set `oidc_require_client_approval` to `false` only if you accept that any
-registered client can be handed a user's authorization code on a single click.
-Tuwunel logs a warning naming the option at startup and on every configuration
-reload while it is disabled.
+> [!WARNING]
+> Set `oidc_require_client_approval` to `false` only if you accept that any
+> registered client can be handed a user's authorization code on a single click.
+> Tuwunel logs a warning naming the option at startup and on every configuration
+> reload while it is disabled.
 
 ### Closing registration entirely
 
@@ -436,12 +567,16 @@ authorization server metadata (MSC4191).
 
 ## Cross-signing protection
 
-Devices created through the OIDC server are tracked as OIDC devices. When such
-a device tries to reset cross-signing keys, Tuwunel requires the user to
-re-authenticate through the original identity provider using the SSO step of
-the interactive-auth flow (MSC4312). A client that has lost control of an access
-token therefore cannot reset cross-signing without the user actively logging in
-again at the provider.
+Devices created through the OIDC server are tracked as OIDC devices, whether the
+user signed in through an identity provider or on the built-in login page. When
+such a device tries to reset cross-signing keys, Tuwunel sends the user to the
+account management page (MSC4312). There the user signs in again, by password or
+through a provider, and approves the reset. The approval lasts ten minutes and
+covers all of the account's OIDC devices. Whoever holds only an access token
+cannot approve a reset, but could use one that the user has just approved.
+
+A device that signed in on the built-in login page before Tuwunel tracked such
+devices goes on asking for the account's password until it signs in again.
 
 Administrators can see which devices are OIDC devices through the OAuth admin
 query commands.

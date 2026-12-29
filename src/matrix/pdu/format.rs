@@ -1,13 +1,15 @@
 pub(super) mod check;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+
+use std::borrow::Cow;
 
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, RoomId, RoomVersionId, ServerName,
 	room_version_rules::{EventsReferenceFormatVersion, RoomVersionRules},
 };
 use serde::{Serialize, Serializer};
-use tuwunel_core::{Result, extract_variant, is_equal_to};
+use tuwunel_core::{Err, Result, extract_variant, is_equal_to};
 
 use self::check::check_size;
 use crate::room_version::rules as room_version_rules;
@@ -17,6 +19,17 @@ struct Outgoing<'a> {
 	omit_event: bool,
 	omit_room: bool,
 }
+
+/// Containers one field of an event may nest inside a signed transaction.
+///
+/// Signing parses the whole body, where an event's fields sit three containers
+/// deep, and the parser stops at 127.
+const SIGNED_NESTING: usize = 124;
+
+/// Containers an event's unsigned data may nest for the event to be parsed.
+///
+/// The event is a container itself, and the parser stops at 127.
+const UNSIGNED_NESTING: usize = 126;
 
 /// Converts a stored PDU object to its federation wire representation.
 ///
@@ -59,7 +72,7 @@ pub fn into_outgoing_federation(
 	pdu_json
 }
 
-/// Checks the complete signed federation size of a locally built event.
+/// Checks the complete signed federation size of an event in its stored form.
 ///
 /// Legacy references need expansion. Modern events can be measured directly
 /// through a borrowed view that omits private unsigned data and derived IDs.
@@ -73,6 +86,100 @@ pub fn check_local_size(event: &CanonicalJsonObject, version: &RoomVersionId) ->
 	let (omit_event, omit_room) = omitted_ids(event, &rules);
 
 	check_size(&Outgoing { event, omit_event, omit_room })
+}
+
+/// Refuses a locally built event nested too deeply to send in a transaction.
+///
+/// Events received from other servers are never held to this, since the rest of
+/// the room has accepted them.
+pub fn check_local_nesting(event: &CanonicalJsonObject) -> Result {
+	if !nests_to_sign(event) {
+		return Err!(Request(BadJson(
+			"Event content is nested too deeply to send to other servers."
+		)));
+	}
+
+	Ok(())
+}
+
+/// Reports whether a transaction carrying this event can be signed.
+///
+/// Nesting is all that can stop it, an event being canonical JSON already.
+/// Unsigned data is ignored because it is never sent.
+#[must_use]
+pub fn nests_to_sign(event: &CanonicalJsonObject) -> bool {
+	event
+		.iter()
+		.filter(|(key, _)| *key != "unsigned")
+		.all(|(_, value)| nests_within(value, SIGNED_NESTING))
+}
+
+/// Returns the form of a row that is stored, which can be read back.
+///
+/// The server copies other events into a row's unsigned data, where each nests
+/// deeper than it did on its own. A container too deep to be parsed there is
+/// replaced with `null`, so the copy keeps its shallower fields. Content is left
+/// as it is, and a row that needs no cut is borrowed.
+#[must_use]
+pub fn storable(row: &CanonicalJsonObject) -> Cow<'_, CanonicalJsonObject> {
+	let Some(unsigned) = row
+		.get("unsigned")
+		.filter(|unsigned| !nests_as_unsigned(unsigned))
+	else {
+		return Cow::Borrowed(row);
+	};
+
+	let unsigned = ("unsigned".into(), cut_below(unsigned, UNSIGNED_NESTING));
+	let row = row
+		.iter()
+		.filter(|(key, _)| key.as_str().ne("unsigned"))
+		.map(|(key, value)| (key.clone(), value.clone()))
+		.chain([unsigned])
+		.collect();
+
+	Cow::Owned(row)
+}
+
+/// Reports whether an event carrying this unsigned data can be parsed.
+///
+/// The event is a container around it, which takes one of the parser's levels.
+pub(crate) fn nests_as_unsigned(unsigned: &CanonicalJsonValue) -> bool {
+	nests_within(unsigned, UNSIGNED_NESTING)
+}
+
+fn cut_below(value: &CanonicalJsonValue, levels: usize) -> CanonicalJsonValue {
+	let below = levels.saturating_sub(1);
+
+	match value {
+		| CanonicalJsonValue::Array(_) | CanonicalJsonValue::Object(_) if levels == 0 =>
+			CanonicalJsonValue::Null,
+		| CanonicalJsonValue::Array(values) => values
+			.iter()
+			.map(|value| cut_below(value, below))
+			.collect::<Vec<_>>()
+			.into(),
+		| CanonicalJsonValue::Object(values) => values
+			.iter()
+			.map(|(key, value)| (key.clone(), cut_below(value, below)))
+			.collect::<CanonicalJsonObject>()
+			.into(),
+		| value => value.clone(),
+	}
+}
+
+fn nests_within(value: &CanonicalJsonValue, levels: usize) -> bool {
+	let below = levels.saturating_sub(1);
+
+	match value {
+		| CanonicalJsonValue::Array(_) | CanonicalJsonValue::Object(_) if levels == 0 => false,
+		| CanonicalJsonValue::Array(values) => values
+			.iter()
+			.all(|value| nests_within(value, below)),
+		| CanonicalJsonValue::Object(values) => values
+			.values()
+			.all(|value| nests_within(value, below)),
+		| _ => true,
+	}
 }
 
 fn omitted_ids(event: &CanonicalJsonObject, rules: &RoomVersionRules) -> (bool, bool) {

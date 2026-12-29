@@ -28,13 +28,14 @@ use axum::{
 	Router,
 	extract::State,
 	http::{Uri, header::CONTENT_TYPE},
-	response::IntoResponse,
+	response::{IntoResponse, Response},
 	routing::any,
 };
 use tokio::{runtime::Handle, sync::oneshot::channel};
 use tuwunel_core::{
 	Err, Error, Result, err,
 	ruma::{Mxc, OwnedUserId, ServerName, UserId},
+	utils::BoolExt,
 };
 use tuwunel_service::{
 	Services,
@@ -42,17 +43,26 @@ use tuwunel_service::{
 };
 
 use self::{
+	config::amend,
 	finish_stub::finish,
 	maintain::maintain,
+	refusals::{RESPONSE_LIMIT, answer as refusal, exercise as exercise_refusals},
 	stub::{Stub, serve, server_name},
+	thumbnails::{EXTRACTOR, answer as thumbnail, exercise as exercise_thumbnails},
 };
 
+#[path = "fixture/config.rs"]
+mod config;
 #[path = "fixture/finish_stub.rs"]
 mod finish_stub;
 #[path = "fixture/maintain.rs"]
 mod maintain;
+#[path = "media_peer/refusals.rs"]
+mod refusals;
 #[path = "fixture/stub.rs"]
 mod stub;
+#[path = "media_peer/thumbnails.rs"]
+mod thumbnails;
 
 /// A one-by-one GIF carrying two frames.
 ///
@@ -165,9 +175,14 @@ fn a_peers_mislabelled_thumbnail_is_cached_under_its_container() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let peer = server_name(&listener)?;
 
-	let options = stub::OPTIONS
-		.into_iter()
-		.chain(["federation.loopback=true", "logging.filter=\"error\""]);
+	let limit = format!("network.http.max_response_size={RESPONSE_LIMIT}");
+	let options = stub::OPTIONS.into_iter().chain([
+		"federation.loopback=true",
+		"logging.filter=\"error\"",
+		"media.request_legacy=true",
+		EXTRACTOR,
+		&limit,
+	]);
 
 	maintain("media-peer-relabel", options, async |services| {
 		let stub = serve_peer(services, listener, &peer).await?;
@@ -235,31 +250,41 @@ async fn serve_peer(
 /// writes, so a body assembled any other way would fail to parse before
 /// reaching anything this covers. This is the half that counts its requests,
 /// since the authenticated endpoints are the ones a repeat would return to.
-async fn authenticated(uri: Uri, State(address): State<Arc<str>>) -> impl IntoResponse {
+async fn authenticated(uri: Uri, State(address): State<Arc<str>>) -> Response {
 	record(&uri);
 
-	let body = match uri.path().contains(LOCATION_MEDIA_ID) {
-		| true => redirect_body(&address),
-		| false => picture_body(),
-	};
+	let path = uri.path();
 
-	([(CONTENT_TYPE, format!("multipart/mixed; boundary={BOUNDARY}"))], body)
+	refusal(path)
+		.or_else(|| thumbnail(path))
+		.unwrap_or_else(|| match path.contains(LOCATION_MEDIA_ID) {
+			| true => enveloped(redirect_body(&address)),
+			| false => multipart(DECLARED, GIF),
+		})
 }
 
-/// The envelope carrying the picture itself.
+fn multipart(content_type: &str, content: &[u8]) -> Response {
+	enveloped(file_body(content_type, content))
+}
+
+fn enveloped(body: Vec<u8>) -> Response {
+	([(CONTENT_TYPE, format!("multipart/mixed; boundary={BOUNDARY}"))], body).into_response()
+}
+
+/// The envelope carrying the file itself.
 ///
 /// The parts and their separators are the shape the client half of the API
 /// writes, so a body assembled any other way would fail to parse before
 /// reaching anything this covers.
-fn picture_body() -> Vec<u8> {
+fn file_body(content_type: &str, content: &[u8]) -> Vec<u8> {
 	let head = format!(
 		"\r\n--{BOUNDARY}\r\ncontent-type: \
-		 application/json\r\n\r\n{{}}\r\n--{BOUNDARY}\r\ncontent-type: {DECLARED}\r\n\r\n"
+		 application/json\r\n\r\n{{}}\r\n--{BOUNDARY}\r\ncontent-type: {content_type}\r\n\r\n"
 	);
 
 	[
 		head.as_bytes(),
-		GIF,
+		content,
 		b"\r\n--".as_slice(),
 		BOUNDARY.as_bytes(),
 		b"--".as_slice(),
@@ -286,10 +311,11 @@ fn redirect_body(address: &str) -> Vec<u8> {
 ///
 /// The unauthenticated endpoint predates the multipart envelope, so the
 /// picture is the whole body and the type it is declared under is a header.
-async fn legacy(uri: Uri) -> impl IntoResponse {
+/// Media the peer refuses to thumbnail it refuses here too.
+async fn legacy(uri: Uri) -> Response {
 	record(&uri);
 
-	([(CONTENT_TYPE, DECLARED)], GIF)
+	thumbnail(uri.path()).unwrap_or_else(|| ([(CONTENT_TYPE, DECLARED)], GIF).into_response())
 }
 
 /// Records what the peer was asked for, whichever endpoint answered it.
@@ -325,7 +351,9 @@ async fn exercises(services: &Services, peer: &ServerName) -> Result {
 	exercise_oversized(services, peer).await?;
 	exercise_withheld(services, peer).await?;
 	exercise_location(services, peer).await?;
-	exercise_bucket(services, peer).await
+	exercise_bucket(services, peer).await?;
+	exercise_refusals(services, peer).await?;
+	exercise_thumbnails(services, peer).await
 }
 
 async fn exercise_authenticated(services: &Services, peer: &ServerName) -> Result {
@@ -372,11 +400,9 @@ async fn exercise_authenticated(services: &Services, peer: &ServerName) -> Resul
 ///
 /// The tallies are process-wide and every exercise adds to them, so a count
 /// means nothing except against a baseline its own caller took first.
-fn asked(before: usize) -> usize {
-	ANSWERED
-		.load(Ordering::Relaxed)
-		.saturating_sub(before)
-}
+fn asked(before: usize) -> usize { answered().saturating_sub(before) }
+
+fn answered() -> usize { ANSWERED.load(Ordering::Relaxed) }
 
 /// Fetches twice, answering what the first fetch returned.
 ///
@@ -438,9 +464,9 @@ async fn exercise_legacy(services: &Services, peer: &ServerName) -> Result {
 		.fetch_remote_thumbnail_legacy(&mxc, TIMEOUT, &dim, Animate::Allowed)
 		.await?;
 
-	// the 96x96 rung crops where the request asked to scale, and the row key
-	// holds no method, so what shape the peer returns has to be ours to choose
-	asked_with(96, 96, "crop")?;
+	// 96x96 is the size of a stored crop, so a scaled request of that size has a
+	// bucket of its own
+	asked_with(128, 96, "scale")?;
 
 	let stored = services
 		.media
@@ -493,18 +519,34 @@ async fn exercise_legacy_bucket(services: &Services, peer: &ServerName) -> Resul
 /// bucket from filing under it while still asking at the size a client named.
 /// The method is asserted beside the size because the row key holds neither.
 fn asked_with(width: u32, height: u32, method: &str) -> Result {
-	let Ok(asked) = ASKED_QUERY.lock() else {
-		return Err!("the query the peer was asked with is poisoned");
-	};
-
+	let asked = last_query()?;
 	let named =
 		[format!("width={width}"), format!("height={height}"), format!("method={method}")]
 			.iter()
 			.all(|term| asked.contains(term));
 
-	named.then_some(()).ok_or_else(|| {
-		err!("the peer was asked with {:?}, expected {method} {width}x{height}", *asked)
+	BoolExt::ok_or_else(named, || {
+		err!("the peer was asked with {asked:?}, expected {method} {width}x{height}")
 	})
+}
+
+/// Fails if the peer's last request named a wait of its own.
+///
+/// The longest wait this server allows is the default, which a request leaves
+/// out.
+fn not_asked_to_wait() -> Result {
+	let asked = last_query()?;
+
+	BoolExt::ok_or_else(!asked.contains("timeout_ms"), || {
+		err!("the peer was asked with {asked:?}, expected no wait")
+	})
+}
+
+fn last_query() -> Result<String> {
+	ASKED_QUERY
+		.lock()
+		.map(|asked| asked.clone())
+		.map_err(|_| err!("the query the peer was asked with is poisoned"))
 }
 
 /// The legacy endpoint for a request that forbids animation, which is most.

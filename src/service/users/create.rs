@@ -1,7 +1,7 @@
-use ruma::UserId;
+use ruma::{ID_MAX_BYTES, UserId};
 use tuwunel_core::{Err, Result, implement, utils::result::NotFound};
 
-use super::PASSWORD_DISABLED;
+use super::{PASSWORD_DISABLED, refuse_sentinel};
 
 /// Creates a new account on this homeserver.
 ///
@@ -76,7 +76,10 @@ async fn account_exists(&self, user_id: &UserId) -> Result<bool> {
 /// Writes a new account's origin and password.
 ///
 /// The caller holds the user's password lock and found no account under it. A
-/// name once joined to the admin room is still refused.
+/// name once joined to the admin room is still refused, and so is the sentinel
+/// as the password of a password-origin account. A user ID over the length
+/// limit is refused with `M_INVALID_USERNAME` unless the account has no
+/// password, as remote users and an appservice's sender have none.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip(self, password))]
 async fn create_locked(
@@ -89,9 +92,17 @@ async fn create_locked(
 
 	let origin = origin.unwrap_or("password");
 
+	if origin == "password" {
+		refuse_sentinel(password)?;
+	}
+
 	if password.is_none() {
 		self.create_disabled(user_id, origin);
 		return Ok(());
+	}
+
+	if user_id.as_bytes().len() > ID_MAX_BYTES {
+		return Err!(Request(InvalidUsername("User ID is longer than {ID_MAX_BYTES} bytes.")));
 	}
 
 	self.db.userid_origin.insert(user_id, origin);

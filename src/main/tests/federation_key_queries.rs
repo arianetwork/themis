@@ -10,6 +10,7 @@ use tuwunel_core::{
 		UserId,
 		api::{
 			OutgoingRequest,
+			client::device::Device,
 			federation::{
 				authentication::ServerSignatures,
 				device::get_devices::v1::Request as DevicesRequest,
@@ -34,6 +35,7 @@ use tuwunel_service::{
 use self::{
 	client::{Client, register},
 	config::amend,
+	cross_signing::signing_keys,
 	federation::send_as,
 	fixture::boot,
 	origin::{Origin, origin},
@@ -48,6 +50,8 @@ use self::{
 mod client;
 #[path = "fixture/config.rs"]
 mod config;
+#[path = "fixture/cross_signing.rs"]
+mod cross_signing;
 #[expect(dead_code)] // Only `send_as` is used here.
 mod federation;
 mod fixture;
@@ -115,7 +119,14 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	let alice = register(services, "alice", ALICE_TOKEN).await?;
 	let device = upload_keys(services, base, &alice).await?;
 	let stranger = peer(services, base).await?;
+
+	stranger
+		.names_only_what_is_shared(&alice, &device)
+		.await?;
+
 	let open = stranger.answers(&alice, &device).await?;
+	let nobody = user_id!("@nobody:localhost");
+	let open_unknown = stranger.answers(nobody, &device).await?;
 
 	amend(services, |config| with_limit(config, true))?;
 
@@ -133,7 +144,11 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		departed,
 	} = observations?;
 
-	let nobody = user_id!("@nobody:localhost");
+	assert_eq!(
+		open_unknown.keys["device_keys"],
+		json!({nobody.as_str(): {}}),
+		"another server's answer leaves an unknown user out"
+	);
 
 	assert_answered(&open, &alice, &device, "an unshared server with the option off");
 	assert_eq!(withheld, unknown(&alice), "an unshared server learned of an existing user");
@@ -279,25 +294,15 @@ async fn upload_keys(services: &Services, base: &str, alice: &UserId) -> Result<
 			format!("ed25519:{device}"): encoded(0),
 		},
 		"signatures": {},
+		"unsigned": {"device_display_name": "Uploaded", "kept": true},
 	});
 
 	let upload = json!({"device_keys": device_keys, "one_time_keys": one_time_keys});
 
 	client.post("keys/upload", &upload).await?;
 
-	let cross_signing = |usage: &str, seed: u8| {
-		let key = encoded(seed);
-
-		json!({"user_id": alice, "usage": [usage], "keys": {format!("ed25519:{key}"): key}})
-	};
-
-	let signing = json!({
-		"master_key": cross_signing("master", 100),
-		"self_signing_key": cross_signing("self_signing", 101),
-	});
-
 	client
-		.post("keys/device_signing/upload", &signing)
+		.post("keys/device_signing/upload", &signing_keys(alice)?)
 		.await?;
 
 	Ok(device)
@@ -313,6 +318,60 @@ async fn peer<'a>(services: &'a Services, base: &'a str) -> Result<Peer<'a>> {
 #[implement(Peer, params = "<'_>")]
 fn user(&self, localpart: &str) -> Result<OwnedUserId> {
 	Ok(UserId::parse_with_server_name(localpart, &self.name)?)
+}
+
+/// A device's name goes out only if it has one and names are shared.
+///
+/// Both endpoints otherwise leave the field out, and never put the device's ID
+/// or a name the client uploaded with its keys in its place. The rest of what
+/// it uploaded there stays.
+#[implement(Peer, params = "<'_>")]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn names_only_what_is_shared(&self, user_id: &UserId, device: &DeviceId) -> Result {
+	let mut answers = Vec::new();
+	let cases = [(false, Some("Phone")), (true, Some("Phone")), (true, None), (false, None)];
+
+	for (shared, name) in cases {
+		amend(self.services, |config| with_names(config, shared))?;
+
+		let rename = |mut metadata: Device| {
+			metadata.display_name = name.map(Into::into);
+			(metadata, false)
+		};
+
+		self.services
+			.users
+			.update_device_metadata(user_id, device, rename)
+			.await?;
+
+		let devices = self
+			.send(DevicesRequest::new(user_id.to_owned()))
+			.await?;
+
+		let keys = self
+			.send(KeysRequest::new([(user_id.to_owned(), Vec::new())].into()))
+			.await?;
+
+		let keys = &keys["device_keys"][user_id.as_str()][device.as_str()];
+		let named = |device: &Value| device.get("device_display_name").cloned();
+		let listed = &devices["devices"][0];
+		let [queried, uploaded] = [&keys["unsigned"], &listed["keys"]["unsigned"]];
+		let answer = [listed, queried, uploaded].map(named);
+		let expected = name.filter(|_| shared).map(Value::from);
+
+		assert!(keys.is_object(), "the device is missing: {keys}");
+		assert_eq!([&queried["kept"], &uploaded["kept"]], [true, true]);
+		answers.push(((shared, name), answer, [expected.clone(), expected, None]));
+	}
+
+	assert!(
+		answers
+			.iter()
+			.all(|(_, answer, expected)| answer == expected),
+		"{answers:#?}"
+	);
+
+	Ok(())
 }
 
 /// Asks this server about a user through the three endpoints, as the peer.
@@ -449,6 +508,11 @@ fn with_limit(mut config: Config, on: bool) -> Config {
 		.encryption
 		.limit_inbound_federation_key_queries_to_shared_rooms = on;
 
+	config
+}
+
+fn with_names(mut config: Config, on: bool) -> Config {
+	config.profile.allow_device_name_federation = on;
 	config
 }
 

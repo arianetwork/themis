@@ -12,35 +12,33 @@ use std::{
 	time::Instant,
 };
 
+use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64encode};
 use futures::{Stream, StreamExt, TryStreamExt};
-use http::StatusCode;
 use reqwest::{
 	Method,
 	header::{ACCEPT, CONTENT_TYPE},
 };
-use ruma::{
-	OwnedUserId, UserId,
-	api::error::{ErrorKind, LimitExceededErrorData},
-};
+use ruma::{OwnedUserId, UserId};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tuwunel_core::{
 	Err, Error, Result, err, implement,
 	smallstr::SmallString,
 	utils::{
+		BoolExt,
 		hash::sha256,
 		result::{LogErr, NotFound},
 		stream::{ReadyExt, TryReadyExt},
 		string::truncate_deterministic,
-		time::now,
+		time::{now, until_token},
 	},
 	warn,
 };
 use url::Url;
 
 use self::{
-	id_token::{Expected, check_claims},
+	id_token::{Expected, Issuer, check_claims},
 	providers::{Providers, configured_issuer},
 	sessions::Sessions,
 };
@@ -71,6 +69,7 @@ pub struct Service {
 	device_ratelimiter: Ratelimiter,
 }
 
+#[async_trait]
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
 		let providers = Arc::new(Providers::build(args));
@@ -86,6 +85,8 @@ impl crate::Service for Service {
 			device_ratelimiter: Mutex::new(HashMap::new()),
 		}))
 	}
+
+	async fn clear_cache(&self) { self.providers.clear().await; }
 
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
@@ -231,11 +232,9 @@ fn check_bucket_at(
 		.min(burst);
 
 	if new_tokens < 1.0 {
-		return Err(Error::Request(
-			ErrorKind::LimitExceeded(LimitExceededErrorData { retry_after: None }),
-			"Too many OIDC requests.".into(),
-			StatusCode::TOO_MANY_REQUESTS,
-		));
+		let wait = until_token(rate, new_tokens);
+
+		return Err(Error::limit_exceeded(wait, "Too many OIDC requests."));
 	}
 
 	*last_time = now;
@@ -400,10 +399,19 @@ pub async fn request_token(
 		.clone()
 		.ok_or_else(|| err!(Config("token_url", "Missing token URL in config")))?;
 
+	let issuer = provider
+		.check_id_token
+		.then_async(|| self.providers.published_issuer(provider))
+		.await
+		.transpose()?
+		.flatten();
+
 	self.request((Some(provider), Some(session)), Method::POST, url, Some(query))
 		.await
 		.and_then(|value| serde_json::from_value(value).map_err(Into::into))
-		.and_then(|response| check_id_token(provider, session, &response).map(|()| response))
+		.and_then(|response| {
+			check_id_token((provider, issuer.as_deref()), session, &response).map(|()| response)
+		})
 		.log_err()
 }
 
@@ -411,8 +419,14 @@ pub async fn request_token(
 /// this sign-in.
 ///
 /// A response without an ID token passes, as does any response from a provider
-/// with `check_id_token` turned off.
-fn check_id_token(provider: &Provider, session: &Session, response: &TokenResponse) -> Result {
+/// with `check_id_token` turned off. The token has to name the issuer the
+/// provider's discovery document publishes, or the configured one when discovery
+/// is turned off.
+fn check_id_token(
+	(provider, published): (&Provider, Option<&str>),
+	session: &Session,
+	response: &TokenResponse,
+) -> Result {
 	let Some(id_token) = response
 		.id_token
 		.as_deref()
@@ -421,8 +435,14 @@ fn check_id_token(provider: &Provider, session: &Session, response: &TokenRespon
 		return Ok(());
 	};
 
+	let issuer = if provider.discovery {
+		published.map(Issuer::Published)
+	} else {
+		configured_issuer(provider).map(Issuer::Configured)
+	};
+
 	let expected = Expected {
-		issuer: configured_issuer(provider),
+		issuer,
 		client_id: &provider.client_id,
 		nonce: session.query_nonce.as_deref(),
 		now: now(),

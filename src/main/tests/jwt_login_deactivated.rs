@@ -11,7 +11,12 @@ use futures::{StreamExt, TryStreamExt, future::join_all};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::sleep;
-use tuwunel_core::{Err, Result, err, itertools::Itertools, ruma::UserId, utils::IterStream};
+use tuwunel_core::{
+	Err, Result, err,
+	itertools::Itertools,
+	ruma::{OwnedUserId, UserId},
+	utils::{IterStream, time::now_secs},
+};
 use tuwunel_service::{
 	Services,
 	users::{LoginTokenPurpose, PASSWORD_SENTINEL},
@@ -20,7 +25,7 @@ use tuwunel_service::{
 use self::{
 	appservice::{Bridge, register_appservice},
 	fixture::boot,
-	jwt::mint,
+	jwt::{mint, sign},
 	login::{expect_error, expect_signed_in, login, password_body, password_login, post, send},
 };
 
@@ -36,6 +41,7 @@ mod jwt;
 mod login;
 
 const JWT_SECRET: &str = "jwt-login-deactivated-test-secret";
+const JWT_SECRET_BASE64: &str = "and0LWxvZ2luLWRlYWN0aXZhdGVkLXRlc3Qtc2VjcmV0";
 const PASSWORD: &str = "test-password";
 const WRONG_PASSWORD: &str = "not-the-test-password";
 const DEACTIVATED: &str = "M_USER_DEACTIVATED";
@@ -83,9 +89,15 @@ struct Grant {
 /// and authenticated password re-entry usable, without trusting forged headers.
 /// A loopback peer has no address budget, while a non-loopback address shares
 /// one budget across accounts and leaves password re-entry its own.
+///
+/// A key given in base64 is accepted under both names of its format.
+///
+/// With `nbf` validation on, a token issued more than a minute ahead is refused.
+/// Tokens for another server's users are always refused.
 #[test]
 fn login_enforces_account_state_password_limits_and_jwt_expiry() -> Result {
 	let jwt_key = format!("jwt.key=\"{JWT_SECRET}\"");
+	let base64_key = format!("jwt.key=\"{JWT_SECRET_BASE64}\"");
 	let common = [
 		"logging.global_default=false",
 		"jwt.enable=true",
@@ -105,8 +117,170 @@ fn login_enforces_account_state_password_limits_and_jwt_expiry() -> Result {
 	// Expiry floors to whole seconds, so this lifetime leaves a slow runner a margin.
 	let expiry = ["jwt.expire_access_token=true", "authentication.access_token_ttl=5"];
 
+	for format in ["B64HMAC", "HMACB64"] {
+		let name = format!("jwt-login-{format}");
+		let key_format = format!("jwt.format=\"{format}\"");
+		let options = common
+			.into_iter()
+			.chain([base64_key.as_str(), &key_format]);
+
+		boot(&name, options, async |services, base| {
+			exercise_base64_key(services, base, format).await
+		})?;
+	}
+
+	for checked in [true, false] {
+		let name = format!("jwt-login-claims-{checked}");
+		let validate = format!("jwt.validate_nbf={checked}");
+		let options = common
+			.into_iter()
+			.chain(["jwt.register_user=true", &validate]);
+
+		boot(&name, options, async |services, base| {
+			judges_the_issue_time(services, base, checked).await?;
+			refuses_foreign_subjects(services, base).await
+		})?;
+	}
+
 	boot("jwt-login-limits", common.into_iter().chain(limits), exercise)?;
 	boot("jwt-login-expiry", common.into_iter().chain(expiry), exercise_expiry)
+}
+
+/// A base64 key verifies a token signed with the decoded one.
+///
+/// `B64HMAC` is the documented name for the format, and `HMACB64` an older one.
+/// The account has no push rules until this login stores the defaults.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn exercise_base64_key(services: &Services, base: &str, format: &str) -> Result {
+	let user_id = create_account(services, "keyformat").await?;
+
+	if has_push_rules(services, &user_id).await {
+		return Err!("the account has push rules before its login");
+	}
+
+	let (status, body) = jwt_login(services, base, &user_id).await?;
+
+	expect_signed_in(format, status, &body)?;
+
+	if !has_push_rules(services, &user_id).await {
+		return Err!("the login gave the account no push rules");
+	}
+
+	Ok(())
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn has_push_rules(services: &Services, user_id: &UserId) -> bool {
+	services
+		.account_data
+		.get_raw(None, user_id, "m.push_rules")
+		.await
+		.is_ok()
+}
+
+/// A token issued more than a minute ahead, or whose issue time is malformed, is
+/// refused unless the check on the start of its validity is off.
+///
+/// The minute is for clocks that disagree. A token may leave the issue time out
+/// or give it as null.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn judges_the_issue_time(services: &Services, base: &str, checked: bool) -> Result {
+	let now = now_secs();
+	let ahead = |secs| json!(now.saturating_add(secs));
+	let fraction: Value = serde_json::from_str(&format!("{now}.5"))?;
+
+	for issued in [None, Some(Value::Null), Some(ahead(0)), Some(ahead(30)), Some(fraction)] {
+		let (status, body) = login_issued(services, base, issued.as_ref()).await?;
+
+		expect_signed_in(format_args!("iat {issued:?}"), status, &body)?;
+	}
+
+	for issued in [ahead(3600), json!(now.to_string()), json!([now])] {
+		let (status, body) = login_issued(services, base, Some(&issued)).await?;
+		let context = format_args!("iat {issued} with the check on: {checked}");
+
+		if checked {
+			expect_error(context, status, &body, StatusCode::FORBIDDEN, "M_FORBIDDEN")?;
+		} else {
+			expect_signed_in(context, status, &body)?;
+		}
+	}
+
+	Ok(())
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn login_issued(
+	services: &Services,
+	base: &str,
+	issued: Option<&Value>,
+) -> Result<(StatusCode, Value)> {
+	let claims = [("sub", json!("issued")), ("iat", json!(issued))]
+		.into_iter()
+		.filter(|(name, _)| *name != "iat" || issued.is_some());
+
+	login_claiming(services, base, &claims.collect()).await
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn login_claiming(
+	services: &Services,
+	base: &str,
+	claims: &Value,
+) -> Result<(StatusCode, Value)> {
+	let token = sign(JWT_SECRET, claims)?;
+
+	login(services, base, &json!({"type": "org.matrix.login.jwt", "token": token})).await
+}
+
+/// A subject may spell out a user of this server, never one of another.
+///
+/// A subject too long for a user ID is refused as well, and neither refusal
+/// leaves an account behind.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn refuses_foreign_subjects(services: &Services, base: &str) -> Result {
+	let server_name = services.globals.server_name();
+	let local = json!({"sub": format!("@spelled:{server_name}")});
+	let (status, body) = login_claiming(services, base, &local).await?;
+
+	expect_signed_in("a subject spelling a user of this server", status, &body)?;
+
+	let spelled = UserId::parse_with_server_name("spelled", server_name)?;
+
+	if !has_push_rules(services, &spelled).await {
+		return Err!("the login made an account without push rules");
+	}
+
+	let foreign = UserId::parse("@spelled:elsewhere.example")?;
+	let long = UserId::parse_with_server_name("x".repeat(255), server_name)?;
+
+	for (user_id, status, errcode) in [
+		(&foreign, StatusCode::FORBIDDEN, "M_FORBIDDEN"),
+		(&long, StatusCode::BAD_REQUEST, "M_INVALID_USERNAME"),
+	] {
+		let claims = json!({"sub": user_id});
+		let (found, body) = login_claiming(services, base, &claims).await?;
+
+		expect_error(user_id, found, &body, status, errcode)?;
+
+		if services.users.exists(user_id).await {
+			return Err!("the refused sign-in made an account for {user_id}");
+		}
+	}
+
+	Ok(())
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn create_account(services: &Services, localpart: &str) -> Result<OwnedUserId> {
+	let user_id = UserId::parse_with_server_name(localpart, services.globals.server_name())?;
+
+	services
+		.users
+		.create(&user_id, Some(PASSWORD), None)
+		.await?;
+
+	Ok(user_id)
 }
 
 async fn exercise(services: &Services, base: &str) -> Result {
@@ -342,12 +516,7 @@ fn answer(status: StatusCode, errcode: &str, message: &str) -> Answer {
 ///
 /// Removing the origin row leaves the account as an older database holds it.
 async fn legacy_account_signs_in(services: &Services, base: &str) -> Result {
-	let legacy = UserId::parse_with_server_name("legacy", services.globals.server_name())?;
-
-	services
-		.users
-		.create(&legacy, Some(PASSWORD), None)
-		.await?;
+	let legacy = create_account(services, "legacy").await?;
 
 	services.db["userid_origin"].remove(&legacy);
 
@@ -436,12 +605,7 @@ async fn loopback_peer_has_no_address_budget(
 	user_id: &UserId,
 ) -> Result {
 	let server_name = services.globals.server_name();
-	let untouched = UserId::parse_with_server_name("address-victim", server_name)?;
-
-	services
-		.users
-		.create(&untouched, Some(PASSWORD), None)
-		.await?;
+	let untouched = create_account(services, "address-victim").await?;
 
 	for attempt in 0..=address_burst(services) {
 		let unknown = UserId::parse_with_server_name(format!("spray-{attempt}"), server_name)?;
@@ -521,16 +685,10 @@ async fn correct_password_inside_the_burst(
 /// lasting or refreshing login leaves working, and an expired token can still
 /// log out.
 async fn exercise_expiry(services: &Services, base: &str) -> Result {
-	let server_name = services.globals.server_name();
-	let user_id = UserId::parse_with_server_name("expiring", server_name)?;
+	let user_id = create_account(services, "expiring").await?;
 	let lifetime = Some(lifetime_ms(services));
 	let expiring = Grant { lifetime, refreshable: false };
 	let refreshable = Grant { lifetime, refreshable: true };
-
-	services
-		.users
-		.create(&user_id, Some(PASSWORD), None)
-		.await?;
 
 	let password_auth = password_body(&user_id, PASSWORD);
 	let password_session = expect_login(services, base, &password_auth, LASTING).await?;
@@ -539,9 +697,10 @@ async fn exercise_expiry(services: &Services, base: &str) -> Result {
 	let first_session = expect_login(services, base, &refreshing_auth, refreshable).await?;
 
 	expect_login(services, base, &device_auth, LASTING).await?;
+	expect_retired(services, base, &first_session).await?;
 
-	let spent_session = expect_refresh(services, base, &first_session).await?;
-	let current_session = expect_login(services, base, &refreshing_auth, refreshable).await?;
+	let spent_session = expect_login(services, base, &refreshing_auth, refreshable).await?;
+	let current_session = expect_refresh(services, base, &spent_session).await?;
 
 	// Inside the reuse grace window a spent token still exchanges until retired.
 	expect_refresh(services, base, &spent_session).await?;
@@ -609,7 +768,13 @@ async fn expect_refresh(services: &Services, base: &str, session: &Value) -> Res
 async fn expect_retired(services: &Services, base: &str, session: &Value) -> Result {
 	let (status, body) = refresh(services, base, session).await?;
 
-	expect_error("a retired refresh token", status, &body, StatusCode::FORBIDDEN, "M_FORBIDDEN")
+	expect_error(
+		"a retired refresh token",
+		status,
+		&body,
+		StatusCode::UNAUTHORIZED,
+		"M_UNKNOWN_TOKEN",
+	)
 }
 
 async fn refresh(

@@ -1,28 +1,46 @@
-use std::{any::TypeId, fmt::Debug, net::IpAddr, ops::Deref};
+use std::{
+	any::TypeId,
+	fmt::{Debug, Display},
+	net::IpAddr,
+	ops::Deref,
+};
 
 use axum::{body::Body, extract::FromRequest};
 use axum_extra::extract::cookie::CookieJar;
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Method, Request as HttpRequest};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName,
-	OwnedUserId, ServerName, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, DeviceId, ID_MAX_BYTES, OwnedDeviceId,
+	OwnedServerName, OwnedUserId, ServerName, UserId,
 	api::{
 		IncomingRequest, IncomingRequestExt,
 		client::{
 			appservice::fed_proxy::unstable::Request as FedProxyRequest,
+			delayed_events::send_delayed_event::v3::Request as SendDelayedEventRequest,
 			media::{
 				create_content::v3::Request as UploadRequest,
 				create_content_async::v3::Request as AsyncUploadRequest,
 			},
-			membership::is_joined::unstable::Request as IsJoinedRequest,
+			membership::{
+				get_mutual_rooms::{
+					msc2666::Request as UnstableMutualRoomsRequest,
+					v1::Request as MutualRoomsRequest,
+				},
+				is_joined::unstable::Request as IsJoinedRequest,
+			},
+			profile::set_profile_field::v3::Request as SetProfileFieldRequest,
+			push::set_pusher::v3::Request as SetPusherRequest,
+			receipt::create_receipt::v3::Request as CreateReceiptRequest,
 		},
 		error::{DeserializationError, FromHttpRequestError},
+		federation::transactions::send_transaction_message::v1::Request as TransactionRequest,
+		path_builder::PathBuilder,
 	},
 };
+use serde::Serialize;
 use serde_json::{Value as JsonValue, from_slice};
 use tuwunel_core::{
-	Err, Error, Result, err, implement, smallvec::SmallVec, utils::string::EMPTY,
+	Err, Error, Result, debug_warn, err, implement, smallvec::SmallVec, utils::string::EMPTY,
 };
 use tuwunel_matrix::Requester;
 use tuwunel_service::{Services, appservice::RegistrationInfo};
@@ -38,10 +56,11 @@ type PathArgs<'a> = SmallVec<[&'a str; 8]>;
 
 /// Extracts a typed Ruma request and its authentication context.
 ///
-/// Administrator-only routes defer JSON errors until authorization succeeds.
-/// Ordinary routes reject malformed JSON before authentication. A route that is
-/// not `BOXED` keeps its request future unboxed when debug assertions are
-/// disabled.
+/// Administrator-only routes defer JSON errors until authorization succeeds, and
+/// appservice-only routes until the token is accepted, so a refused credential
+/// is reported ahead of a malformed body. Ordinary routes reject malformed JSON
+/// before authentication. A route that is not `BOXED` keeps its request future
+/// unboxed when debug assertions are disabled.
 #[derive(Debug)]
 pub struct Args<T, const ADMIN: bool = false, const BOXED: bool = true> {
 	/// Request struct body
@@ -71,7 +90,8 @@ pub struct Args<T, const ADMIN: bool = false, const BOXED: bool = true> {
 
 /// Requires administrator authorization before returning request body errors.
 ///
-/// Routes opt in through this alias; the default extractor retains its ordering.
+/// Routes opt in through this alias; the default extractor defers those errors
+/// only on appservice-only routes.
 pub type ArgsAdmin<T> = Args<T, true>;
 
 /// Keeps a high-rate route's request future unboxed when debug assertions are off.
@@ -166,7 +186,7 @@ where
 		let route = TypeId::of::<T>();
 		let scheme = T::Authentication::SCHEME;
 		let request = request_from(services, request).await?;
-		let json_body = match ADMIN {
+		let json_body = match ADMIN || scheme == Scheme::AppserviceToken {
 			| true => parse_json(&request, route, scheme),
 			| false => Ok(parse_json(&request, route, scheme)?),
 		};
@@ -215,9 +235,14 @@ pub(super) fn record_auth_context(span: &tracing::Span, auth: &Auth) {
 /// Parses canonical JSON while retaining ordinary JSON for typed deserialization.
 ///
 /// A raw-body route's bytes are never parsed and pass through unchanged. Empty
-/// POST and DELETE bodies on other routes become objects for UIA.
+/// POST and DELETE bodies on other routes become objects for UIA. An unsigned
+/// PUT must carry a body: its request type would read an absent one as an empty
+/// object, which can clear what is stored.
+///
 /// A server-signed body must be canonical JSON because its signature covers only
 /// the canonical form; only a zero-byte body is authenticated without content.
+/// A transaction that is not canonical comes back absent: authentication parses
+/// each of its items alone and verifies the signature over the whole body.
 pub(super) fn parse_json(
 	request: &Request,
 	route: TypeId,
@@ -239,24 +264,35 @@ pub(super) fn parse_json(
 		return Ok(json_body);
 	}
 
+	let may_omit = matches!(request.parts.method, Method::POST | Method::DELETE);
 	let empty = match signed {
 		| true => request.body.is_empty(),
-		| false => request.body.iter().all(u8::is_ascii_whitespace),
+		| false => may_omit && request.body.iter().all(u8::is_ascii_whitespace),
 	};
 
+	if signed && !empty && is_transaction(route) {
+		return Ok(None);
+	}
+
 	if !empty {
-		from_slice::<JsonValue>(&request.body)
-			.map_err(|_| err!(Request(NotJson("Request body is not valid JSON."))))?;
+		require_json(&request.body)?;
 
 		if signed {
 			return Err!(Request(BadJson("Request body is not canonical JSON.")));
 		}
 	}
 
-	let empty_object = (empty && matches!(request.parts.method, Method::POST | Method::DELETE))
-		.then(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
+	let synthesize = empty && may_omit;
+	let empty_object = synthesize.then(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
 
 	Ok(empty_object)
+}
+
+/// Refuses a body that is not JSON, whether or not it is canonical.
+pub(super) fn require_json(body: &[u8]) -> Result {
+	from_slice(body)
+		.map(|_: JsonValue| ())
+		.map_err(|_| err!(Request(NotJson("Request body is not valid JSON."))))
 }
 
 /// Identifies the routes whose request body is an uploaded file, not JSON.
@@ -267,6 +303,8 @@ pub(super) fn parse_json(
 fn takes_raw_body(route: TypeId) -> bool {
 	route == TypeId::of::<UploadRequest>() || route == TypeId::of::<AsyncUploadRequest>()
 }
+
+fn is_transaction(route: TypeId) -> bool { route == TypeId::of::<TransactionRequest>() }
 
 /// Authenticates a request while retaining the headers consumed by extraction.
 ///
@@ -315,6 +353,17 @@ where
 
 	let rate_limit_ip = rate_limit_ip(&request.parts).map_err(|(_, message)| message);
 	let path: PathArgs<'_> = request.path.iter().map(AsRef::as_ref).collect();
+
+	if T::PATH_BUILDER
+		.all_paths()
+		.next()
+		.is_some_and(|template| has_over_long_room(template, &path))
+	{
+		return Err!(Request(InvalidParam(
+			"A room ID or alias is longer than {ID_MAX_BYTES} bytes."
+		)));
+	}
+
 	let http_request = HttpRequest::from_parts(request.parts, body.as_ref());
 	let body =
 		T::try_from_http_request(http_request, &path).map_err(|e| parse_error(route, &e))?;
@@ -329,6 +378,21 @@ where
 		json_body,
 		rate_limit_ip,
 	})
+}
+
+/// Whether a path holds a room ID or an alias over the length limit.
+///
+/// Ruma is built to take identifiers of any length. The parameter's name in
+/// the endpoint's path decides, since a file name or a tag may begin as a room
+/// ID does. User IDs are left out, since an older version may have made
+/// accounts with longer ones.
+fn has_over_long_room(template: &str, values: &[&str]) -> bool {
+	template
+		.split('/')
+		.filter(|segment| segment.starts_with('{'))
+		.zip(values)
+		.filter(|(name, _)| matches!(*name, "{room_id}" | "{room_alias}" | "{room_id_or_alias}"))
+		.any(|(_, value)| value.len() > ID_MAX_BYTES)
 }
 
 /// Restores omitted fields from a UIA session for the same request type.
@@ -375,8 +439,10 @@ fn restore_body(
 
 /// Serializes a canonical body directly into the HTTP byte buffer.
 ///
-/// Canonical JSON values are always serializable, including restored UIA bodies.
-pub(super) fn serialize_body(json_body: &CanonicalJsonValue) -> Bytes {
+/// Canonical JSON values are always serializable, including restored UIA bodies
+/// and a transaction whose bad items were dropped. The caller passes nothing
+/// else: a value that cannot be serialized panics.
+pub(super) fn serialize_body<T: Serialize>(json_body: &T) -> Bytes {
 	let mut buf = BytesMut::new().writer();
 
 	serde_json::to_writer(&mut buf, json_body).expect("value serialization can't fail");
@@ -386,36 +452,88 @@ pub(super) fn serialize_body(json_body: &CanonicalJsonValue) -> Bytes {
 
 /// Maps a request that failed to parse to its error.
 ///
-/// Malformed input answers `M_BAD_JSON`. On the routes whose MSC names
-/// parameter errors, an absent required field answers `M_MISSING_PARAM`
-/// instead, and any other unparsable value, path and query parameters
-/// included, answers `M_INVALID_PARAM`.
+/// A malformed path or query value answers `M_INVALID_PARAM`, and a missing
+/// query value `M_MISSING_PARAM`. A body answers `M_BAD_JSON`, except on the
+/// routes whose text names the two parameter codes for it.
 fn parse_error(route: TypeId, error: &FromHttpRequestError) -> Error {
+	let param = is_param_error(error);
+	let names_missing = if param {
+		!names_missing_invalid(route)
+	} else {
+		names_missing_param(route)
+	};
+
+	debug_warn!(%error, "A request did not parse");
+
 	match error {
-		| _ if !names_param_errors(route) => err!(Request(BadJson(debug_warn!("{error}")))),
-		| error if is_missing_field(error) => err!(Request(MissingParam(debug_warn!("{error}")))),
-		| _ => err!(Request(InvalidParam(debug_warn!("{error}")))),
+		| _ if names_missing && is_missing_field(error) => err!(Request(MissingParam("{error}"))),
+		| _ if param || names_param_errors(route) => err!(Request(InvalidParam("{error}"))),
+		| _ => err!(Request(BadJson("{error}"))),
 	}
 }
 
-/// Identifies the routes whose MSC names the errcodes for unparsable input.
+/// Reports whether a path or query value failed to parse.
 ///
-/// These are MSC4502's `is_joined` and MSC4512's `fed_proxy`.
-fn names_param_errors(route: TypeId) -> bool {
-	route == TypeId::of::<IsJoinedRequest>() || route == TypeId::of::<FedProxyRequest>()
-}
-
-/// Reports whether a body failed to parse on an absent required field.
-///
-/// serde_json does not expose the case structurally, so this reads the message
-/// serde's `de::Error::missing_field` writes. Only bodies are checked: neither
-/// route has a required query parameter, and a matched route has its path.
-fn is_missing_field(error: &FromHttpRequestError) -> bool {
+/// Ruma reads both through the query's deserializer, but for the ID of a push
+/// rule named by a room or user, which it parses afterwards.
+fn is_param_error(error: &FromHttpRequestError) -> bool {
 	matches!(
 		error,
-		FromHttpRequestError::Deserialization(DeserializationError::Json(error))
-			if error.is_data() && error.to_string().starts_with("missing field")
+		FromHttpRequestError::Deserialization(
+			DeserializationError::Query(_) | DeserializationError::Ident(_)
+		)
 	)
+}
+
+/// Identifies the routes that use one error code for missing and malformed
+/// query values.
+///
+/// The text of `mutual_rooms` lists both among the causes of its one 400, which
+/// it shows with `M_INVALID_PARAM`.
+fn names_missing_invalid(route: TypeId) -> bool {
+	route == TypeId::of::<MutualRoomsRequest>()
+		|| route == TypeId::of::<UnstableMutualRoomsRequest>()
+}
+
+/// Identifies the routes that name `M_MISSING_PARAM` for a key missing from the
+/// body.
+///
+/// A profile field stands apart from the rest, since the text keeps
+/// `M_BAD_JSON` for a value of the wrong type.
+fn names_missing_param(route: TypeId) -> bool {
+	names_param_errors(route) || route == TypeId::of::<SetProfileFieldRequest>()
+}
+
+/// Reports whether parsing failed on an absent required field.
+///
+/// Neither deserializer exposes the case structurally, so this reads the
+/// message serde's `de::Error::missing_field` writes. A matched route has its
+/// path, so the field is the body's or the query's.
+fn is_missing_field(error: &FromHttpRequestError) -> bool {
+	let FromHttpRequestError::Deserialization(error) = error else {
+		return false;
+	};
+
+	match error {
+		| DeserializationError::Json(error) if error.is_data() => reads_missing(error),
+		| DeserializationError::Query(error) => reads_missing(error),
+		| _ => false,
+	}
+}
+
+fn reads_missing<E: Display>(error: &E) -> bool { error.to_string().starts_with("missing field") }
+
+/// Identifies the routes that specify parameter error codes for malformed
+/// input, the request body included.
+///
+/// MSC4195's token routes stay out: Synapse reads their `M_INVALID_PARAM` as a
+/// refusal of the `url`.
+fn names_param_errors(route: TypeId) -> bool {
+	route == TypeId::of::<IsJoinedRequest>()
+		|| route == TypeId::of::<FedProxyRequest>()
+		|| route == TypeId::of::<SetPusherRequest>()
+		|| route == TypeId::of::<CreateReceiptRequest>()
+		|| route == TypeId::of::<SendDelayedEventRequest>()
 }
 
 #[cfg(test)]
@@ -426,10 +544,50 @@ mod tests {
 	use axum_extra::extract::cookie::CookieJar;
 	use bytes::Bytes;
 	use http::{Method, Request as HttpRequest, StatusCode};
-	use ruma::{CanonicalJsonValue, api::error::ErrorKind};
+	use ruma::{
+		CanonicalJsonValue,
+		api::{
+			IncomingRequestExt,
+			client::{
+				alias::{
+					create_alias::v3::Request as CreateAlias, get_alias::v3::Request as GetAlias,
+				},
+				config::get_room_account_data::v3::Request as GetRoomAccountData,
+				delayed_events::send_delayed_event::v3::Request as SendDelayedEvent,
+				directory::set_room_visibility::v3::Request as SetVisibility,
+				membership::{
+					get_mutual_rooms::{
+						msc2666::Request as UnstableMutualRooms, v1::Request as MutualRooms,
+					},
+					joined_members::v3::Request as JoinedMembers,
+				},
+				message::get_message_events::v3::Request as GetMessageEvents,
+				profile::set_profile_field::v3::Request as SetProfileField,
+				push::{
+					set_pusher::v3::Request as SetPusher,
+					set_pushrule::v3::Request as SetPushRule,
+				},
+				receipt::create_receipt::v3::Request as CreateReceipt,
+				room::{
+					Visibility, aliases::v3::Request as Aliases,
+					create_room::v3::Request as CreateRoom,
+					get_event_by_timestamp::v1::Request as GetEventByTimestamp,
+				},
+				session::login::v3::Request as Login,
+			},
+			error::ErrorKind::{self, InvalidParam, MissingParam},
+			federation::event::get_room_state::v1::Request as GetRoomState,
+		},
+		profile::ProfileFieldValue,
+	};
 
-	use super::{Request, Scheme, parse_json};
+	use super::{
+		Request, Scheme, TransactionRequest, has_over_long_room, parse_error, parse_json,
+	};
 	use crate::router::request::{PathParams, QueryParams};
+
+	const ROOM: &str = "!room:example.org";
+	const USER: &str = "@user:example.org";
 
 	#[test]
 	fn signed_body_must_be_canonical() {
@@ -443,6 +601,25 @@ mod tests {
 				assert_eq!(error.kind(), ErrorKind::BadJson);
 			}
 		}
+	}
+
+	#[test]
+	fn only_a_transaction_is_left_unparsed() {
+		let transaction = TypeId::of::<TransactionRequest>();
+		let scheme = Scheme::ServerSignatures;
+		let fraction = request(Method::PUT, r#"{"pdus":[0.5]}"#);
+		let canonical = request(Method::PUT, r#"{"pdus":[]}"#);
+
+		assert_eq!(parse_json(&fraction, transaction, scheme).unwrap(), None);
+		assert!(
+			parse_json(&canonical, transaction, scheme)
+				.unwrap()
+				.is_some()
+		);
+
+		let error = parse_json(&fraction, TypeId::of::<()>(), scheme).unwrap_err();
+
+		assert_eq!(error.kind(), ErrorKind::BadJson);
 	}
 
 	#[test]
@@ -462,6 +639,28 @@ mod tests {
 				parse_json(&request, TypeId::of::<()>(), scheme).unwrap(),
 				Some(CanonicalJsonValue::Object(Default::default()))
 			);
+		}
+	}
+
+	#[test]
+	fn only_a_put_needs_a_body() {
+		for scheme in [Scheme::AccessToken, Scheme::None] {
+			for body in ["", " \t\r\n"] {
+				let put = request(Method::PUT, body);
+				let error = parse_json(&put, TypeId::of::<()>(), scheme).unwrap_err();
+
+				assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+				assert_eq!(error.kind(), ErrorKind::NotJson);
+			}
+
+			for method in [Method::POST, Method::DELETE] {
+				let request = request(method, "");
+
+				assert_eq!(
+					parse_json(&request, TypeId::of::<()>(), scheme).unwrap(),
+					Some(CanonicalJsonValue::Object(Default::default()))
+				);
+			}
 		}
 	}
 
@@ -490,6 +689,161 @@ mod tests {
 				assert_eq!(error.kind(), ErrorKind::NotJson);
 			}
 		}
+	}
+
+	#[test]
+	fn a_malformed_path_or_query_value_is_an_invalid_param() {
+		let alias = r#"{"room_id":"!room:example.org"}"#;
+		let rule = r#"{"actions":[]}"#;
+		let data = [USER, "nope", "m.tag"];
+
+		assert_eq!(refusal::<CreateAlias>(&["nope"], "/", alias), InvalidParam);
+		assert_eq!(refusal::<GetAlias>(&["nope"], "/", ""), InvalidParam);
+		assert_eq!(refusal::<Aliases>(&["nope"], "/", ""), InvalidParam);
+		assert_eq!(refusal::<JoinedMembers>(&["nope"], "/", ""), InvalidParam);
+		assert_eq!(refusal::<GetRoomAccountData>(&data, "/", ""), InvalidParam);
+		assert_eq!(refusal::<GetMessageEvents>(&[ROOM], "/?dir=b&limit=x", ""), InvalidParam);
+		assert_eq!(refusal::<SetPushRule>(&["room", "nope"], "/", rule), InvalidParam);
+	}
+
+	fn refusal<T>(path: &[&str], uri: &'static str, body: &str) -> ErrorKind
+	where
+		T: IncomingRequestExt + 'static,
+	{
+		let request = HttpRequest::builder()
+			.method(T::METHOD)
+			.uri(uri)
+			.body(body.as_bytes())
+			.expect("the request is well formed");
+
+		let error = T::try_from_http_request(request, path)
+			.err()
+			.expect("the request must not parse");
+
+		parse_error(TypeId::of::<T>(), &error).kind()
+	}
+
+	#[test]
+	fn a_room_id_or_alias_has_at_most_255_bytes() {
+		let of_length = |sigil: &str, length: usize| {
+			let padding = "\u{e9}".repeat(length / 2);
+
+			format!("{sigil}{}{padding}", "x".repeat(length % 2))
+		};
+
+		let refused = |template: &str, sigil: &str, length: usize| {
+			let value = of_length(sigil, length);
+
+			has_over_long_room(template, &["first", &value])
+		};
+
+		for name in ["room_id", "room_alias", "room_id_or_alias"] {
+			let template = format!("/_matrix/{{first}}/{name}/{{{name}}}");
+
+			assert!(!refused(&template, "!", 254), "{name}");
+			assert!(refused(&template, "!", 255), "{name}");
+		}
+
+		for name in ["user_id", "tag", "filename", "rule_id"] {
+			let template = format!("/_matrix/{{first}}/{{{name}}}");
+
+			assert!(!refused(&template, "#", 255), "{name}");
+		}
+	}
+
+	#[test]
+	fn a_missing_query_value_is_a_missing_param() {
+		assert_eq!(refusal::<GetEventByTimestamp>(&[ROOM], "/?dir=f", ""), MissingParam);
+		assert_eq!(refusal::<GetRoomState>(&[ROOM], "/", ""), MissingParam);
+	}
+
+	#[test]
+	fn mutual_rooms_names_one_code() {
+		for uri in ["/", "/?user_id=nope"] {
+			assert_eq!(refusal::<MutualRooms>(&[], uri, ""), InvalidParam);
+			assert_eq!(refusal::<UnstableMutualRooms>(&[], uri, ""), InvalidParam);
+		}
+	}
+
+	#[test]
+	fn some_bodies_name_their_parameters() {
+		let pusher = |body| refusal::<SetPusher>(&[], "/", body);
+		let receipt = |body| refusal::<CreateReceipt>(&[ROOM, "m.read", "$event"], "/", body);
+		let delayed =
+			|body| refusal::<SendDelayedEvent>(&[ROOM, "m.room.message", "txn"], "/", body);
+
+		let no_app_id = r#"{
+			"kind": "http", "pushkey": "key", "app_display_name": "a",
+			"device_display_name": "d", "lang": "en", "data": {"url": "https://push.example"}
+		}"#;
+
+		let numeric_app_id = r#"{
+			"app_id": 5,
+			"kind": "http", "pushkey": "key", "app_display_name": "a",
+			"device_display_name": "d", "lang": "en", "data": {"url": "https://push.example"}
+		}"#;
+
+		assert_eq!(pusher(no_app_id), MissingParam);
+		assert_eq!(pusher(r#"{"app_id":"a","pushkey":"key"}"#), MissingParam);
+		assert_eq!(pusher(numeric_app_id), InvalidParam);
+		assert_eq!(receipt(r#"{"thread_id":5}"#), InvalidParam);
+
+		for body in [
+			r#"{"delay_ms":0,"content":{}}"#,
+			r#"{"delay_ms":-1,"content":{}}"#,
+			r#"{"delay_ms":"x","content":{}}"#,
+		] {
+			assert_eq!(delayed(body), InvalidParam, "{body}");
+		}
+
+		assert_eq!(delayed(r#"{"content":{}}"#), MissingParam);
+	}
+
+	#[test]
+	fn a_profile_field_missing_from_its_body_is_a_missing_param() {
+		let set = |body| refusal::<SetProfileField>(&[USER, "displayname"], "/", body);
+
+		assert_eq!(set("{}"), MissingParam);
+		assert_eq!(set(r#"{"avatar_url":"mxc://a/b"}"#), MissingParam);
+		assert_eq!(set(r#"{"displayname":5}"#), ErrorKind::BadJson);
+	}
+
+	#[test]
+	fn bodies_may_leave_optional_keys_out() {
+		let listed: SetVisibility = parsed(&[ROOM], "{}");
+		let field: SetProfileField =
+			parsed(&[USER, "displayname"], r#"{"avatar_url":{"a":1},"displayname":"Alice"}"#);
+
+		assert_eq!(listed.visibility, Visibility::Public);
+		assert_eq!(field.value, ProfileFieldValue::DisplayName("Alice".into()));
+
+		for kind in ["override", "underride"] {
+			let request: SetPushRule = parsed(&[kind, "custom"], r#"{"actions":["notify"]}"#);
+
+			assert_eq!(request.rule.rule_id(), "custom");
+		}
+	}
+
+	fn parsed<T>(path: &[&str], body: &str) -> T
+	where
+		T: IncomingRequestExt,
+	{
+		let request = HttpRequest::builder()
+			.method(T::METHOD)
+			.uri("/")
+			.body(body.as_bytes())
+			.expect("the request is well formed");
+
+		T::try_from_http_request(request, path).expect("the request parses")
+	}
+
+	#[test]
+	fn any_other_body_is_bad_json() {
+		let version = r#"{"room_version":1}"#;
+
+		assert_eq!(refusal::<CreateRoom>(&[], "/", version), ErrorKind::BadJson);
+		assert_eq!(refusal::<CreateAlias>(&["#a:example.org"], "/", "{}"), ErrorKind::BadJson);
+		assert_eq!(refusal::<Login>(&[], "/", "{}"), ErrorKind::BadJson);
 	}
 
 	fn request(method: Method, body: &'static str) -> Request {

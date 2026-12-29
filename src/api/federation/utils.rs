@@ -6,8 +6,15 @@ use futures::{
 };
 use itertools::Itertools;
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, RoomId,
-	RoomVersionId, ServerName,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, OwnedUserId,
+	RoomId, RoomVersionId, ServerName, UserId,
+	events::{
+		StateEventType,
+		room::{
+			join_rules::{AllowRule, JoinRule, RoomJoinRulesEventContent},
+			member::{MembershipState, RoomMemberEventContent},
+		},
+	},
 };
 use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
@@ -16,9 +23,11 @@ use tuwunel_core::{
 	result::NotFound,
 	utils::{
 		BoolExt, FutureBoolExt, IterStream, ReadyExt, future::ReadyBoolExt, option::OptionExt,
+		stream::BroadbandExt,
 	},
 	warn,
 };
+use tuwunel_matrix::{Event, RoomVersionRules};
 use tuwunel_service::{
 	Services,
 	rooms::{short::ShortEventId, state::RoomMutexGuard},
@@ -31,6 +40,30 @@ pub(super) struct AccessCheck<'a> {
 	pub(super) origin: &'a ServerName,
 	pub(super) room_id: &'a RoomId,
 	pub(super) event_id: Option<&'a EventId>,
+}
+
+/// How a user stands to one condition of a restricted join rule.
+///
+/// The order is that of the outcome: one condition met admits the user, and one
+/// this server cannot check keeps it from saying that every condition failed.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Standing {
+	Fails,
+	Unknown,
+	Meets,
+}
+
+/// The fields of a membership event that decide whether its route takes it.
+///
+/// The event handler checks everything else.
+#[derive(Deserialize)]
+struct SubmittedMembership {
+	room_id: OwnedRoomId,
+	#[serde(rename = "type")]
+	event_type: StateEventType,
+	content: RoomMemberEventContent,
+	sender: OwnedUserId,
+	state_key: OwnedUserId,
 }
 
 #[implement(AccessCheck, params = "<'_>")]
@@ -118,6 +151,17 @@ pub(super) async fn lock_known_room(
 	exists
 		.then_some(state_lock)
 		.ok_or_else(unknown_room)
+}
+
+/// Removes this server's signature and content hash from a membership event it
+/// serves as a template.
+///
+/// The joining server completes the event with its own. This server's signature
+/// on a restricted join is what other servers accept as its authorisation, so
+/// only `send_join` gives it, after checking the join rule itself.
+pub(super) fn unsigned_template(mut event: CanonicalJsonObject) -> CanonicalJsonObject {
+	event.retain(|key, _| !matches!(key.as_str(), "signatures" | "hashes"));
+	event
 }
 
 fn unknown_room() -> Error { err!(Request(NotFound("Room is unknown to this server."))) }
@@ -293,6 +337,136 @@ pub(super) async fn state_pdu(
 		.await
 		.inspect_err(|error| warn!(%event_id, %error, "Omitting unreadable state event."))
 		.ok()
+}
+
+/// Whether a user would join by meeting a condition of the room's restricted
+/// join rule.
+///
+/// It is false under any other join rule, which the auth rules judge by
+/// themselves. They never read the conditions, so a user who meets none is
+/// refused here, and so is everyone while the rule cannot be read. A user this
+/// server cannot judge gets an error of its own, at which the joining server
+/// may ask another server.
+#[tracing::instrument(level = "debug", skip(services, room_version_rules), ret)]
+pub(super) async fn joins_by_condition(
+	services: &Services,
+	user_id: &UserId,
+	room_id: &RoomId,
+	room_version_rules: &RoomVersionRules,
+) -> Result<bool> {
+	let rules = &room_version_rules.authorization;
+
+	if !rules.restricted_join_rule {
+		return Ok(false);
+	}
+
+	let Some(event) = services
+		.state_accessor
+		.room_state_get(room_id, &StateEventType::RoomJoinRules, "")
+		.await
+		.present()?
+	else {
+		return Ok(false);
+	};
+
+	let content: RoomJoinRulesEventContent = event
+		.get_content()
+		.map_err(|_| err!(Request(Forbidden("The room's join rule cannot be read."))))?;
+
+	let allow = match content.join_rule {
+		| JoinRule::Restricted(restricted) => restricted.allow,
+		| JoinRule::KnockRestricted(restricted) if rules.knock_restricted_join_rule =>
+			restricted.allow,
+		| _ => return Ok(false),
+	};
+
+	let standing = allow
+		.iter()
+		.stream()
+		.broad_then(|rule| standing(services, user_id, rule))
+		.ready_fold(Standing::Fails, Ord::max)
+		.await;
+
+	match standing {
+		| Standing::Meets => Ok(true),
+		| Standing::Unknown => Err!(Request(UnableToAuthorizeJoin(
+			"This server cannot check every condition for joining the room."
+		))),
+		| Standing::Fails =>
+			Err!(Request(Forbidden("The joining user meets no condition for joining the room."))),
+	}
+}
+
+/// Judges one condition by the rooms this server is in.
+///
+/// Once it has left a room, its record of the members is out of date. A failed
+/// read is logged and leaves the condition unknown as well, so another one that
+/// is met still counts.
+#[tracing::instrument(level = "trace", skip(services))]
+async fn standing(services: &Services, user_id: &UserId, rule: &AllowRule) -> Standing {
+	let AllowRule::RoomMembership(membership) = rule else {
+		return Standing::Unknown;
+	};
+
+	let room_id = &membership.room_id;
+
+	if !services.state_cache.resident(room_id).await {
+		return Standing::Unknown;
+	}
+
+	match services
+		.state_cache
+		.try_is_joined(user_id, room_id)
+		.await
+	{
+		| Ok(true) => Standing::Meets,
+		| Ok(false) => Standing::Fails,
+		| Err(error) => {
+			warn!(%user_id, %room_id, %error, "Failed to read a joining user's membership.");
+			Standing::Unknown
+		},
+	}
+}
+
+/// Reads the membership event a server submits, refusing one its route does not
+/// take.
+///
+/// The event must set the route's membership for one of the origin's own users,
+/// in the room the path names. The room's ACL has admitted the origin, and so
+/// that user's server. The content and the user are returned.
+pub(super) fn submitted_membership(
+	pdu: &RawJsonValue,
+	origin: &ServerName,
+	room_id: &RoomId,
+	membership: &MembershipState,
+) -> Result<(RoomMemberEventContent, OwnedUserId)> {
+	let event: SubmittedMembership = serde_json::from_str(pdu.get()).map_err(|e| {
+		err!(Request(InvalidParam(
+			debug_warn!(error = %e, "Event is not a readable membership event.")
+		)))
+	})?;
+
+	if event.room_id != room_id {
+		return Err!(Request(InvalidParam("Event is for another room than the request.")));
+	}
+
+	if event.event_type != StateEventType::RoomMember {
+		return Err!(Request(InvalidParam("Event type is not m.room.member.")));
+	}
+
+	if event.content.membership != *membership {
+		return Err!(Request(InvalidParam("Event does not set the membership {membership}.")));
+	}
+
+	if event.sender.server_name() != origin {
+		return Err!(Request(InvalidParam("Event sender is not a user of the origin server.")));
+	}
+
+	if event.state_key != event.sender {
+		return Err!(Request(InvalidParam("Event state_key does not match its sender.")));
+	}
+
+	Ok((event.content, event.sender))
 }
 
 /// Refuses an event whose `origin` key is present but names no server.

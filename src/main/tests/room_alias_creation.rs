@@ -3,7 +3,8 @@
 //!
 //! One receiver `c` is asked about each alias a plain user creates and, with
 //! no answer queued, allows it, so each case also checks whether `c` was asked.
-//! Holding one ask orders the race between two creations.
+//! Holding one ask orders the race between two creations. An upgrade moves a
+//! room's aliases to its replacement, and each keeps its creator.
 
 #![cfg(test)]
 
@@ -14,20 +15,20 @@ use futures::{
 	future::{Either, select},
 };
 use reqwest::{Method, Response, StatusCode};
-use serde_json::json;
+use serde_json::{Value, json};
 use tuwunel_core::{
 	Err, Result, implement,
 	result::NotFound,
-	ruma::{OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId},
+	ruma::{ID_MAX_BYTES, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId},
 };
 use tuwunel_service::Services;
 
 use self::{
 	answered::answered,
 	appservice::{Bridge, register_appservice},
-	client::{Client, register},
+	client::{Client, field, register},
 	fixture::boot,
-	receiver::{Answer, Receivers, serve},
+	receiver::{Answer, Receivers, loopback, serve},
 	refused::refused,
 };
 
@@ -38,7 +39,6 @@ mod fixture;
 #[path = "client/answered.rs"]
 mod answered;
 #[path = "client/membership.rs"]
-#[expect(dead_code)] // Only the self-actions are used.
 mod membership;
 #[path = "client/private_room.rs"]
 mod private_room;
@@ -71,8 +71,8 @@ struct Harness<'a> {
 
 #[test]
 fn aliases_need_membership_and_are_never_replaced() -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let base_url = format!("antispam.c.base_url=\"http://{}/c\"", listener.local_addr()?);
+	let (listener, stub) = loopback()?;
+	let base_url = format!("antispam.c.base_url=\"{stub}/c\"");
 	let options = [
 		base_url.as_str(),
 		"antispam.c.authorization=\"c-secret\"",
@@ -85,7 +85,7 @@ fn aliases_need_membership_and_are_never_replaced() -> Result {
 }
 
 async fn exercise(services: &Services, base: &str, listener: TcpListener) -> Result {
-	let (receivers, _stub) = serve(services, listener).await?;
+	let (receivers, _stub) = serve(services, listener)?;
 	let admin_id = register(services, "admin", ADMIN).await?;
 	let alice_id = register(services, "alice", ALICE).await?;
 
@@ -103,9 +103,72 @@ async fn exercise(services: &Services, base: &str, listener: TcpListener) -> Res
 		alice_id,
 	};
 
+	h.malformed_alias().await?;
 	h.memberships().await?;
 	h.reserved_alias().await?;
-	h.concurrent_creation().await
+	h.concurrent_creation().await?;
+	h.upgrade().await
+}
+
+/// A malformed or over-long alias is a bad parameter, whether looked up,
+/// created or named by a new room.
+///
+/// It is refused before `c` is asked and before a room is built. The limit
+/// counts bytes, and an alias right at it is made and found again.
+#[implement(Harness, params = "<'_>")]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn malformed_alias(&self) -> Result {
+	let room = self.alice.create_private_room().await?;
+	let body = json!({ "room_id": room });
+	let server_name = self.services.globals.server_name();
+	let long = format!("%23{}:{server_name}", "x".repeat(255));
+
+	for alias in ["nonsense", &long] {
+		let url = self.alice.url(&format!("directory/room/{alias}"));
+
+		for method in [Method::GET, Method::PUT] {
+			let reply = self.alice.request(method, &url, &body).await?;
+
+			refused(reply, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
+		}
+	}
+
+	let affixes = format!("#:{server_name}").len();
+	let longest = "x".repeat(ID_MAX_BYTES.saturating_sub(affixes));
+	let over = longest.replacen('x', "\u{e9}", 1);
+	let rooms = self.joined().await;
+	let url = self.alice.url("createRoom");
+	let reply = self
+		.alice
+		.post_url(&url, &json!({ "room_alias_name": over }))
+		.await?;
+
+	refused(reply, StatusCode::BAD_REQUEST, "M_INVALID_PARAM").await?;
+	assert_eq!(self.joined().await, rooms, "the refused creation left a room");
+
+	self.receivers.quiet()?;
+
+	let room = self
+		.alice
+		.create_room(&json!({ "room_alias_name": longest }))
+		.await?;
+
+	self.asked().await?;
+
+	let url = self
+		.alice
+		.url(&format!("directory/room/%23{longest}:{server_name}"));
+
+	let reply = self
+		.alice
+		.request(Method::GET, &url, &json!({}))
+		.await?;
+
+	let found: Value = serde_json::from_str(&answered(reply, StatusCode::OK).await?)?;
+
+	assert_eq!(field(&found, "room_id")?, room, "the longest alias names another room");
+
+	self.receivers.quiet()
 }
 
 /// Bob is refused an alias for a room he is not joined to, before `c` is
@@ -208,6 +271,46 @@ async fn concurrent_creation(&self) -> Result {
 	receivers.quiet()
 }
 
+/// Upgrading a room moves its alias, which the old room then no longer lists.
+///
+/// Alice made the alias and still deletes it from outside the new room, though
+/// the admin moved it. `c` is asked about her alias, never about its move.
+#[implement(Harness, params = "<'_>")]
+async fn upgrade(&self) -> Result {
+	let Self { receivers, alice, admin, alice_id, .. } = self;
+	let old = admin
+		.create_room(&json!({ "preset": "private_chat", "room_version": "11" }))
+		.await?;
+
+	admin.admit(&old, alice, alice_id).await?;
+
+	let alias = self
+		.accepted_alias(alice, "upgraded", &old)
+		.await?;
+
+	self.asked().await?;
+
+	let response = admin
+		.post(&format!("rooms/{old}/upgrade"), &json!({ "new_version": "12" }))
+		.await?;
+
+	let new: OwnedRoomId = field(&response, "replacement_room")?.try_into()?;
+
+	assert_eq!(self.resolved(&alias).await?.as_deref(), Some(&*new), "{alias} did not move");
+	assert_eq!(self.listed(&new).await, [&*alias], "the new room does not list {alias}");
+	assert!(self.listed(&old).await.is_empty(), "the old room still lists {alias}");
+
+	let url = alice.url(&format!("directory/room/%23upgraded:{}", alias.server_name()));
+	let response = alice
+		.request(Method::DELETE, &url, &json!({}))
+		.await?;
+
+	answered(response, StatusCode::OK).await?;
+	assert_eq!(self.resolved(&alias).await?, None, "the deleted {alias} resolves");
+
+	receivers.quiet()
+}
+
 #[implement(Harness, params = "<'_>")]
 async fn refused_alias(&self, client: &Client<'_>, name: &str, room: &RoomId) -> Result {
 	let (alias, response) = self.create_alias(client, name, room).await?;
@@ -259,6 +362,16 @@ async fn resolved(&self, alias: &RoomAliasId) -> Result<Option<OwnedRoomId>> {
 		.resolve_local_alias(alias)
 		.await
 		.present()
+}
+
+#[implement(Harness, params = "<'_>")]
+async fn listed(&self, room: &RoomId) -> Vec<OwnedRoomAliasId> {
+	self.services
+		.alias
+		.local_aliases_for_room(room)
+		.map(ToOwned::to_owned)
+		.collect()
+		.await
 }
 
 #[implement(Harness, params = "<'_>")]

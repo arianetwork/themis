@@ -1,5 +1,12 @@
 #![cfg(test)]
 
+mod bulk_delete;
+mod dimension;
+mod pending;
+#[cfg(feature = "url_preview")]
+mod preview;
+mod types;
+
 use ruma::media::Method;
 
 use super::{Dim, space::is_short_of_space};

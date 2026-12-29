@@ -5,8 +5,7 @@ use futures::{
 	future::{join, join3, join4, try_join},
 };
 use ruma::{
-	DeviceId, OwnedEventId, OwnedUserId, RoomId, UserId,
-	api::client::filter::FilterDefinition,
+	OwnedEventId, OwnedUserId, RoomId, UserId,
 	events::{
 		AnySyncEphemeralRoomEvent, StateEventType, SyncEphemeralRoomEvent,
 		TimelineEventType::*,
@@ -18,32 +17,33 @@ use ruma::{
 use tuwunel_core::{
 	Result, at,
 	error::inspect_debug_log,
-	is_false, ref_at,
+	is_equal_to, is_false, ref_at,
 	result::FlatOk,
 	utils::{
-		BoolExt, FutureBoolExt, IterStream, ReadyExt, TryFutureExtExt,
-		future::{OptionStream, ReadyBoolExt},
+		BoolExt, IterStream, ReadyExt, TryFutureExtExt,
+		future::OptionStream,
 		option::OptionExt,
+		result::NotFound,
 		stream::{BroadbandExt, TryBroadbandExt, TryReadyExt},
 		time::now_millis,
 	},
 };
 use tuwunel_matrix::{
 	Event,
-	pdu::{PduCount, PduEvent, Requester},
+	pdu::{PduCount, PduEvent},
 };
 use tuwunel_service::{
 	Services,
 	rooms::{
 		lazy_loading,
 		lazy_loading::{Options, Witness},
-		short::{ShortEventId, ShortStateKey},
+		short::{ShortEventId, ShortStateHash, ShortStateKey},
 	},
 };
 
 use super::{
-	super::{joined_since, load_sticky_events},
-	StateAfter, StateChangeParams, StateChanges,
+	super::{TimelineWindow, joined_since, load_sticky_events},
+	Params, StateChangeParams, StateChanges,
 	joined::RoomMetadata,
 	left::log_horizon_error,
 	missing_room_state,
@@ -56,31 +56,13 @@ pub(super) struct UserMetadata {
 	pub(super) last_privateread_update: u64,
 }
 
-pub(super) struct UserMetadataParams<'a> {
-	pub(super) services: &'a Services,
-	pub(super) sender_user: &'a UserId,
-	pub(super) sender_device: Option<&'a DeviceId>,
-	pub(super) room_id: &'a RoomId,
-	pub(super) filter: &'a FilterDefinition,
-	pub(super) timeline_pdus: &'a [(PduCount, PduEvent)],
-	pub(super) sticky_pdus: &'a [(PduCount, PduEvent)],
-	pub(super) receipt_events: &'a [(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)],
-	pub(super) since: u64,
-	pub(super) initial: bool,
-	pub(super) encrypted_room: Option<bool>,
-}
-
-#[expect(clippy::too_many_arguments)]
 pub(super) async fn gather_room_metadata(
-	services: &Services,
-	requester: Requester<'_>,
+	Params {
+		services, requester, since, next_batch, ..
+	}: Params<'_>,
 	room_id: &RoomId,
-	since: u64,
-	next_batch: u64,
-	timeline_pdus: &[(PduCount, PduEvent)],
-	last_timeline_count: PduCount,
+	window: &TimelineWindow,
 	include_state: bool,
-	state_after: StateAfter,
 ) -> Result<RoomMetadata> {
 	let since_shortstatehash = include_state.then_async(|| {
 		services
@@ -89,7 +71,8 @@ pub(super) async fn gather_room_metadata(
 			.ok()
 	});
 
-	let horizon_shortstatehash = timeline_pdus
+	let horizon_shortstatehash = window
+		.pdus
 		.first()
 		.map(at!(0))
 		.map_async(|count| {
@@ -99,33 +82,8 @@ pub(super) async fn gather_room_metadata(
 				.inspect_err(log_horizon_error)
 		});
 
-	// MSC4222 `state_after` describes the state at the end of the timeline.
-	let after_shortstatehash = state_after.requested().then_async(|| {
-		services
-			.timeline
-			.shortstatehash_after(room_id, last_timeline_count)
-			.inspect_err(inspect_debug_log)
-	});
-
 	let current_shortstatehash = include_state.then_async(|| {
-		// An empty timeline needs state after the last event, not before it.
-		timeline_pdus
-			.is_empty()
-			.then(|| {
-				services
-					.timeline
-					.next_shortstatehash(room_id, last_timeline_count)
-					.left_future()
-			})
-			.unwrap_or_else(|| {
-				services
-					.timeline
-					.get_shortstatehash(room_id, last_timeline_count)
-					.inspect_err(inspect_debug_log)
-					.right_future()
-			})
-			.or_else(|_| services.state.get_room_shortstatehash(room_id))
-			.map_err(|_| missing_room_state(room_id))
+		joined_shortstatehash(services, requester.user_id, room_id, window.last_count)
 	});
 
 	let encrypted_room =
@@ -134,7 +92,7 @@ pub(super) async fn gather_room_metadata(
 	// MSC4354: a sticky event is a timeline event, so an unchanged timeline holds
 	// none past an initial sync; a fresh join is owed every unexpired one.
 	let now = now_millis();
-	let timeline_changed = last_timeline_count.into_unsigned() > since;
+	let timeline_changed = window.last_count.into_unsigned().gt(&since);
 	let read_sticky = timeline_changed || since == 0;
 	let load_sticky =
 		|since| load_sticky_events(services, requester, room_id, since, next_batch, now);
@@ -165,22 +123,12 @@ pub(super) async fn gather_room_metadata(
 		.collect::<Vec<(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)>>();
 
 	let (
-		(
-			since_shortstatehash,
-			horizon_shortstatehash,
-			after_shortstatehash,
-			current_shortstatehash,
-		),
+		(since_shortstatehash, horizon_shortstatehash, current_shortstatehash),
 		receipt_events,
 		encrypted_room,
 		(joined_since_last_sync, sticky_pdus),
 	) = join4(
-		join4(
-			since_shortstatehash,
-			horizon_shortstatehash,
-			after_shortstatehash,
-			current_shortstatehash,
-		),
+		join3(since_shortstatehash, horizon_shortstatehash, current_shortstatehash),
 		receipt_events,
 		encrypted_room,
 		sticky,
@@ -191,8 +139,7 @@ pub(super) async fn gather_room_metadata(
 	Ok(RoomMetadata {
 		since_shortstatehash: since_shortstatehash.flatten(),
 		horizon_shortstatehash: horizon_shortstatehash.flat_ok(),
-		after_shortstatehash: after_shortstatehash.flat_ok(),
-		current_shortstatehash: current_shortstatehash.transpose()?,
+		current_shortstatehash: current_shortstatehash.transpose()?.flatten(),
 		receipt_events,
 		encrypted_room,
 		joined_since_last_sync,
@@ -201,21 +148,62 @@ pub(super) async fn gather_room_metadata(
 	})
 }
 
+/// Returns the state snapshot a joined room's entry is served from.
+///
+/// Current state may run ahead of the window, so a change racing this read is
+/// sent early and again next round, never lost. A user removed meanwhile is owed
+/// nothing later than the removal: they get the state at the window's end, or
+/// none when that does not show them joined either. A snapshot whose membership
+/// cannot be read stands, so a damaged one still reaches the caller's fallback.
+async fn joined_shortstatehash(
+	services: &Services,
+	user_id: &UserId,
+	room_id: &RoomId,
+	last_count: PduCount,
+) -> Result<Option<ShortStateHash>> {
+	let unless_left = |shortstatehash: ShortStateHash| {
+		services
+			.state_accessor
+			.try_user_membership(shortstatehash, user_id)
+			.inspect_err(inspect_debug_log)
+			.map_ok_or(true, is_equal_to!(MembershipState::Join))
+			.map(move |stands| stands.then_some(shortstatehash))
+	};
+
+	let current = services
+		.state
+		.get_room_shortstatehash(room_id)
+		.map_err(|_| missing_room_state(room_id))
+		.and_then(|current| unless_left(current).map(Ok))
+		.await?;
+
+	if current.is_some() {
+		return Ok(current);
+	}
+
+	services
+		.timeline
+		.shortstatehash_after(room_id, last_count)
+		.map(NotFound::present)
+		.and_then(|window_end| {
+			window_end
+				.map_async(unless_left)
+				.map(Option::flatten)
+				.map(Ok)
+		})
+		.await
+}
+
 pub(super) async fn gather_user_metadata(
-	UserMetadataParams {
-		services,
-		sender_user,
-		sender_device,
-		room_id,
-		filter,
-		timeline_pdus,
-		sticky_pdus,
-		receipt_events,
-		since,
-		initial,
-		encrypted_room,
-	}: UserMetadataParams<'_>,
+	Params { services, requester, since, filter, .. }: Params<'_>,
+	room_id: &RoomId,
+	window: &TimelineWindow,
+	sticky_pdus: &[(PduCount, PduEvent)],
+	receipt_events: &[(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)],
+	encrypted_room: Option<bool>,
 ) -> UserMetadata {
+	let sender_user = requester.user_id;
+	let initial = since == 0;
 	let lazy_load_options =
 		[&filter.room.state.lazy_load_options, &filter.room.timeline.lazy_load_options];
 
@@ -226,7 +214,7 @@ pub(super) async fn gather_user_metadata(
 
 	let lazy_loading_context = &lazy_loading::Context {
 		user_id: sender_user,
-		device_id: sender_device,
+		device_id: requester.device_id,
 		room_id,
 		token: Some(since),
 		options: Some(&filter.room.state.lazy_load_options),
@@ -240,7 +228,8 @@ pub(super) async fn gather_user_metadata(
 	lazy_load_reset.await;
 	let witness = lazy_loading_enabled.then_async(|| {
 		// MSC4354: the senders of sticky events are lazy-loaded as well.
-		let witness: Witness = timeline_pdus
+		let witness: Witness = window
+			.pdus
 			.iter()
 			.chain(sticky_pdus)
 			.map(ref_at!(1))
@@ -308,6 +297,7 @@ pub(super) async fn calculate_state_changes<'a>(
 		after_shortstatehash,
 		current_shortstatehash,
 		joined_since_last_sync,
+		hidden,
 		witness,
 		include_heroes,
 	}: StateChangeParams<'a>,
@@ -396,6 +386,7 @@ pub(super) async fn calculate_state_changes<'a>(
 	let send_member_counts = state_events
 		.iter()
 		.chain(lazy_members.iter())
+		.chain(hidden)
 		.any(|event| *event.kind() == RoomMember);
 
 	let member_counts = send_member_counts
@@ -518,11 +509,13 @@ async fn filter_hero<Pdu: Event>(
 	let is_hero = services
 		.state_cache
 		.is_joined(user_id, room_id)
-		.is_false()
-		.and(services.state_cache.is_invited(user_id, room_id))
-		.is_false();
+		.await
+		|| services
+			.state_cache
+			.is_invited(user_id, room_id)
+			.await;
 
-	is_hero.await.then(|| user_id.to_owned())
+	is_hero.then(|| user_id.to_owned())
 }
 
 pub(super) async fn typings_event_for_user(

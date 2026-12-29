@@ -10,6 +10,7 @@ pub(crate) mod complete;
 pub(crate) mod device;
 pub(crate) mod jwks;
 pub(crate) mod native;
+mod refusal;
 pub(crate) mod registration;
 pub(crate) mod revoke;
 pub(crate) mod token;
@@ -22,18 +23,32 @@ pub mod routes;
 
 use std::iter::once;
 
-use axum::{Json, body::Body, response::IntoResponse};
+use axum::{
+	Json,
+	body::Body,
+	extract::{Form, rejection::FormRejection},
+	response::IntoResponse,
+};
 use http::{Response, StatusCode};
 use log as _;
 use ruma::{OwnedUserId, UserId};
-use serde_json::json;
+use serde::Serialize;
 use tuwunel_api::router::{ClientIp, RateLimitIp, State, UserAgent};
 pub(crate) use tuwunel_core::utils::url::url_encode;
 use tuwunel_core::{
-	Result, err, mod_ctor, mod_dtor,
-	utils::{html::escape as html_escape, random_string},
+	Err, Error, Result, err,
+	itertools::Itertools,
+	mod_ctor, mod_dtor,
+	utils::{
+		html::{escape as html_escape, escape_template_value},
+		random_string,
+	},
 };
-use tuwunel_service::{Services, oauth::server::ReturnPage, users::LoginToken};
+use tuwunel_service::{
+	Services,
+	oauth::server::{ClientRegistration, ReturnPage, narrow_scope},
+	users::LoginToken,
+};
 use url::{ParseError, Url};
 
 pub(crate) use self::{
@@ -51,7 +66,7 @@ pub(crate) use self::{
 	},
 	jwks::jwks_route,
 	native::{native_get_route, native_submit_route},
-	registration::registration_route,
+	registration::{parse_https, registration_route},
 	revoke::revoke_route,
 	token::token_route,
 	userinfo::userinfo_route,
@@ -61,11 +76,60 @@ const OIDC_REQ_ID_LENGTH: usize = 32;
 
 const LOGIN_TOKEN_LENGTH: usize = 32;
 
+#[derive(Serialize)]
+struct OauthError<'a> {
+	error: &'a str,
+	error_description: &'a str,
+}
+
+/// Takes the form an OAuth endpoint was sent, or answers as RFC 6749 §5.2 asks.
+///
+/// Only a body that could not be read keeps its own status, such as one over the
+/// size limit.
+fn oauth_form<T>(form: Result<Form<T>, FormRejection>) -> Result<T, Response<Body>> {
+	form.map(|Form(body)| body).map_err(|rejection| {
+		let status = match &rejection {
+			| FormRejection::BytesRejection(unread) => unread.status(),
+			| _ => StatusCode::BAD_REQUEST,
+		};
+
+		oauth_error(status, "invalid_request", &rejection.body_text())
+	})
+}
+
+/// Narrows a requested scope to what this server grants, returning any device
+/// ID apart.
+///
+/// Each step of a sign-in judges the scope here under the settings of that
+/// moment, so a client learns of a refusal at the first of them.
+fn requested_scope(services: &Services, scope: &str) -> Result<(String, Option<String>)> {
+	let config = &services.config.authentication.oidc;
+	let (granted, device_id) = narrow_scope(scope, config.strict_scope)?;
+
+	if device_id.is_none() && config.require_device_scope {
+		return Err!(Request(InvalidParam(
+			"a device scope (urn:matrix:client:device:<id>) is required"
+		)));
+	}
+
+	Ok((granted, device_id))
+}
+
+fn invalid_scope(error: &Error) -> Response<Body> {
+	oauth_error(StatusCode::BAD_REQUEST, "invalid_scope", &error.sanitized_message())
+}
+
+/// Asks a client past a rate limit to slow down.
+///
+/// An OAuth error has no field for the wait, so only `Retry-After` names it.
+fn oauth_limited(limited: &Error, description: &str) -> Response<Body> {
+	let refusal = oauth_error(StatusCode::TOO_MANY_REQUESTS, "slow_down", description);
+
+	(limited.retry_after_header(), refusal).into_response()
+}
+
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
-	let body = json!({
-		"error": error,
-		"error_description": description,
-	});
+	let body = OauthError { error, error_description: description };
 
 	(status, Json(body)).into_response()
 }
@@ -164,39 +228,60 @@ async fn peek_login_token_with_provider(
 ///
 /// The provider hands the browser back to the completion route carrying the
 /// request id, where the authorization code is minted. A trailing slash on the
-/// issuer is ignored.
-fn authorization_sso_url(
-	issuer: &str,
-	idp_id: &str,
-	req_id: &str,
-	prompt_create: bool,
-) -> Result<Url> {
+/// issuer is ignored. With `create`, the provider is asked for its sign-up
+/// screen if its configuration has that hint forwarded.
+fn authorization_sso_url(issuer: &str, idp_id: &str, req_id: &str, create: bool) -> Result<Url> {
 	let base = issuer.trim_end_matches('/');
 	let callback = ReturnPage::Complete
 		.url(base, [("oidc_req_id", req_id)])
 		.map_err(|_| err!(error!("Failed to build complete URL")))?;
 
-	let mut sso_url = sso_redirect_url(base, idp_id, &callback)?;
-	if prompt_create {
-		sso_url
-			.query_pairs_mut()
-			.append_pair("action", "register");
-	}
-
-	Ok(sso_url)
+	sso_redirect_url(base, idp_id, &callback, create.then_some("register"))
 }
 
-fn sso_redirect_url(base: &str, idp_id: &str, callback: &Url) -> Result<Url> {
+/// Links to a client's own terms and privacy policy, for a page that asks a
+/// user to approve it.
+///
+/// The client chose the addresses. Registration takes only `https` ones, which
+/// is checked again here for a client registered before that was so.
+fn policy_links(client: Option<&ClientRegistration>) -> String {
+	let link = |(name, uri): (&str, Option<&String>)| {
+		let url = uri.map(String::as_str).and_then(parse_https)?;
+		let href = escape_template_value(url.as_str());
+
+		let html =
+			format!(r#"<a href="{href}" target="_blank" rel="noopener noreferrer">{name}</a>"#);
+
+		Some(html)
+	};
+
+	let links = [
+		("Terms of service", client.and_then(|client| client.tos_uri.as_ref())),
+		("Privacy policy", client.and_then(|client| client.policy_uri.as_ref())),
+	]
+	.into_iter()
+	.filter_map(link)
+	.join(" · ");
+
+	if links.is_empty() {
+		return links;
+	}
+
+	format!(r#"<p class="auth-nav">{links}</p>"#)
+}
+
+fn sso_redirect_url(
+	base: &str,
+	idp_id: &str,
+	callback: &Url,
+	action: Option<&str>,
+) -> Result<Url> {
 	let idp_id_enc = url_encode(idp_id);
-	let mut sso_url =
-		Url::parse(&format!("{base}/_matrix/client/v3/login/sso/redirect/{idp_id_enc}"))
-			.map_err(|_| err!(error!("Failed to build SSO URL")))?;
+	let url = format!("{base}/_matrix/client/v3/login/sso/redirect/{idp_id_enc}");
+	let action = action.map(|action| ("action", action));
+	let params = once(("redirectUrl", callback.as_str())).chain(action);
 
-	sso_url
-		.query_pairs_mut()
-		.append_pair("redirectUrl", callback.as_str());
-
-	Ok(sso_url)
+	Url::parse_with_params(&url, params).map_err(|_| err!(error!("Failed to build SSO URL")))
 }
 
 /// A page that sends the browser on to `url` by refresh, with a link for a

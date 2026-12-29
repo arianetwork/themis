@@ -78,7 +78,7 @@ issuer must agree with the server on this naming.
 | `require_exp` | `false` | If `true`, tokens without an `exp` claim are rejected. Defaults to `false` for Synapse compatibility. |
 | `require_nbf` | `false` | If `true`, tokens without an `nbf` claim are rejected. |
 | `validate_exp` | `true` | When `exp` is present, enforce that the token has not expired. |
-| `validate_nbf` | `true` | When `nbf` is present, enforce that the token has reached its validity window. |
+| `validate_nbf` | `true` | When `nbf` or `iat` is present, refuse the token until that time. See [Time-bounded tokens](#time-bounded-tokens). |
 
 `key` is also accepted under the alias `secret` to match Synapse config
 files.
@@ -135,7 +135,7 @@ so a login can far outlast the token that opened it.
 > This is why `expire_access_token` is off by default.
 >
 > When you enable the option, remove the devices of earlier sessions once.
-> With the option enabled, a JWT login retires its device's refresh token.
+> A new login ends the earlier tokens of its own device only.
 > A client that only refreshes never logs in again and can keep refreshing.
 > An access token issued without an expiry also keeps working.
 
@@ -192,7 +192,8 @@ account. This restriction prevents an account-override flow from
 accidentally creating new accounts when an operator intends only to
 substitute identity for an existing one.
 
-A typical operator workflow for a forced password reset:
+A typical operator workflow for a forced password reset, which needs
+password login enabled (`login_with_password`, the default):
 
 1. Sign a JWT with `sub` set to the target user's localpart.
 2. Submit it as the `auth` field of `POST /_matrix/client/v3/account/password`.
@@ -262,24 +263,28 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...
 
 ## Time-bounded tokens
 
-`exp` (expiration) and `nbf` (not-before) follow the spec semantics:
-seconds since the Unix epoch. Configure based on the issuer's behavior:
+A token can carry three times, each a number of seconds since January 1,
+1970 UTC (Unix time). `exp` is when it expires, `nbf` (not-before) is when it
+starts to work, and `iat` (issued-at) is when the issuer created it. The
+settings below go in `[global.jwt]`.
 
-- **Issuer always sets `exp`**: set `require_exp = true` to reject any
-  token without an expiration. `validate_exp` is `true` by default.
-- **Issuer never sets `exp`**: leave both `require_exp` and
-  `validate_exp` at their defaults; tokens without `exp` are accepted as
-  non-expiring (use cautiously).
-- **Mixed**: leave `require_exp = false` and `validate_exp = true` (the
-  defaults). This is Synapse-compatible: `exp` is optional but enforced
-  when present.
+If your issuer always sets `exp`, set `require_exp = true` to refuse any
+token without one. Otherwise, keep the defaults, `require_exp = false` and
+`validate_exp = true`. They match Synapse. `exp` is optional, and Tuwunel
+enforces it when present. A token without `exp` never expires, so use such
+tokens with caution.
 
-`nbf` is symmetric with `exp` and most deployments leave it unset on both
-issuer and consumer.
+`require_nbf` and `validate_nbf` do the same for `nbf`. Most deployments
+leave `nbf` unset on both the issuer and Tuwunel.
 
-Both checks allow 60 seconds for clocks that disagree. Tuwunel accepts a
-token until 60 seconds after its `exp`, and from 60 seconds before its
-`nbf`.
+`validate_nbf` also covers `iat`. While it is `true`, Tuwunel refuses a token
+whose `nbf` or `iat` is in the future, or whose `iat` is not a number. Setting
+it to `false` turns off the checks on both. A token may leave `iat` out, and an
+`iat` of `null` counts as left out.
+
+Every time check allows 60 seconds for clocks that disagree. Tuwunel accepts
+a token until 60 seconds after its `exp`, and from 60 seconds before its
+`nbf` or `iat`.
 
 
 ## Audience and issuer validation

@@ -1,3 +1,4 @@
+mod cross_signing;
 mod login_token;
 mod one_time_keys;
 
@@ -6,16 +7,19 @@ use std::time::Duration;
 use futures::{future::join, pin_mut, poll};
 use http::Request as HttpRequest;
 use ruma::{
-	UserId,
+	DeviceId, UserId,
 	api::{
 		IncomingRequestExt,
 		client::{
 			filter::FilterDefinition,
 			sync::sync_events::v3::{Filter, Request as SyncRequest},
 		},
+		error::ErrorKind,
 	},
 	device_id,
-	serde::{Base64, base64::Standard},
+	encryption::CrossSigningKey,
+	events::invite_permission_config::InvitePermission,
+	serde::{Base64, Raw, base64::Standard},
 	signatures::{Ed25519KeyPair, KeyPair, to_canonical_json_string_for_signing},
 	user_id,
 };
@@ -29,6 +33,8 @@ use crate::{
 	sync::{Connection, into_connection_key},
 	test_utils::{amend, create_devices, fixture, released_after, released_by},
 };
+
+type SignedUpload = [Option<Raw<CrossSigningKey>>; 3];
 
 const OLD_PASSWORD: &str = "old password";
 const NEW_PASSWORD: &str = "new password";
@@ -173,6 +179,52 @@ async fn rejected_password_change_releases_lock() -> Result {
 	Ok(())
 }
 
+/// The no-password marker is refused as a password somebody chose.
+///
+/// A password-origin account is not created with it, and neither password
+/// change stores it over a password. An account of another origin still starts
+/// on it.
+#[tokio::test]
+async fn the_sentinel_is_refused_as_a_chosen_password() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let users = &fixture.services.users;
+	let absent = user_id!("@sentinel-chosen:localhost");
+	let provider = user_id!("@sentinel-provider:localhost");
+	let user_id = user_id!("@sentinel-change:localhost");
+	let sentinel = Some(PASSWORD_SENTINEL);
+
+	users
+		.create(user_id, Some(OLD_PASSWORD), None)
+		.await?;
+
+	users
+		.create(provider, sentinel, Some("sso"))
+		.await?;
+
+	let hash = users.password_hash(user_id).await?;
+	let created = users.create(absent, sentinel, None).await;
+	let set = users.set_password(user_id, sentinel).await;
+	let changed = users
+		.set_password_if_active(user_id, sentinel)
+		.await;
+
+	for refused in [created, set, changed] {
+		let error = refused.expect_err("the sentinel must be refused");
+
+		assert_eq!(error.kind(), ErrorKind::WeakPassword);
+	}
+
+	assert!(!users.exists(absent).await, "the refused creation leaves no account");
+	assert!(users.origin(absent).await.is_err(), "nor its origin");
+	assert_eq!(users.password_hash(user_id).await?, hash, "the password stays");
+	assert_eq!(users.password_hash(provider).await?, PASSWORD_SENTINEL);
+
+	Ok(())
+}
+
 /// Each new filter gets an ID of its own, which `/sync` reads as a filter ID.
 ///
 /// The IDs are all digits, which `/sync` must still take for a stored filter's
@@ -267,6 +319,39 @@ async fn signature_merge_waits_for_the_key_row() -> Result {
 	Ok(())
 }
 
+/// A cross-signing pointer naming a missing key row reads as damage.
+///
+/// The cross-signing upload skips authentication for a user without keys, so
+/// only an absent pointer may read as no key.
+#[tokio::test]
+async fn dangling_signing_key_pointer_is_not_absent() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let (users, db) = (&fixture.services.users, &fixture.services.db);
+	let user_id = user_id!("@signing:localhost");
+	let row = serialize_key((user_id, "MISSING"))?;
+	let all = |_: &UserId| true;
+	let absent = users.get_master_key(user_id, &all).await;
+
+	assert!(absent.is_err_and(|error| error.is_missing()), "no pointer is absent");
+
+	for pointers in ["userid_masterkeyid", "userid_selfsigningkeyid", "userid_usersigningkeyid"] {
+		db[pointers].insert(user_id, &row);
+	}
+
+	let root = users.get_master_key(user_id, &all).await;
+	let user_signing = users.get_user_signing_key(user_id).await;
+	let self_signing = users.get_self_signing_key(user_id, &all).await;
+
+	for (key, usage) in [(root, "root"), (self_signing, "self"), (user_signing, "user")] {
+		assert!(key.is_err_and(|error| !error.is_missing()), "{usage} pointer is damage");
+	}
+
+	Ok(())
+}
+
 #[tokio::test]
 async fn device_key_upload_holds_the_device_lock() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else {
@@ -277,8 +362,12 @@ async fn device_key_upload_holds_the_device_lock() -> Result {
 	let (users, keyid_key) = (&services.users, &services.db["keyid_key"]);
 	let user_id = user_id!("@device-keys:localhost");
 	let (device_id, removed_id) = (device_id!("UPLOADER"), device_id!("REMOVED"));
-	let keys =
-		|device_id| from_value(json!({"user_id": user_id, "device_id": device_id, "keys": {}}));
+	let unsigned = |device_id| {
+		json!({"user_id": user_id, "device_id": device_id, "algorithms": [], "keys": {},
+			"signatures": {}})
+	};
+
+	let keys = |device_id| from_value(unsigned(device_id));
 
 	create_devices(users, user_id, &[device_id, removed_id]).await?;
 
@@ -300,7 +389,148 @@ async fn device_key_upload_holds_the_device_lock() -> Result {
 
 	assert!(!keyid_key.contains(&(user_id, removed_id)).await);
 
+	let signed = |signatures| {
+		let mut keys = unsigned(device_id);
+
+		keys["signatures"] = json!({user_id: signatures});
+		keys
+	};
+
+	let gained = signed(json!({"ed25519:SELF": "cross-signing signature"}));
+	let again = signed(json!({"ed25519:UPLOADER": "its own"}));
+	let both =
+		signed(json!({"ed25519:SELF": "cross-signing signature", "ed25519:UPLOADER": "its own"}));
+
+	let device_lock = users.lock_device(user_id, device_id).await;
+	let signed_meanwhile = async { keyid_key.put((user_id, device_id), Json(&gained)) };
+	let again = from_value(again)?;
+	let upload = users.add_device_keys(user_id, device_id, &again);
+
+	released_after(device_lock, signed_meanwhile, upload).await?;
+
+	let stored: Value = keyid_key
+		.qry(&(user_id, device_id))
+		.await
+		.deserialized()?;
+
+	assert_eq!(stored, both, "a signature merged while the upload waited is lost");
+
 	Ok(())
+}
+
+/// A device ID collision rejects the entire cross-signing upload.
+///
+/// The device's keys and the user's pointers stay as they were. Keys that name
+/// no device are stored, however often they are uploaded. A device created
+/// under a key's ID while the upload waits for that key's row collides too.
+#[tokio::test]
+async fn a_cross_signing_key_naming_a_device_is_refused() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (users, keyid_key) = (&services.users, &services.db["keyid_key"]);
+	let user_id = user_id!("@key-id-in-use:localhost");
+	let upload = async |pairs: &[Ed25519KeyPair; 3]| {
+		let [root, self_signing, user_signing] = signed_upload(user_id, pairs)?;
+
+		users
+			.add_cross_signing_keys(user_id, &root, &self_signing, &user_signing, false)
+			.await
+	};
+
+	let assert_refused = |result: Result, reason: &str| {
+		let error = result.expect_err(reason);
+
+		assert_eq!(error.kind(), ErrorKind::Forbidden, "{reason}");
+	};
+
+	let pairs = ["ROOT", "SELF", "USER"].map(key_pair);
+	let taken = pairs.each_ref().map(public_key);
+	let [root, device_id, user_signing] = &taken;
+	let row = (user_id, device_id);
+	let device_id: &DeviceId = device_id.as_str().into();
+	let device_keys =
+		from_value(json!({"user_id": user_id, "device_id": device_id, "keys": {}}))?;
+
+	create_devices(users, user_id, &[device_id]).await?;
+	users
+		.add_device_keys(user_id, device_id, &device_keys)
+		.await?;
+
+	let before = keyid_key.qry(&row).await?.to_vec();
+
+	assert_refused(upload(&pairs).await, "a key names a device");
+	assert_eq!(*keyid_key.qry(&row).await?, *before, "the device's keys changed");
+
+	let pointed_at = async |key_id| {
+		users
+			.is_cross_signing_key_id(user_id, key_id)
+			.await
+	};
+
+	for key_id in &taken {
+		assert!(!pointed_at(key_id).await?, "{key_id} was pointed at");
+	}
+
+	for key_id in [root, user_signing] {
+		assert!(!keyid_key.contains(&(user_id, key_id)).await, "{key_id} was stored");
+	}
+
+	let pairs = ["ROOT2", "SELF2", "USER2"].map(key_pair);
+	let free = pairs.each_ref().map(public_key);
+
+	for _ in 0..2 {
+		upload(&pairs).await?;
+
+		for key_id in &free {
+			assert!(pointed_at(key_id).await?, "{key_id} was not stored");
+		}
+	}
+
+	let raced = ["ROOT3", "SELF3", "USER3"].map(key_pair);
+	let raced_id = &public_key(&raced[0]);
+	let row_lock = lock_key_row(users, (user_id, raced_id)).await;
+	let created_meanwhile =
+		async { services.db["userdeviceid_metadata"].put((user_id, raced_id), Json(json!({}))) };
+
+	let result = released_after(row_lock, created_meanwhile, upload(&raced)).await;
+
+	assert_refused(result, "a key names a device created meanwhile");
+
+	Ok(())
+}
+
+fn signed_upload(
+	user_id: &UserId,
+	[root, self_signing, user_signing]: &[Ed25519KeyPair; 3],
+) -> Result<SignedUpload> {
+	let signed = |usage, pair| {
+		let key = cross_signing_key(user_id, usage, &public_key(pair));
+
+		signed_by(root, user_id, key)
+	};
+
+	let keys = [
+		cross_signing_key(user_id, "master", &public_key(root)),
+		signed("self_signing", self_signing)?,
+		signed("user_signing", user_signing)?,
+	];
+
+	let upload = keys.map(|key| Some(Raw::from_json_value(&key)));
+
+	Ok(upload)
+}
+
+fn signed_by(signer: &Ed25519KeyPair, user_id: &UserId, mut key: Value) -> Result<Value> {
+	let canonical = to_canonical_json_string_for_signing(&to_canonical_object(&key)?)?;
+	let signature = signer.sign(canonical.as_bytes()).base64();
+	let key_id = format!("ed25519:{}", public_key(signer));
+
+	key["signatures"] = json!({user_id: {key_id: signature}});
+
+	Ok(key)
 }
 
 #[tokio::test]
@@ -312,12 +542,10 @@ async fn cross_signing_upload_waits_for_its_key_rows() -> Result {
 	let services = &fixture.services;
 	let (users, keyid_key) = (&services.users, &services.db["keyid_key"]);
 	let user_id = user_id!("@cross-signing:localhost");
-	let key_ids = ["ROOT", "SELF", "USER"].map(|version| public_key(&key_pair(version)));
-	let [root_key, self_key, user_key] = &key_ids;
-	let key = |usage, key_id: &str| from_value(cross_signing_key(user_id, usage, key_id));
-	let root = Some(key("master", root_key)?);
-	let self_signing = Some(key("self_signing", self_key)?);
-	let user_signing = Some(key("user_signing", user_key)?);
+	let pairs = ["ROOT", "SELF", "USER"].map(key_pair);
+	let key_ids = pairs.each_ref().map(public_key);
+	let [_, self_key, _] = &key_ids;
+	let [root, self_signing, user_signing] = signed_upload(user_id, &pairs)?;
 
 	users.create(user_id, None, None).await?;
 
@@ -399,6 +627,40 @@ async fn remote_master_key_keeps_our_signatures() -> Result {
 			.is_cross_signing_key_id(user_id, &root_key)
 			.await?
 	);
+
+	let update = async |key: &Value| -> Result<Value> {
+		users
+			.add_cross_signing_keys(
+				user_id,
+				&Some(Raw::from_json_value(key)),
+				&None,
+				&None,
+				false,
+			)
+			.await?;
+
+		keyid_key.qry(&root_row).await.deserialized()
+	};
+
+	// An update the other server pushes carries none of ours either.
+	let same = root(json!({user_id: {"ed25519:REMOTE": "theirs"}}));
+
+	assert_eq!(update(&same).await?, stored, "an update of the same key lost signatures");
+
+	let corrected = root(json!({user_id: {"ed25519:REMOTE": "corrected"},
+		ours: {"ed25519:OURS": "unchecked"}}));
+
+	let mut expected = stored.clone();
+
+	expected["signatures"][user_id.as_str()]["ed25519:REMOTE"] = json!("corrected");
+
+	assert_eq!(update(&corrected).await?, expected, "the owner's signature, and ours");
+
+	let mut changed = root(json!({user_id: {"ed25519:REMOTE": "new"}}));
+
+	changed["added"] = json!("covered by signatures");
+
+	assert_eq!(update(&changed).await?, changed, "void signatures kept, or a field lost");
 
 	Ok(())
 }
@@ -607,6 +869,66 @@ async fn browser_session_waits_out_a_password_write() -> Result {
 		.expect("the current password starts a session");
 
 	assert_eq!(users.find_browser_session(&session.token).await, Some(owner));
+
+	Ok(())
+}
+
+/// A bad entry drops out of an ignore list and the rest stay in force.
+///
+/// Each list is stored as a client's would be. The bad key is one that Element
+/// Web and Cinny accept, and a cleared list or one that is no map ignores nobody.
+#[tokio::test]
+async fn a_bad_ignore_entry_drops_out_alone() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let user = user_id!("@ignorer:localhost");
+	let good = user_id!("@good:example.org");
+	let kind = "m.ignored_user_list";
+	let unset = services.users.try_ignored_users(user).await?;
+
+	assert!(unset.is_none(), "a list never set: {unset:?}");
+
+	let lists: [(Value, &[&UserId]); 5] = [
+		(json!({}), &[]),
+		(json!({"ignored_users": []}), &[]),
+		(json!({"ignored_users": {"@good:example.org": null}}), &[good]),
+		(json!({"ignored_users": {"@good:example.org": {}}}), &[good]),
+		(
+			json!({"ignored_users": {"@good:example.org": {}, "@typo:example.org,": {}}}),
+			&[good],
+		),
+	];
+
+	for (content, expected) in lists {
+		let event = json!({"type": kind, "content": content});
+
+		services
+			.account_data
+			.update(None, user, kind.into(), &event)
+			.await?;
+
+		let ignored = services
+			.users
+			.try_ignored_users(user)
+			.await
+			.map_err(|error| error.to_string())
+			.map(|list| list.map(|list| list.ignored_users.into_keys().collect::<Vec<_>>()));
+
+		let expected = expected
+			.iter()
+			.copied()
+			.map(ToOwned::to_owned)
+			.collect();
+
+		assert_eq!(ignored, Ok(Some(expected)), "{event}");
+	}
+
+	let permission = services.users.invite_permission(good, user).await;
+
+	assert_eq!(permission, InvitePermission::Ignore, "an invite past the bad entry");
 
 	Ok(())
 }

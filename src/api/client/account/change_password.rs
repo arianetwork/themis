@@ -3,11 +3,12 @@ use ruma::{
 	OwnedUserId,
 	api::client::{
 		account::change_password,
-		uiaa::{AuthData, EmailIdentity, ThirdpartyIdCredentials},
+		uiaa::{AuthData, AuthFlow, AuthType, EmailIdentity, ThirdpartyIdCredentials, UiaaInfo},
 	},
 	thirdparty::Medium,
 };
-use tuwunel_core::{Err, Error, Result, info};
+use serde_json::{json, value::to_raw_value};
+use tuwunel_core::{Err, Error, Result, err, info, utils::OptionExt};
 
 use crate::{ClientIp, Ruma, router::auth_uiaa};
 
@@ -17,8 +18,11 @@ use crate::{ClientIp, Ruma, router::auth_uiaa};
 ///
 /// - Authenticated changes require UIAA to verify the current user
 /// - Logged-out resets consume a validated email proof and derive the target
-///   from its reverse binding
+///   from its reverse binding; without one, the answer names it as the way to
+///   authenticate
 /// - Changes the password of the authenticated or proof-bound user
+/// - Refused while password login is off, since the new password could not sign
+///   in
 /// - The password hash is calculated using argon2 with 32 character salt, the
 ///   plain password is
 /// not saved
@@ -37,10 +41,18 @@ pub(crate) async fn change_password_route(
 	ClientIp(client): ClientIp,
 	body: Ruma<change_password::v3::Request>,
 ) -> Result<change_password::v3::Response> {
+	// Ahead of the match, which spends an emailed proof.
+	if !services.config.authentication.login.with_password {
+		return Err!(Request(Forbidden("Password login is disabled on this server.")));
+	}
+
 	let sender_user = match (body.sender_user.as_ref(), body.auth.as_ref()) {
 		| (None, Some(AuthData::EmailIdentity(EmailIdentity { thirdparty_id_creds, .. }))) =>
 			redeem_password_reset(services, thirdparty_id_creds).await?,
-		| (None, _) => return Err!(Request(MissingToken("Missing access token."))),
+		// With no mail relay there is no proof to ask for.
+		| (None, _) if !services.sendmail.is_enabled() => return Err(missing_token()),
+		| (None, auth) =>
+			return Err(ask_for_email_proof(auth.map(|_| missing_token()).as_ref())),
 		| (Some(_), _) => auth_uiaa(&services, &body).await?,
 	};
 
@@ -67,6 +79,12 @@ pub(crate) async fn change_password_route(
 	Ok(change_password::v3::Response {})
 }
 
+/// Redeems the email proof of a signed-out reset for the account it is bound
+/// to.
+///
+/// Every way a proof can fail gets one answer, so it tells a stranger nothing
+/// about the address or the account. A deactivated account is told so, since
+/// the proof held.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn redeem_password_reset(
 	services: crate::State,
@@ -77,28 +95,48 @@ async fn redeem_password_reset(
 		.redeem_validated(creds.sid.as_str(), creds.client_secret.as_str())
 		.await
 	{
-		| Ok(association) => association,
-		| Err(error) if error.is_not_found() || matches!(&error, Error::Request(..)) => {
-			return Err!(Request(Forbidden("Invalid email identity proof.")));
-		},
+		| Ok(association) => Some(association),
+		| Err(error) if error.is_not_found() || matches!(&error, Error::Request(..)) => None,
 		| Err(error) => return Err(error),
 	};
 
-	if association.medium != Medium::Email {
-		return Err!(Request(Forbidden("Invalid email identity proof.")));
-	}
+	let user_id = association
+		.filter(|association| association.medium == Medium::Email)
+		.map_async(async |association| {
+			services
+				.threepid
+				.user_id_for_email(&association.address)
+				.await
+		})
+		.await
+		.transpose()?
+		.flatten()
+		.ok_or_else(|| {
+			// Clients wait for this code while the link in the mail is unopened.
+			let refused = err!(Request(Unauthorized("Invalid email identity proof.")));
 
-	let Some(user_id) = services
-		.threepid
-		.user_id_for_email(&association.address)
-		.await?
-	else {
-		return Err!(Request(Forbidden("Invalid email identity proof.")));
-	};
+			ask_for_email_proof(Some(&refused))
+		})?;
 
 	// Deactivation keeps the email binding, and setting a password would
 	// reactivate the account.
 	services.users.deactivated_check(&user_id).await?;
 
 	Ok(user_id)
+}
+
+fn missing_token() -> Error { err!(Request(MissingToken("Missing access token."))) }
+
+/// Asks a signed-out caller for an email proof, naming what was wrong with the
+/// request if anything was.
+///
+/// It gives no session: the proof travels whole in each request, and a caller
+/// nobody knows should not make the server store anything.
+fn ask_for_email_proof(refused: Option<&Error>) -> Error {
+	Error::Uiaa(UiaaInfo {
+		flows: vec![AuthFlow::new(vec![AuthType::EmailIdentity])],
+		params: to_raw_value(&json!({})).ok(),
+		auth_error: refused.map(Error::client_body).map(Box::new),
+		..Default::default()
+	})
 }

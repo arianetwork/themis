@@ -13,13 +13,12 @@ use std::{
 use axum::{
 	Json, Router,
 	body::Bytes,
-	extract::State,
+	extract::{Path, State},
 	http::StatusCode,
-	routing::{get, put},
+	routing::{get, post, put},
 };
-use futures::TryStreamExt;
 use reqwest::Method;
-use serde_json::{Value, from_str, json, value::to_raw_value};
+use serde_json::{Value, from_str, json, to_vec, value::to_raw_value};
 use tokio::sync::Notify;
 use tuwunel_core::{
 	Err, Result, implement,
@@ -35,19 +34,20 @@ use tuwunel_core::{
 		events::room::member::{MembershipState, RoomMemberEventContent},
 		signatures::Ed25519KeyPair,
 	},
-	utils::{TryReadyExt, future::within},
+	utils::future::within,
 };
 use tuwunel_matrix::{
 	pdu::{PduBuilder, into_outgoing_federation},
 	room_version::rules,
 };
-use tuwunel_service::Services;
+use tuwunel_service::{Services, sending::EduBuf};
 
 use self::{
 	client::{Client, poll_until, register},
 	exchange::{Carried, accept, carried, invite_answer, transaction},
 	federation::{send_as, submit},
 	fixture::boot,
+	last_leave::{Leaves, last_leave, make_leave, policy_sign, send_leave},
 	latest::latest,
 	membership_pdu::prepare,
 	obligations::drained,
@@ -57,6 +57,10 @@ use self::{
 	sign::sign,
 	state_cache::membership_update,
 	stub::{Stub, serve},
+	typing::{
+		Transaction, a_refused_transaction_is_retried_under_its_id,
+		a_repeated_typing_notice_gets_its_own_transaction,
+	},
 };
 
 mod client;
@@ -74,6 +78,9 @@ mod event;
 
 #[path = "fixture/exchange.rs"]
 mod exchange;
+
+#[path = "federation_fanout/last_leave.rs"]
+mod last_leave;
 
 #[path = "fixture/latest.rs"]
 mod latest;
@@ -107,8 +114,8 @@ mod state_cache;
 #[path = "fixture/stub.rs"]
 mod stub;
 
-/// An event's timeline key, as a queue row ends with it.
-type TimelineKey = Vec<u8>;
+#[path = "federation_fanout/typing.rs"]
+mod typing;
 
 const ALICE_TOKEN: &str = "federation-fanout-alice-access-token";
 const CAROL_TOKEN: &str = "federation-fanout-carol-access-token";
@@ -126,16 +133,22 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A federation peer the test plays.
 ///
-/// It serves its key, records each event a transaction to it carries, and
-/// countersigns the invites sent to its users. It accepts every other request.
+/// It serves its key, records each transaction to it and each event one
+/// carries, countersigns the invites sent to its users, and records each leave
+/// it receives from this server. It accepts every other request.
+///
 /// Once parked, it holds the next transaction until the test releases it, so
-/// later events wait queued behind the one in flight.
+/// later events wait queued behind the one in flight. Told to refuse, it
+/// answers the next transaction with a server error.
 struct Peer {
 	name: OwnedServerName,
 	key: Ed25519KeyPair,
 	keys: CanonicalJsonObject,
 	room_version: RoomVersionId,
 	received: Mutex<Vec<Carried>>,
+	transactions: Mutex<Vec<Transaction>>,
+	leaves: Leaves,
+	refuse: AtomicBool,
 	park: AtomicBool,
 	arrived: Notify,
 	release: Notify,
@@ -149,21 +162,22 @@ struct Peer {
 /// the membership routes reach the room's servers, as does a countersigned
 /// invite. The invitee's server receives no second copy of the invite. A
 /// threaded reply to an unknown root reaches them although its thread effect
-/// fails, and its retry sends no other event.
+/// fails, and its retry sends no other event. An unsignable event or EDU does
+/// not delay the other events queued with it. A repeated typing notice goes out
+/// under an ID of its own, and a retried one under the ID it had.
 #[test]
 fn events_reach_the_servers_their_producers_name() -> Result {
 	boot("federation-fanout", OPTIONS, fan_out)
 }
 
-/// A room's last local leave is queued for its servers before the room is
+/// The last local member's leave reaches another server before the room is
 /// purged.
 ///
-/// The purge hands the room's outstanding federation records off before it
-/// sweeps them, so the leave's queue rows exist as the purge begins. Its
-/// delivery still races the purge, which deletes the event a later send
-/// would read.
+/// The purge would delete a leave still queued here, so it goes out through
+/// another server in the room by the time the request answers. A server whose
+/// template is for another event is passed over for the next.
 #[test]
-fn the_last_leave_is_queued_before_its_purge() -> Result {
+fn the_last_leave_reaches_the_room_before_its_purge() -> Result {
 	let options = OPTIONS
 		.into_iter()
 		.chain(["rooms.delete_after_leave=true"]);
@@ -176,8 +190,7 @@ async fn fan_out(services: &Services, base: &str) -> Result {
 	let (other, _other_stub) = peer(services, "other").await?;
 	let carol_id = register(services, "carol", CAROL_TOKEN).await?;
 
-	register(services, "alice", ALICE_TOKEN).await?;
-
+	let alice_id = register(services, "alice", ALICE_TOKEN).await?;
 	let alice = Client { services, base, token: ALICE_TOKEN };
 	let room_id = alice
 		.create_room(&json!({ "preset": "public_chat" }))
@@ -189,7 +202,12 @@ async fn fan_out(services: &Services, base: &str) -> Result {
 	a_kick_reaches_the_kicked_members_server(&alice, [&room_peer, &other], &room_id).await?;
 	the_membership_routes_reach_the_room(&alice, &room_peer, &carol_id, &room_id).await?;
 	an_invite_reaches_the_room_alone(&alice, [&room_peer, &other], &room_id).await?;
-	a_reply_whose_thread_fails_is_sent_once(&alice, &room_peer, &room_id).await
+	a_reply_whose_thread_fails_is_sent_once(&alice, &room_peer, &room_id).await?;
+	what_cannot_be_signed_holds_nothing_back(&alice, &room_peer, &room_id).await?;
+	a_repeated_typing_notice_gets_its_own_transaction(services, &room_peer, &alice_id, &room_id)
+		.await?;
+
+	a_refused_transaction_is_retried_under_its_id(services, &room_peer, &alice_id, &room_id).await
 }
 
 /// A peer's join, delivered in its transaction, is stored and queued for no
@@ -370,92 +388,81 @@ async fn a_reply_whose_thread_fails_is_sent_once(
 	Ok(())
 }
 
-/// The last local member's leave is queued for the room's servers by the time
-/// the room is purged, with no record left.
+/// An event nested too deeply to sign and an EDU with a fractional number are
+/// left out of the transaction that carries what was queued beside them.
 ///
-/// A transaction to the peer held in flight, carrying the message sent before
-/// the leave, keeps the leave's row waiting, so it is still there once the
-/// leave's request has purged the room. Released, the sender drops the row,
-/// whose event the purge deleted.
-async fn last_leave(services: &Services, base: &str) -> Result {
-	let (peer, _stub) = peer(services, "room").await?;
-
-	register(services, "alice", ALICE_TOKEN).await?;
-
-	let alice = Client { services, base, token: ALICE_TOKEN };
-	let room_id = alice
-		.create_room(&json!({ "preset": "public_chat" }))
-		.await?;
-
-	peer.join(services, base, &room_id, "member")
-		.await?;
+/// Both are queued as an older version could have left them, behind a
+/// transaction held in flight, so one transaction takes up all three.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn what_cannot_be_signed_holds_nothing_back(
+	alice: &Client<'_>,
+	peer: &Peer,
+	room_id: &RoomId,
+) -> Result {
+	let services = alice.services;
+	let mark = peer.mark();
 
 	peer.park.store(true, Ordering::Release);
 
 	let held = alice
-		.send_text(&room_id, "held", "held in flight")
+		.send_text(room_id, "unsigned-held", "held in flight")
 		.await?;
-
-	let held_id = services.timeline.get_pdu_id(&held).await?;
 
 	within(DELIVERY_TIMEOUT, peer.arrived.notified(), "no transaction reached the peer").await?;
 
-	alice.act(&room_id, "leave").await?;
+	let deep = alice
+		.send_text(room_id, "unsigned-deep", "deep")
+		.await?;
+
+	let last = alice
+		.send_text(room_id, "unsigned-last", "last")
+		.await?;
+
 	drained(services).await;
 
-	let purged = services
-		.short
-		.get_shortroomid(&room_id)
-		.await
-		.is_err();
+	let pdu_id = services.timeline.get_pdu_id(&deep).await?;
+	let stored = services.timeline.get_pdu_json(&deep).await?;
 
-	let waiting = waiting_pdus(services, &peer.name).await?;
-	let carried = peer.has(&held);
+	services
+		.timeline
+		.replace_pdu(&pdu_id, &with_content(stored, nested(125)))
+		.await?;
+
+	let edu = json!({ "edu_type": "m.test", "content": { "n": 1.5 } });
+	let edu = to_vec(&edu).map(EduBuf::from_vec)?;
+
+	services
+		.sending
+		.send_edu_server(&peer.name, edu)?;
 
 	peer.release.notify_one();
+	peer.delivered(&last, 1).await?;
 
-	let dropped = async || {
-		waiting_pdus(services, &peer.name)
-			.await
-			.is_ok_and(|rows| rows.is_empty())
-	};
+	let expected: Vec<_> = [held, last]
+		.into_iter()
+		.sorted_unstable()
+		.collect();
 
-	let left = waiting
-		.iter()
-		.all(|row| row.starts_with(&held_id.shortroomid()) && row != held_id.as_bytes());
-
-	assert!(purged, "the room was not purged");
-	assert!(carried, "the transaction held in flight carries the message");
-	assert_eq!(waiting.len(), 1, "one event of the room waits behind it");
-	assert!(left, "the room's one event after the message, its leave");
-	assert!(poll_until(DELIVERY_TIMEOUT, dropped).await, "the purged leave stayed queued");
+	assert_eq!(peer.distinct_since(mark), expected, "the peer got another event");
 
 	Ok(())
 }
 
-/// Returns the events waiting in a server's queue behind any transaction in
-/// flight, as their timeline keys.
+fn with_content(
+	mut event: CanonicalJsonObject,
+	content: CanonicalJsonObject,
+) -> CanonicalJsonObject {
+	event.insert("content".into(), content.into());
+	event
+}
+
+/// Builds an object nesting `levels` containers, counting itself.
 ///
-/// A row holding an event has an empty value; any other holds an EDU.
-async fn waiting_pdus(services: &Services, server: &ServerName) -> Result<Vec<TimelineKey>> {
-	let prefix: Vec<u8> = server
-		.as_bytes()
-		.iter()
-		.copied()
-		.chain([0xFF])
-		.collect();
+/// The least it builds is an empty object, one container, for zero as for one.
+fn nested(levels: usize) -> CanonicalJsonObject {
+	let wrapped = 1..levels;
 
-	services.db["servernameevent_data"]
-		.raw_stream_prefix(&prefix)
-		.ready_try_filter_map(|(key, value)| {
-			let event = key
-				.strip_prefix(prefix.as_slice())
-				.filter(|_| value.is_empty());
-
-			Ok(event.map(<[u8]>::to_vec))
-		})
-		.try_collect()
-		.await
+	wrapped.fold(CanonicalJsonObject::new(), |inner, _| [("n".into(), inner.into())].into())
 }
 
 fn submitted((status, body): (u16, String)) -> Result {
@@ -514,6 +521,9 @@ async fn peer(services: &Services, version: &str) -> Result<(Arc<Peer>, Stub)> {
 		key,
 		room_version,
 		received: Mutex::default(),
+		transactions: Mutex::default(),
+		leaves: Leaves::new()?,
+		refuse: AtomicBool::new(false),
 		park: AtomicBool::new(false),
 		arrived: Notify::new(),
 		release: Notify::new(),
@@ -523,6 +533,9 @@ async fn peer(services: &Services, version: &str) -> Result<(Arc<Peer>, Stub)> {
 		.route("/_matrix/key/v2/server", get(server_keys))
 		.route("/_matrix/federation/v1/send/{txn_id}", put(receive))
 		.route("/_matrix/federation/v2/invite/{*rest}", put(countersign))
+		.route("/_matrix/federation/v1/make_leave/{room_id}/{user_id}", get(make_leave))
+		.route("/_matrix/federation/v2/send_leave/{room_id}/{event_id}", put(send_leave))
+		.route("/_matrix/policy/v1/sign", post(policy_sign))
 		.fallback(accept)
 		.with_state(peer.clone());
 
@@ -632,11 +645,25 @@ async fn server_keys(State(peer): State<Arc<Peer>>) -> Json<CanonicalJsonObject>
 	Json(peer.keys.clone())
 }
 
-/// Records the events a transaction to the peer carries and accepts them.
+/// Records a transaction to the peer with the events it carries, and accepts
+/// it unless told to refuse.
 ///
 /// When parked, it records the events and signals their arrival before it
 /// waits for the test's release, and answers only after that.
-async fn receive(State(peer): State<Arc<Peer>>, body: Bytes) -> Json<Value> {
+async fn receive(
+	State(peer): State<Arc<Peer>>,
+	Path(id): Path<String>,
+	body: Bytes,
+) -> (StatusCode, Json<Value>) {
+	peer.transactions
+		.lock()
+		.expect("received transactions")
+		.push(Transaction::new(id, &body));
+
+	if peer.refuse.swap(false, Ordering::AcqRel) {
+		return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+	}
+
 	peer.received
 		.lock()
 		.expect("received events")
@@ -647,7 +674,7 @@ async fn receive(State(peer): State<Arc<Peer>>, body: Bytes) -> Json<Value> {
 		peer.release.notified().await;
 	}
 
-	accept().await
+	(StatusCode::OK, accept().await)
 }
 
 async fn countersign(State(peer): State<Arc<Peer>>, body: Bytes) -> (StatusCode, Json<Value>) {

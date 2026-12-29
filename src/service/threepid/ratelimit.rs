@@ -6,11 +6,10 @@
 
 use std::{borrow::Borrow, hash::Hash, net::IpAddr, time::Instant};
 
-use http::StatusCode;
-use ruma::api::error::{ErrorKind, LimitExceededErrorData};
-use tuwunel_core::{Error, Result, implement};
+use tuwunel_core::{Error, Result, implement, utils::time::until_token};
 
 use super::{EmailKey, Ratelimiter};
+use crate::login_ratelimit::address_key;
 
 /// Refills per second on each requestToken bucket; a generous burst absorbs a
 /// real client's retries while bounding sustained spray.
@@ -31,13 +30,15 @@ mod tests;
 /// `http.ip_source`, else the TCP peer), never a header the client chose. A
 /// loopback peer with no header source configured may stand for every client
 /// of a local proxy and is not limited here; the target-address axis still
-/// applies. Exhausted buckets return a rate-limit error without a retry
-/// interval.
+/// applies. IPv6 clients in one /64 share an allowance. An exhausted bucket's
+/// error names the wait for its next token.
 #[implement(super::Service)]
 pub fn check_ip_rate_limit(&self, client: IpAddr) -> Result {
 	if !self.ip_source.identifies_client(client) {
 		return Ok(());
 	}
+
+	let client = address_key(client);
 
 	check_bucket(&self.ip_ratelimiter, &client, || client, RC_PER_SECOND, RC_BURST)
 }
@@ -45,7 +46,7 @@ pub fn check_ip_rate_limit(&self, client: IpAddr) -> Result {
 /// Applies the verification-request limit for one target address.
 ///
 /// This axis bounds many sources attempting the same exact address key.
-/// Exhausted buckets return a rate-limit error without a retry interval.
+/// An exhausted bucket's error names the wait for its next token.
 #[implement(super::Service)]
 pub fn check_address_rate_limit(&self, address: &str) -> Result {
 	check_bucket(
@@ -57,7 +58,11 @@ pub fn check_address_rate_limit(&self, address: &str) -> Result {
 	)
 }
 
-fn check_bucket<K, Q>(
+/// Takes one request from the bucket of `key`.
+///
+/// A key without a bucket gets a full one under the owned key `make_key` returns.
+/// An empty bucket refuses, with an error that names the wait for its next token.
+pub(crate) fn check_bucket<K, Q>(
 	table: &Ratelimiter<K>,
 	key: &Q,
 	make_key: impl FnOnce() -> K,
@@ -138,11 +143,9 @@ fn debit_bucket(bucket: &mut (Instant, f64), rate: f64, burst: f64, now: Instant
 		.min(burst);
 
 	if new_tokens < 1.0 {
-		return Err(Error::Request(
-			ErrorKind::LimitExceeded(LimitExceededErrorData { retry_after: None }),
-			"Too many verification requests.".into(),
-			StatusCode::TOO_MANY_REQUESTS,
-		));
+		let wait = until_token(rate, new_tokens);
+
+		return Err(Error::limit_exceeded(wait, "Too many requests."));
 	}
 
 	*last_time = now;

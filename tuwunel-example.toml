@@ -644,6 +644,9 @@
 # Sets appservice URL read and total timeouts in seconds, defaulting to
 # 35 because appservices are generally hosted on the same network.
 #
+# A query for a room alias in an appservice's namespace gets up to three
+# attempts within this time.
+#
 #timeout = 35
 
 # Sets the appservice URL idle connection-pool timeout in seconds.
@@ -665,9 +668,9 @@
 # `[global.ldap]`.
 #
 # Tips:
-# - Startup refuses an empty `emergency_password` and the example value
-#   shown below; while `ldap.enable` is true the emergency password is
-#   ignored with a warning.
+# - Startup refuses an `emergency_password` that is empty, `*` or the
+#   example value shown below; while `ldap.enable` is true the emergency
+#   password is ignored with a warning.
 # - `mas_secret` only authorizes Matrix Authentication Service provisioning
 #   calls under `/_synapse/mas/`. Signing in through MAS also needs an
 #   `[[global.identity_provider]]` entry with `brand = "MAS"`; startup warns
@@ -705,19 +708,22 @@
 # For clients supporting refresh tokens, the access token supplied at
 # login is invalidated after this interval, soft-logging out the client
 # until it refreshes. Under `jwt.expire_access_token`, a JWT login expires
-# the same way and needs a fresh JWT instead.
+# the same way and needs a fresh JWT instead. A refresh does not end the
+# earlier access token, so this also bounds how long a leaked one works.
 #
 # reloadable: yes
 #
 #access_token_ttl = 604800
 
-# Allows emergency login to the server bot account, currently `@conduit`.
+# Allows emergency login to the server bot account, `@conduit` by default.
 #
 # Use it for troubleshooting such as recovering or recreating the admin
 # room or inviting yourself back. Other recovery methods are described in
 # the [admin-room troubleshooting
 # guide](https://tuwunel.chat/troubleshooting/matrix.html#lost-access-to-admin-room).
-# Unsetting this password logs out all sessions for security.
+#
+# Afterward, remove the option and restart the server. The restart logs
+# out every session of the server bot account. A config reload does not.
 #
 # example: "F670$2CP@Hw8mG7RY1$%!#Ic7YA"
 #
@@ -802,7 +808,8 @@
 #
 # Tips:
 # - `with_password = false` also turns off `[global.ldap]` sign-in, which
-#   arrives as a password login, and refuses password registration.
+#   arrives as a password login, and refuses password registration and
+#   password changes.
 # - JWT login is switched on by `jwt.enable`, not here; password attempt
 #   limits live in `[global.rate_limiting.login]`.
 #
@@ -820,8 +827,9 @@
 
 # Enables the login-token route to accept tokens.
 #
-# The server can generate tokens for authorization flows such as SSO,
-# which disabling this may break. This differs from
+# A legacy single sign-on ends with such a token, so disabling this also
+# stops clients from being offered single sign-on at `/login`; signing in
+# through OAuth is unaffected. This differs from
 # `authentication.login.via_existing_session` and lacks that setting's
 # security implications: keep this enabled while disabling the other to
 # prevent clients from commanding token creation without preventing the
@@ -836,7 +844,9 @@
 # Disable this to allow only other mechanisms, such as SSO. Disabling it
 # also refuses password registration, at `/register` and on the native
 # OIDC login page, which then offers only the identity providers;
-# appservice and guest registration are unaffected.
+# appservice and guest registration are unaffected. Users can no longer
+# change or reset their own password either, though an administrator still
+# can reset it.
 #
 # reloadable: yes
 #
@@ -846,7 +856,9 @@
 #
 # These short-lived tokens serve `m.login.token`, allowing existing
 # sessions to create new sessions. See
-# `authentication.login.via_existing_session`.
+# `authentication.login.via_existing_session`. Time a user spends on the
+# single sign-on confirmation page does not count: the token is issued
+# when they continue.
 #
 # reloadable: yes
 #
@@ -1134,8 +1146,20 @@
 # Tokens are rejected after this interval;
 # `authentication.refresh_token.idle_only` determines whether the
 # deadline slides with use or stays fixed at issuance. The default 0
-# disables refresh-token expiry entirely. A typical enabled value is
-# 259200, or three days.
+# disables refresh-token expiry entirely.
+#
+# A client may refresh only once its access token has expired, so an idle
+# lifetime has to exceed `authentication.access_token_ttl`. Twice as long
+# is always enough: 1209600, or 14 days, beside the default access token.
+# A lifetime too short to keep a session in use alive is raised, with a
+# warning. To keep a short idle limit, set
+# `authentication.access_token_ttl` to half of it or less. An idle session
+# ends between this lifetime less `authentication.access_token_ttl` and
+# this lifetime after its last use.
+#
+# With `authentication.refresh_token.idle_only` false the value is used as
+# written. An access token issued before the deadline can still work until
+# it expires, up to `authentication.access_token_ttl` after it.
 #
 # reloadable: yes
 #
@@ -1224,6 +1248,9 @@
 # Tips:
 # - `capacity_modifier` also scales `rocksdb.write_buffer_capacity_mb`,
 #   but not `rocksdb.cache_capacity_mb`.
+# - Avoid shrinking a cache to a few megabytes. One that cannot hold an
+#   index block of its column, which can pass 2 MB on a large server,
+#   drops that block once unused and reads it from disk when next needed.
 #
 #[global.cache]
 
@@ -1937,18 +1964,18 @@
 
 # Enforces
 # [MSC4311](https://github.com/matrix-org/matrix-spec-proposals/pull/4311)
-# create-event validation in federated invite and knock stripped state.
+# validation of the state events sent with federated invites and knocks.
 #
 # When enabled, an invite is rejected if its `m.room.create` event is
-# missing, not a full PDU, bound to a different room, or fails signature
-# checks, and such events are dropped from knock stripped state. When
-# disabled, as by default, failures are logged but tolerated for
+# missing, or if any of its state events is not a full PDU, belongs to a
+# different room, or fails signature checks, for which missing signing keys
+# are fetched. Such create events are dropped from knock stripped state.
+# When disabled, as by default, failures are logged but tolerated for
 # ecosystem interoperability, except that for room versions 12 and later
 # a create event that is missing or that clients cannot be served, or a
-# full PDU bound cryptographically to a different room, is always
-# rejected. A full PDU in knock stripped state that fails validation is
-# always omitted, so this setting governs only legacy stripped creates
-# for knocks.
+# full PDU of a different room, is always rejected. A full PDU in knock
+# stripped state that fails validation is always omitted, so this setting
+# governs only legacy stripped creates for knocks.
 #
 # reloadable: yes
 #
@@ -2143,13 +2170,18 @@
 #
 #only_query_trusted_servers = false
 
-# Limits keys requested in each trusted-server batch query.
+# Limits how many servers' keys are requested in each trusted-server batch
+# query.
+#
+# A value of 0 is treated as 1.
 #
 # reloadable: yes
 #
 #trusted_server_batch_size = 192
 
 # Limits simultaneous request batches when querying a trusted server.
+#
+# A value of 0 is treated as 1.
 #
 # reloadable: yes
 #
@@ -2174,15 +2206,14 @@
 #
 #timeout = 25
 
-# Sets the timeout in seconds for client-initiated federation key
-# lookups.
+# Sets the longest time, in seconds, that a client's key lookup waits for
+# another server.
 #
-# This covers `/keys/query` and `/keys/claim` against remote servers and
-# should be well below `federation.transport.timeout`, so an unresponsive
-# server does not outlast the requesting client's send deadline.
-# Exceeding this bound records a transient federation failure for the
-# remote server, making subsequent lookups back off instead of blocking
-# again.
+# This covers `/keys/query` and `/keys/claim`. A client may ask for a
+# shorter wait. Keep it well below `federation.transport.timeout`, so an
+# unresponsive server does not outlast the requesting client's send
+# deadline. A server that exceeds it is reported to the client as
+# unreachable, and nothing is recorded against it.
 #
 #keys_timeout = 8
 
@@ -2228,6 +2259,10 @@
 #receive_timeout = 75
 
 # Sets the maximum time in seconds to process a client request.
+#
+# A request over the limit is dropped and answered with `504`.
+#
+# reloadable: yes
 #
 #request_timeout = 240
 
@@ -2422,13 +2457,16 @@
 #     issuer_url = "https://sso.example.com/realms/example"
 #
 # Tips:
-# - With several providers, mark one `default = true`; otherwise the first
-#   entry serves the bare SSO redirect, and startup warns unless
+# - With several providers, mark one `default = true`; otherwise startup warns
+#   and the bare SSO redirect asks the user to choose one, unless
+#   `authentication.login.single_sso` or
 #   `authentication.login.sso_custom_providers_page` is set.
 # - Discovery runs on first use, not at startup: a missing `issuer_url`, or
 #   one that differs from the issuer the provider reports, fails sign-in.
 # - New accounts from a provider follow its `registration` key, not
 #   `registration.enable`.
+# - A configuration reload applies changes to these entries from the next
+#   sign-in on.
 #
 #[[global.identity_provider]]
 
@@ -2457,6 +2495,12 @@
 # there is a single provider configured for a `brand`. Note carefully that
 # multiple providers configured with the same `brand` is not an error and
 # this provider will simply not be found when querying by `brand`.
+#
+# Clients are given this ID when it is 1 to 255 characters from `0-9 a-z
+# A-Z . _ ~ -`, the set the Matrix specification allows. Otherwise they are
+# given its SHA-256 digest in URL-safe base64. Links, sessions and the
+# callback URL keep the `client_id`, and a sign-in that names either one
+# finds this provider.
 #
 #client_id =
 
@@ -2500,8 +2544,9 @@
 # old derived URL rejects until the new one is registered there. A
 # `callback_url` naming the legacy path
 # `/_matrix/client/unstable/login/sso/callback/<client_id>` keeps working
-# until 3.0 with a startup warning. A change takes effect on restart, not
-# on reload.
+# until 3.0 with a startup warning. Its route is mounted at startup only
+# if a provider needs it then, so changing `callback_url` to the legacy
+# path may take a restart; a reload applies any other change.
 #
 #callback_url =
 
@@ -2512,11 +2557,11 @@
 # endpoint (note the url lacks a trailing `client_id`).
 #
 # When only one identity_provider is configured it will be interpreted
-# as the default and this does not need to be set. Otherwise a default
-# *must* be selected for some clients (e.g. fluffychat) to work properly
-# when the above conditions require it. To operate out-of-the-box we
-# default to one configured provider if none are explicitly default; a
-# warning will be logged on startup for this condition.
+# as the default and this does not need to be set. With several and none
+# marked, that endpoint shows a page where the user chooses one. A flow
+# that cannot ask takes the first configured provider, such as an OAuth
+# sign-in without the built-in login page. A warning is logged on startup
+# for this condition.
 #
 # (EXPERIMENTAL) Multiple providers can be set to default. All providers
 # configured with this option set to `true` will associate with the same
@@ -2535,10 +2580,11 @@
 #
 #name =
 
-# Optional icon for the provider. The canonical providers have a default
-# icon based on the `brand` supplied above when this is not supplied. Note
-# that it uses an MXC url which is curious in the auth-media era and may
-# not be reliable.
+# Optional icon for the provider, as the `mxc://` address of an image.
+#
+# Clients get no icon without one. An address in another form is left out,
+# with a warning at startup and at a configuration reload. Clients that
+# load media only once signed in may not show it.
 #
 #icon =
 
@@ -2747,6 +2793,11 @@
 # `extra_authorization_parameters` still applies in that case. An
 # action-derived `prompt` takes precedence over one configured there.
 #
+# `prompt=create` in a request to this server's own authorization endpoint
+# is forwarded in the same way. Clients are told that they may send it when
+# this is the default provider, its `registration` is enabled, and
+# `authentication.oidc.native_auth` is disabled.
+#
 # Leave this disabled unless the provider supports the `prompt=create`
 # registration extension; a provider that does not may reject or ignore
 # the request.
@@ -2876,9 +2927,10 @@
 #
 #validate_exp = true
 
-# Validate not-before time of the token when present. Whether or not it is
-# required depends on require_nbf, but when present this ensures the token
-# is not used before a time.
+# Validate the not-before and issued-at times of the token when present.
+#
+# This ensures the token is not used before either time. Whether or not a
+# not-before time is required depends on require_nbf.
 #
 # reloadable: yes
 #
@@ -2969,6 +3021,9 @@
 #bind_password_file = ""
 
 # Search filter to limit user searches.
+#
+# The server adds the match on `uid_attribute`, so the filter need not
+# name the user.
 #
 # You can use the variable `{username}` that will be replaced by the
 # entered username for more complex filters.
@@ -3281,7 +3336,9 @@
 # blocks reserved for privileged processes. Media is stored beside the
 # database by default, and a full disk prevents database writes, so
 # uploads stop first with M_RESOURCE_LIMIT_EXCEEDED and resume when space
-# returns. Remote media, URL previews, and thumbnails are never refused.
+# returns. While space is short, remote media is served without being
+# stored, except through the legacy endpoints. URL previews and thumbnails
+# are made and stored regardless.
 # Accepts an integer byte count or an SI/IEC string such as "10 GiB"; 0
 # disables the check for cases such as a network mount reporting no free
 # space.
@@ -3363,6 +3420,12 @@
 # corresponding database entries. This is disabled by default because
 # accidentally moving the directory or making it inaccessible would
 # otherwise lose database metadata.
+#
+# Nothing is removed at a start that finds none of the recorded files in
+# `<database_path>/media`, or while `media.storage_providers` selects
+# anything other than that directory. This protects only the first start
+# without the directory's volume: files stored after it land in the empty
+# directory, and the next start removes the metadata of everything else.
 #
 #prune_missing = false
 
@@ -3449,8 +3512,9 @@
 #     secret = "SECRET_ACCESS_KEY"
 #
 # Tips:
-# - The import runs once and is then recorded as done; changing these
-#   keys afterwards has no effect.
+# - The import is recorded as done once it has found at least one file;
+#   changing these keys after that has no effect. An import that found
+#   none of the files logs a warning and runs again at the next start.
 # - The source provider needs no entry in `media.storage_providers`.
 #   Keep it out of that list, and keep the list non-empty, so imported
 #   files are not also written back into the source.
@@ -3750,7 +3814,7 @@
 # external program named in `command`, such as `ffmpeg`, which must be
 # installed where the server runs; the frame it writes is then
 # thumbnailed under the limits of `[global.media.thumbnail]`. With
-# `command` empty (the default), videos are served without a thumbnail.
+# `command` empty (the default), videos have no thumbnail.
 #
 # Tips:
 # - The published container images hold only the `tuwunel` binary and a
@@ -3776,7 +3840,7 @@
 # substitutes `{input}` with the temporary source-video path and
 # `{width}` and `{height}` with the requested dimensions. The program
 # writes one frame to standard output as PNG, JPEG, WebP, or GIF; an
-# empty list serves videos without thumbnails.
+# empty list leaves videos without thumbnails.
 #
 # reloadable: yes
 # example: [
@@ -3791,8 +3855,8 @@
 #
 # One deadline covers waiting for a slot, staging the video, and running
 # the program, preventing queueing from multiplying the timeout. Expiry
-# kills the program and anything it spawned, then serves the video
-# without a thumbnail. Extraction requires a nonempty
+# kills the program and anything it spawned, then refuses the
+# thumbnail. Extraction requires a nonempty
 # `media.video_thumbnail.command`.
 #
 # reloadable: yes
@@ -3811,7 +3875,7 @@
 
 # Limits the byte size of staged videos and extracted frames.
 #
-# Oversized videos are served without thumbnails rather than staged, and
+# Oversized videos get no thumbnail rather than being staged, and
 # oversized frames are refused rather than decoded from truncated data.
 # Accepts an integer byte count or an SI/IEC string such as "128 MiB".
 # Extraction requires a nonempty `media.video_thumbnail.command`.
@@ -4653,8 +4717,11 @@
 # `registration.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse`
 # to be true.
 #
+# Use 1 to 64 letters, digits and `.`, `_`, `~` or `-`. Clients need not
+# accept another token, so startup warns about one.
+#
 # reloadable: yes
-# example: "o&^uCtes4HPf0Vu@F20jQeeWE7"
+# example: "o.uCtes4HPf0Vu~F20jQeeWE7"
 #
 #token =
 
@@ -4662,6 +4729,11 @@
 #
 # Separate multiple tokens with whitespace. The file must be nonempty and
 # accessible to the server.
+#
+# While the file yields no token, registration still asks for one and
+# accepts only `registration.token` or a token issued by an administrator.
+# Consent to open registration does not lift this. Put a token in the file
+# or remove this setting.
 #
 # reloadable: yes
 # example: "/etc/tuwunel/.reg_token"
@@ -4805,6 +4877,10 @@
 # any `[global.registration_terms.<ID>]` block makes registration
 # require an `m.login.terms` stage listing every such document; the
 # `<ID>` is the policy id sent to clients.
+#
+# Use 1 to 255 characters from `0-9 a-z A-Z . _ ~ -`. Any other character
+# is published as `-`, and startup and a configuration reload warn about
+# it.
 #
 # example: "1.2"
 # reloadable: yes
@@ -5178,13 +5254,14 @@
 #
 #compaction = true
 
-# Sets the level of database statistics collection from 0 to 6.
+# Sets the RocksDB statistics level from 0 to 6.
 #
-# Some admin commands that display database statistics require this setting;
-# higher levels may affect performance. Level 0 disables statistics, level 1
-# disables them in release mode and is the default, levels 2 to 3 have no
-# performance impact, levels 3 to 5 may affect performance, and level 6 collects
-# all statistics.
+# Only one effect is implemented. At level 2 or higher, RocksDB times the
+# file writes and syncs of each flush and compaction and adds the figures
+# to its log. To see them, set `rocksdb.log_level` to "info" and enable
+# `rocksdb.log_stderr`. Levels 0 and 1 measure nothing, and levels 2 to 6
+# behave alike. No level collects RocksDB's tickers or histograms, so
+# admin commands cannot show those.
 #
 #stats_level = 1
 
@@ -5574,9 +5651,12 @@
 # Limits join attempts per client join request.
 #
 # Each attempt contains one or more `make_join` requests bounded by
-# `rooms.joins.max_make_join_per_attempt` and one `send_join` request.
+# `rooms.joins.max_make_join_per_attempt` and one `send_join` request, which
+# a join through an invite sends on to the invite's other servers when it
+# fails.
 # Additional attempts let more servers act as the join server before
-# returning the last error to the client.
+# returning the last error to the client. None is made once another server
+# has refused the user, or 30 seconds after the first attempt began.
 # The default exceeds one while limiting the risk of exceeding the
 # client's request timeout, although exceeding it may sometimes be
 # unavoidable.
@@ -5679,14 +5759,10 @@
 #
 #[global.rooms.redaction]
 
-# Limits relation rows read by each thread scan during redaction.
+# Limits relation rows read to replace a redacted latest thread reply.
 #
-# Replacing a redacted latest thread reply, and correcting each of a
-# member's unread counters after a redacted reply, each read at most this
-# many rows; missing, malformed, unrelated, and redacted events consume
-# the budget before event filtering. When it runs out, the thread summary
-# is omitted and the thread's unread count may stay one too high until a
-# thread or unthreaded receipt clears it.
+# Missing, malformed, unrelated, and redacted events consume the budget
+# before event filtering. When it runs out, the thread summary is omitted.
 #
 # reloadable: yes
 #
@@ -5953,6 +6029,8 @@
 #   `well_known.client`; the reverse proxy must forward that path.
 # - The built-in OIDC sign-up page cannot collect an email address, so it
 #   refuses registration while an email is required.
+# - Changing `connection_uri` or `sender` requires a restart. Until then the
+#   change prevents the entire configuration from reloading.
 #
 #[global.smtp]
 
@@ -5975,6 +6053,7 @@
 # characters in the username or password are percent-encoded the same
 # way.
 #
+# reloadable: no
 # example: "smtps://user:pass@mail.example.com:465"
 #
 #connection_uri =
@@ -5982,6 +6061,7 @@
 # The mailbox that outbound verification messages are sent from. Accepts
 # either a bare address or a display-name form.
 #
+# reloadable: no
 # example: "Example <noreply@example.com>"
 #
 #sender =
@@ -6102,9 +6182,8 @@
 # provider.
 #
 # The check runs in the background while the server starts. If it fails,
-# the server logs an error and keeps running, then exits with status 1
-# when stopped, unless the failure coincides with shutdown. With the check
-# disabled, a provider error surfaces only when an operation hits it.
+# the server logs an error and keeps running. With the check disabled, a
+# provider error surfaces only when an operation hits it.
 # Checks are skipped in maintenance mode (`--maintenance` or
 # `--read-only`).
 #
@@ -6170,9 +6249,8 @@
 # local directory.
 #
 # The check runs in the background while the server starts. If it fails,
-# the server logs an error and keeps running, then exits with status 1
-# when stopped, unless the failure coincides with shutdown. Checks are
-# skipped in maintenance mode (`--maintenance` or `--read-only`).
+# the server logs an error and keeps running. Checks are skipped in
+# maintenance mode (`--maintenance` or `--read-only`).
 #
 #startup_check = true
 
@@ -6316,9 +6394,8 @@
 # provider.
 #
 # The check runs in the background while the server starts. If it fails,
-# the server logs an error and keeps running, then exits with status 1
-# when stopped, unless the failure coincides with shutdown. With the check
-# disabled, a provider error surfaces only when an operation hits it.
+# the server logs an error and keeps running. With the check disabled, a
+# provider error surfaces only when an operation hits it.
 #
 # Only set this to false if you expect a provider to be down at startup or
 # for development/testing purposes. Checks are skipped in maintenance mode
@@ -6906,11 +6983,15 @@
 # transport, and MSC4143 reads that order as the server's preference.
 # With `[global.livekit]` set, startup warns about a LiveKit entry with a
 # `url` but no `livekit_service_url` whose `url` is not `livekit.url`:
-# clients would ask this server for a token it cannot issue. Each `type`
-# must be 1 to 255 characters from `[a-z0-9._-]`, starting with a
-# lowercase letter (the Matrix namespaced identifier grammar); an entry
-# that breaks this, or is not a table with a string `type`, stops
-# startup, and a config reload carrying one is refused.
+# clients would ask this server for a token it cannot issue. A `livekit`
+# or `m.livekit` entry carries only `url` and `livekit_service_url`.
+# Startup and a config reload also warn about any other key in such an
+# entry, which clients are never sent, and about a `livekit_service_url`
+# that is not an absolute `https://` URL with a host. Each `type` must be
+# 1 to 255 characters from `[a-z0-9._-]`, starting with a lowercase
+# letter (the Matrix namespaced identifier grammar); an entry that breaks
+# this, or is not a table with a string `type`, stops startup, and a
+# config reload carrying one is refused.
 #
 # Example:
 # [global.well_known]
@@ -6955,6 +7036,10 @@
 
 # The name of the support role.
 #
+# Another role is 1 to 255 characters from `a-z 0-9 . _ -`, starting with a
+# letter. A role that breaks this is published as `m.role.admin`, with a
+# warning at startup and at a configuration reload.
+#
 # example: "m.role.admin"
 #
 #role =
@@ -6980,6 +7065,12 @@
 #
 # As this is a spec proposal (MSC4439), the identifier/prefix for this
 # field is currently "dev.zirco.msc4439.pgp_key"
+#
+# A web address must use `https://`: a key fetched over `http://` can be
+# replaced on the way, so such an address is left out of the published
+# contact, with a warning. So is a `data:` address, which holds the key
+# itself. Set `email_address` too, since the key is meant
+# for mail.
 #
 # example: "openpgp4fpr:8B77919975EAFA5E2456EE03665FE73077489DB0"
 #

@@ -3,9 +3,10 @@
 //! Each failure is a blind write keyed by `(server, bucket)`, with repeated
 //! failures in one window deliberately coalescing; current row values retain
 //! the classification and exact failure time. A scan derives the latest
-//! anchor and surviving bucket span before applying the retry curve. Successful
-//! outbound or inbound contact clears the server's failures, but not a retry
-//! deadline it named that is still running. The bucket width comes from
+//! anchor and the bucket span of the current streak before applying the retry
+//! curve; a failure later than a retry would have come starts a new streak.
+//! Successful outbound or inbound contact clears the server's failures, but not
+//! a retry deadline it named that is still running. The bucket width comes from
 //! `sending.timeout`, keeping this gate aligned with sender backoff.
 
 use std::{
@@ -16,7 +17,10 @@ use std::{
 
 use futures::{Stream, StreamExt};
 use http::StatusCode;
-use ruma::{OwnedServerName, ServerName, api::error::ErrorBody};
+use ruma::{
+	OwnedServerName, ServerName,
+	api::error::{ErrorBody, ErrorKind},
+};
 use tuwunel_core::{
 	Error,
 	arrayvec::ArrayVec,
@@ -33,11 +37,33 @@ use tuwunel_database::Interfix;
 /// The duration matches the 24-hour default of `sender_retry_backoff_limit`.
 pub(super) const MAX_BACKOFF: Duration = Duration::from_hours(24);
 
+/// Allows for finding a server before a retry can fail.
+///
+/// Resolution runs ahead of the send and is not covered by `sending.timeout`.
+const DISCOVERY_ALLOWANCE: Duration = Duration::from_mins(5);
+
+/// Age at which a peer's newest failure is no longer reported.
+///
+/// It exceeds the 48 hours a jittered retry can wait, so a dead server that is
+/// still tried stays listed. It equals the store's `ttl`, which alone is no
+/// limit: compaction drops whole files, and a row can outlive it.
+const REPORT_EXPIRY: Duration = Duration::from_hours(72);
+
 /// Encoded failure row.
 ///
 /// A classification byte, the failure instant, then an optional retry
 /// deadline; each later field is an additive tail older readers ignore.
 type FailureRow = ArrayVec<u8, 17>;
+
+type Row<'a> = ((&'a ServerName, u64), &'a [u8]);
+
+type Run = (OwnedServerName, Streak);
+
+/// Summaries of every peer, built in one pass over the store.
+///
+/// Rows group by server, so the run at hand is complete, and gets its summary,
+/// once another server's row or the end of the scan follows it.
+type Summaries = (BTreeMap<OwnedServerName, PeerBackoff>, Option<Run>);
 
 /// Permanence classification supplied alongside a failure.
 ///
@@ -106,7 +132,7 @@ pub(super) struct Backoff {
 	/// Failure instant the delay is measured from (seconds since the epoch).
 	pub(super) anchor_secs: u64,
 
-	/// Number of failure windows represented by the surviving rows.
+	/// Number of failure windows the streak spans.
 	pub(super) streak: u32,
 
 	/// Current time (seconds since the epoch); injected for testability.
@@ -124,7 +150,7 @@ pub(super) struct Backoff {
 
 /// Fold state accumulated over one server's failure rows.
 ///
-/// Rows are folded in key order, retaining both ends of the surviving bucket
+/// Rows are folded in key order, retaining both ends of the streak's bucket
 /// span while the newest row supplies the class and anchor.
 #[derive(Clone, Copy)]
 pub(super) struct Streak {
@@ -159,7 +185,7 @@ pub struct PeerBackoff {
 	/// Newest failure instant, the backoff anchor.
 	pub anchor_secs: u64,
 
-	/// Start of the oldest surviving failure bucket.
+	/// Start of the streak's oldest failure bucket.
 	pub oldest_secs: u64,
 
 	/// Backoff delay measured from the anchor.
@@ -196,7 +222,8 @@ pub async fn note_peer_alive(&self, server: &ServerName) -> bool {
 ///
 /// A deadline still running stays, since reachability says nothing of when the
 /// peer asked to be retried. Only rows read are removed, so a peer with none
-/// writes nothing.
+/// writes nothing. Removal by key also deletes a failure or deadline written
+/// since the read, which can end a deadline less than one bucket early.
 #[implement(super::Service)]
 async fn clear_failures(&self, server: &ServerName) -> bool {
 	let now = now_secs();
@@ -273,9 +300,12 @@ pub fn record_failure(&self, server: &ServerName, classification: Classification
 ///
 /// The deadline is a row of its own, keyed by the first bucket that starts after
 /// it: a failure is written to that bucket only once the deadline has passed,
-/// so no failure write drops a deadline still running. It holds back every
-/// request to the peer until it passes. The peer chose it, so it is clamped to
-/// [`MAX_BACKOFF`] from now.
+/// so no failure write drops a deadline still running. The peer chose it, so it
+/// is clamped to [`MAX_BACKOFF`] from now.
+///
+/// It holds back every request to the peer until it passes. A later write naming
+/// a sooner deadline in the same bucket replaces it, so the peer may be asked
+/// again less than one bucket early.
 #[implement(super::Service)]
 pub fn record_retry_after(&self, server: &ServerName, retry_until: u64) {
 	let now = now_secs();
@@ -289,7 +319,7 @@ pub fn record_retry_after(&self, server: &ServerName, retry_until: u64) {
 /// Determines whether a federation request should currently target a peer.
 ///
 /// A peer without readable failure rows is immediately eligible. Otherwise the
-/// verdict is derived from its newest failure and surviving bucket span.
+/// verdict is derived from its newest failure and the span of its streak.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), fields(%server), level = "trace")]
 pub async fn should_attempt(&self, server: &ServerName) -> ShouldAttempt {
@@ -302,42 +332,50 @@ pub async fn should_attempt(&self, server: &ServerName) -> ShouldAttempt {
 
 /// Returns the current admin-facing backoff summary for one server.
 ///
-/// The result is `None` when the peer has no readable failure rows.
+/// The result is `None` when the peer has no readable failure rows, or when its
+/// newest failure is older than [`REPORT_EXPIRY`].
 #[implement(super::Service)]
 pub async fn peer_backoff(&self, server: &ServerName) -> Option<PeerBackoff> {
 	self.peer_streak(server)
 		.await
-		.map(|streak| self.peer_backoff_from(streak))
+		.and_then(|streak| self.peer_backoff_from(streak))
 }
 
-/// Returns admin-facing backoff summaries for all peers with failure rows.
+/// Returns the backoff summary [`super::Service::peer_backoff`] gives, for every
+/// peer that has one.
 ///
 /// The store is scanned once. Rows group by server on disk, so each contiguous
 /// run of buckets is folded in place; database errors are skipped.
 #[implement(super::Service)]
 pub async fn peer_backoffs(&self) -> BTreeMap<OwnedServerName, PeerBackoff> {
 	let window_secs = self.window_secs;
+	let grace_secs = self.grace.as_secs();
+	let fold = |streak: Option<Streak>, bucket: u64, value: &[u8]| {
+		fold_streak(window_secs, grace_secs, streak, bucket, value)
+	};
 
-	self.statuses
+	let finish = |(mut summaries, run): Summaries| {
+		summaries.extend(
+			run.and_then(|(server, streak)| Some((server, self.peer_backoff_from(streak)?))),
+		);
+
+		summaries
+	};
+
+	let step = |(summaries, run): Summaries, ((server, bucket), value): Row<'_>| match run {
+		| Some((last, streak)) if *last == *server =>
+			(summaries, Some((last, fold(Some(streak), bucket, value)))),
+		| run => (finish((summaries, run)), Some((server.to_owned(), fold(None, bucket, value)))),
+	};
+
+	let scanned = self
+		.statuses
 		.stream()
 		.ignore_err()
-		.ready_fold(
-			Vec::<(OwnedServerName, Streak)>::new(),
-			|mut runs, ((server, bucket), value): ((&ServerName, u64), &[u8])| {
-				match runs.last_mut() {
-					| Some((last, streak)) if *last == *server =>
-						*streak = fold_streak(window_secs, Some(*streak), bucket, value),
-					| _ => runs
-						.push((server.to_owned(), fold_streak(window_secs, None, bucket, value))),
-				}
+		.ready_fold((BTreeMap::new(), None), step)
+		.await;
 
-				runs
-			},
-		)
-		.await
-		.into_iter()
-		.map(|(server, streak)| (server, self.peer_backoff_from(streak)))
-		.collect()
+	finish(scanned)
 }
 
 /// Streams one tuple per readable peer-status failure bucket.
@@ -373,9 +411,12 @@ fn current_bucket(&self) -> u64 { self.bucket_of(now_secs()) }
 #[implement(super::Service)]
 #[inline]
 #[must_use]
-fn bucket_of(&self, secs: u64) -> u64 {
-	secs.checked_div(self.window_secs.max(1))
-		.unwrap_or(0)
+fn bucket_of(&self, secs: u64) -> u64 { bucket_at(self.window_secs, secs) }
+
+#[inline]
+#[must_use]
+fn bucket_at(window_secs: u64, secs: u64) -> u64 {
+	secs.checked_div(window_secs.max(1)).unwrap_or(0)
 }
 
 /// Wall-clock instant at the start of `bucket`.
@@ -390,63 +431,50 @@ fn bucket_start(&self, bucket: u64) -> SystemTime {
 		.unwrap_or(UNIX_EPOCH)
 }
 
-#[implement(super::Service)]
-#[inline]
-#[must_use]
-fn streak(&self, latest_bucket: u64, oldest_bucket: u64) -> u32 {
-	let span = latest_bucket
-		.saturating_sub(oldest_bucket)
-		.saturating_add(1);
-
-	u32::try_from(span)
-		.unwrap_or(u32::MAX)
-		.min(self.n_max)
-}
-
 /// Folds a server's failure rows into its streak, `None` when it has none.
 #[implement(super::Service)]
 async fn peer_streak(&self, server: &ServerName) -> Option<Streak> {
 	let window_secs = self.window_secs;
+	let grace_secs = self.grace.as_secs();
 
 	self.statuses
 		.stream_prefix(&(server, Interfix))
 		.ignore_err()
 		.ready_fold(None, |state, ((_, bucket), value): ((&ServerName, u64), &[u8])| {
-			Some(fold_streak(window_secs, state, bucket, value))
+			Some(fold_streak(window_secs, grace_secs, state, bucket, value))
 		})
 		.await
 }
 
-/// Builds the pure backoff state from a server's failure streak.
 #[implement(super::Service)]
-fn backoff(&self, run: Streak) -> Backoff {
-	Backoff {
-		class: run.class,
-		anchor_secs: run.anchor_secs,
-		streak: self.streak(run.latest_bucket, run.oldest_bucket),
-		now: now_secs(),
-		window_secs: self.window_secs,
-		grace_secs: self.grace.as_secs(),
-		retry_until: run.retry_until,
-	}
+fn backoff(&self, streak: Streak) -> Backoff {
+	streak.backoff(now_secs(), self.window_secs, self.grace.as_secs())
 }
 
 /// Projects a failure streak onto the admin-facing summary.
+///
+/// A streak whose newest failure is past [`REPORT_EXPIRY`] has none. The retry
+/// gate needs no such check, since the delay of that streak is long over.
 #[implement(super::Service)]
-fn peer_backoff_from(&self, streak: Streak) -> PeerBackoff {
-	let delay_secs = self
-		.backoff(streak)
+fn peer_backoff_from(&self, streak: Streak) -> Option<PeerBackoff> {
+	let backoff = self.backoff(streak);
+	let age_secs = backoff.now.saturating_sub(streak.anchor_secs);
+	let delay_secs = backoff
 		.earliest_secs()
 		.saturating_sub(streak.anchor_secs);
 
-	PeerBackoff {
-		class: streak.class,
-		anchor_secs: streak.anchor_secs,
-		oldest_secs: streak
-			.oldest_bucket
-			.saturating_mul(self.window_secs),
-		delay_secs,
-	}
+	let oldest_secs = streak
+		.oldest_bucket
+		.saturating_mul(self.window_secs);
+
+	age_secs
+		.le(&REPORT_EXPIRY.as_secs())
+		.then_some(PeerBackoff {
+			class: streak.class,
+			anchor_secs: streak.anchor_secs,
+			oldest_secs,
+			delay_secs,
+		})
 }
 
 /// Computes a retry verdict from a peer's latest failure state.
@@ -506,14 +534,19 @@ pub(super) fn delay_secs(&self) -> u64 {
 
 /// Folds one row into a server's running streak.
 ///
-/// The newest failure row supplies the class and anchor while the first
-/// failure row's bucket is retained as the oldest edge of the streak. A
-/// deadline row is keyed past its deadline rather than by when it was written,
-/// so it contributes only its deadline; the latest deadline of any row
-/// survives.
+/// The newest failure supplies the class and anchor. The streak keeps its oldest
+/// bucket unless that failure came later than a retry of the one before it would
+/// have: nothing was asked in between, so a new streak starts. A deadline row is
+/// keyed past its deadline rather than by when it was written, so it contributes
+/// only its deadline; the latest deadline of any row survives.
+///
+/// A row's key counts buckets of the `sending.timeout` it was written under. When
+/// the row records the failure's instant, its bucket is worked out anew from that.
+/// A failure older than the newest one read, its key out of order, is ignored.
 #[must_use]
 pub(super) fn fold_streak(
 	window_secs: u64,
+	grace_secs: u64,
 	state: Option<Streak>,
 	bucket: u64,
 	value: &[u8],
@@ -531,8 +564,15 @@ pub(super) fn fold_streak(
 		);
 	}
 
-	let oldest_bucket = state
-		.filter(|streak| streak.failed)
+	let failures = state.filter(|streak| streak.failed);
+
+	if let Some(newest) = failures.filter(|streak| anchor_secs < streak.anchor_secs) {
+		return Streak { retry_until, ..newest };
+	}
+
+	let bucket = bucket_at(window_secs, anchor_secs);
+	let oldest_bucket = failures
+		.filter(|streak| anchor_secs <= streak.latest_retry_secs(window_secs, grace_secs))
 		.map_or(bucket, |streak| streak.oldest_bucket);
 
 	Streak {
@@ -545,14 +585,52 @@ pub(super) fn fold_streak(
 	}
 }
 
+/// Returns the latest instant (seconds since the epoch) a retry of the newest
+/// failure can itself be recorded as failed.
+///
+/// The sender's jitter at most doubles the delay. It can add a few seconds more
+/// to the shortest delays, which the discovery allowance covers. The attempt then
+/// has to find the server and may run for `sending.timeout`, which is the window.
+#[implement(Streak)]
+#[must_use]
+pub(super) fn latest_retry_secs(&self, window_secs: u64, grace_secs: u64) -> u64 {
+	let earliest_secs = self
+		.backoff(self.anchor_secs, window_secs, grace_secs)
+		.earliest_secs();
+
+	let delay_secs = earliest_secs.saturating_sub(self.anchor_secs);
+
+	earliest_secs
+		.saturating_add(delay_secs)
+		.saturating_add(DISCOVERY_ALLOWANCE.as_secs())
+		.saturating_add(window_secs)
+}
+
+#[implement(Streak)]
+#[must_use]
+pub(super) fn backoff(&self, now: u64, window_secs: u64, grace_secs: u64) -> Backoff {
+	let span = self
+		.latest_bucket
+		.saturating_sub(self.oldest_bucket)
+		.saturating_add(1);
+
+	Backoff {
+		class: self.class,
+		anchor_secs: self.anchor_secs,
+		streak: u32::try_from(span).unwrap_or(u32::MAX),
+		now,
+		window_secs,
+		grace_secs,
+		retry_until: self.retry_until,
+	}
+}
+
 /// A streak holding only a retry deadline.
 ///
 /// It is anchored and bucketed at the instant the deadline was written, not at
 /// the bucket past the deadline that keys its row.
 fn deadline_streak(window_secs: u64, written_secs: u64, retry_until: Option<u64>) -> Streak {
-	let bucket = written_secs
-		.checked_div(window_secs.max(1))
-		.unwrap_or(0);
+	let bucket = bucket_at(window_secs, written_secs);
 
 	Streak {
 		class: Classification::Transient,
@@ -628,19 +706,24 @@ pub fn is_content_rejection(error: &Error) -> bool { classify_error(error).is_no
 ///
 /// A content-level 4xx proves the peer reachable and returns `None`; 5xx, 429,
 /// non-JSON responses, and transport failures are transient. A received 410 is
-/// treated as a permanent proxy-level signal that the peer is gone.
+/// treated as a permanent proxy-level signal that the peer is gone. A 5xx that
+/// calls media too large or not uploaded yet proves the peer reachable, and so
+/// does a body too large to read.
 #[must_use]
 pub(super) fn classify_error(error: &Error) -> Option<Classification> {
-	let Error::Federation(_, response) = error else {
-		return Some(Classification::Transient);
+	let response = match error {
+		| Error::Federation(_, response) => response,
+		| Error::ResponseTooLarge(_) => return None,
+		| _ => return Some(Classification::Transient),
 	};
 
 	let status = response.status_code;
 
 	match status {
 		| _ if status == StatusCode::GONE => Some(Classification::Permanent),
-		| _ if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS =>
-			Some(Classification::Transient),
+		| _ if status == StatusCode::TOO_MANY_REQUESTS => Some(Classification::Transient),
+		| _ if matches!(error.kind(), ErrorKind::NotYetUploaded | ErrorKind::TooLarge) => None,
+		| _ if status.is_server_error() => Some(Classification::Transient),
 		| _ if matches!(response.body, ErrorBody::NotJson { .. }) =>
 			Some(Classification::Transient),
 		| _ => None,

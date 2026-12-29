@@ -10,33 +10,18 @@ mod appservice;
 mod client;
 mod fixture;
 
-#[expect(
-	dead_code,
-	reason = "Minting by user serves the JWT login tests."
-)]
-mod jwt;
-
 #[path = "sso_fallback_account/approvals.rs"]
 mod approvals;
+#[path = "fixture/plain_stub.rs"]
+mod plain_stub;
 #[path = "admin/reply.rs"]
 mod reply;
 mod sso;
 
-use std::{collections::HashMap, net::TcpListener, pin::pin, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
-use axum::{
-	Form, Json, Router,
-	extract::State,
-	http::HeaderMap,
-	routing::{get, post},
-};
-use axum_server::from_tcp;
-use futures::{TryFutureExt, future::select};
-use reqwest::{
-	Client, Response, StatusCode,
-	header::{AUTHORIZATION, LOCATION},
-	redirect::Policy,
-};
+use futures::TryFutureExt;
+use reqwest::{Client, Response, StatusCode, header::LOCATION, redirect::Policy};
 use serde_json::{Value, json};
 use tracing::{
 	Level,
@@ -45,13 +30,12 @@ use tracing::{
 };
 use tracing_subscriber::fmt::{MakeWriter, fmt, format::FmtSpan};
 use tuwunel_core::{
-	Err, Result,
+	Result,
 	result::NotFound,
 	ruma::api::{
 		client::uiaa::{AuthType, UiaaInfo},
 		error::ErrorKind,
 	},
-	utils::time::now_secs,
 };
 use tuwunel_service::{
 	Services,
@@ -61,14 +45,12 @@ use tuwunel_service::{
 
 use self::{
 	admin::{accepted, refused},
-	approvals::{associations, linked_elsewhere, vouched_addresses},
+	approvals::{associations, linked_elsewhere, reactivated, vouched_addresses},
 	appservice::{Bridge, register_appservice, register_appservice_with_exclusivity},
 	fixture::boot,
-	jwt::sign,
-	sso::{CLIENT, authorize, complete, exists, flag, provider, signed_in},
+	plain_stub::{loopback, serve},
+	sso::{CLIENT, authorize, complete, exists, flag, provider, signed_in, stand_in::endpoints},
 };
-
-type TokenForm = HashMap<String, String>;
 
 #[derive(Clone, Copy)]
 struct SignIn<'a> {
@@ -114,11 +96,11 @@ static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// strict syntax rejects or another server owns. Last, an admin's approval links
 /// only the first identity it matches. One naming an email address also needs
 /// the provider to vouch for that address. An identity linked to a deactivated
-/// account reaches an approval only once the admin unlinks it.
+/// account reaches an approval only once the admin unlinks it, or its account
+/// again once the admin reactivates that.
 #[test]
 fn sso_fallback_account() -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let issuer = format!("http://{}", listener.local_addr()?);
+	let (listener, issuer) = loopback()?;
 	let options: Vec<_> = [
 		provider(IDP, "test", &issuer),
 		provider(TRUSTED, "trusted", &issuer),
@@ -138,8 +120,6 @@ fn sso_fallback_account() -> Result {
 
 	let options = options.iter().map(String::as_str);
 
-	listener.set_nonblocking(true)?;
-
 	let capture = fmt()
 		.with_max_level(Level::TRACE)
 		.with_span_events(FmtSpan::NEW)
@@ -155,115 +135,23 @@ fn sso_fallback_account() -> Result {
 			.timeout(Duration::from_secs(10))
 			.build()?;
 
-		// One link for four steps: in debug builds each link adds a chain-sized frame.
+		// One link for five steps: in debug builds each link adds a chain-sized frame.
 		let last_steps = || {
 			skipped_usernames(services, base, &client)
 				.and_then(|()| associations(services, base, &client))
 				.and_then(|()| vouched_addresses(services, base, &client))
 				.and_then(|()| linked_elsewhere(services, base, &client))
+				.and_then(|()| reactivated(services, base, &client))
 		};
 
-		let serve = serve_provider(listener, issuer);
-		let exercise = exercise(services, base, &client)
+		let _stand_in = serve(services, listener, endpoints(issuer))?;
+
+		exercise(services, base, &client)
 			.and_then(|()| reauthenticate(services, base, &client))
 			.and_then(|()| reserved_usernames(services, base, &client))
-			.and_then(|()| last_steps());
-
-		select(pin!(serve), pin!(exercise))
+			.and_then(|()| last_steps())
 			.await
-			.factor_first()
-			.0
 	})
-}
-
-/// Serve the identity provider endpoints until the test is done.
-///
-/// A callback's code is `sub.username.mailbox.nonce`. The token endpoint returns
-/// it less the nonce as the access token, with an ID token for `sub` answering
-/// that nonce. Userinfo splits the access token into `sub`, `preferred_username`
-/// and the mailbox of an address at the mixed-case domain `Example.ORG`, sent
-/// with `email_verified` as the string `"true"`, or as false for a mailbox ending
-/// in `.unverified`, or left out for one ending in `.unflagged`. So each callback
-/// names the identity it signs in as. Serving stops only on failure.
-async fn serve_provider(listener: TcpListener, issuer: String) -> Result {
-	let app = Router::new()
-		.route("/.well-known/openid-configuration", get(discover))
-		.route("/token", post(token))
-		.route("/userinfo", get(userinfo))
-		.with_state(issuer);
-
-	from_tcp(listener)?
-		.serve(app.into_make_service())
-		.await?;
-
-	Err!("the identity provider stand-in stopped serving")
-}
-
-async fn discover(State(issuer): State<String>) -> Json<Value> {
-	Json(json!({
-		"issuer": issuer,
-		"authorization_endpoint": format!("{issuer}/authorize"),
-		"token_endpoint": format!("{issuer}/token"),
-		"userinfo_endpoint": format!("{issuer}/userinfo"),
-	}))
-}
-
-async fn token(State(issuer): State<String>, Form(form): Form<TokenForm>) -> Json<Value> {
-	let (identity, nonce) = form["code"]
-		.rsplit_once('.')
-		.expect("identity and nonce");
-
-	let (sub, _) = identity
-		.split_once('.')
-		.expect("subject and claims");
-
-	let now = now_secs();
-	let claims = json!({
-		"iss": issuer,
-		"sub": sub,
-		"aud": form["client_id"],
-		"exp": now.saturating_add(300),
-		"iat": now,
-		"nonce": nonce,
-	});
-
-	Json(json!({
-		"access_token": identity,
-		"refresh_token": format!("refresh.{identity}"),
-		"id_token": sign("stand-in", &claims).expect("signed ID token"),
-		"token_type": "Bearer",
-	}))
-}
-
-async fn userinfo(headers: HeaderMap) -> Json<Value> {
-	let (sub, claims) = headers[AUTHORIZATION]
-		.to_str()
-		.expect("bearer token")
-		.trim_start_matches("Bearer ")
-		.split_once('.')
-		.expect("subject and claims");
-
-	let (username, mailbox) = claims
-		.split_once('.')
-		.expect("username and mailbox");
-
-	let (mailbox, verified) = match mailbox.rsplit_once('.') {
-		| Some((mailbox, "unflagged")) => (mailbox, None),
-		| Some((mailbox, "unverified")) => (mailbox, Some(json!(false))),
-		| _ => (mailbox, Some(json!("true"))),
-	};
-
-	let claims = [
-		("sub", json!(sub)),
-		("preferred_username", json!(username)),
-		("email", json!(format!("{mailbox}@Example.ORG"))),
-	]
-	.into_iter()
-	.chain(verified.map(|verified| ("email_verified", verified)))
-	.map(|(claim, value)| (claim.to_owned(), value))
-	.collect();
-
-	Json(Value::Object(claims))
 }
 
 async fn exercise(services: &Services, base: &str, client: &Client) -> Result {
@@ -459,6 +347,11 @@ async fn reauthenticate(services: &Services, base: &str, client: &Client) -> Res
 	let completed = completed().await;
 
 	assert_eq!(completed.as_deref(), Some(&[AuthType::Sso][..]), "dave's sign-in completes it");
+
+	let logs = String::from_utf8_lossy(&LOGS.lock().expect("log capture")).into_owned();
+	let leak = logs.lines().find(|line| line.contains(token));
+
+	assert_eq!(leak, None, "a device's access token reached the log output");
 
 	Ok(())
 }

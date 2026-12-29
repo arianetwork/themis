@@ -3,14 +3,17 @@ use std::{collections::BTreeMap, time::Duration};
 use futures::FutureExt;
 use ruma::{
 	DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, TransactionId, UserId,
-	api::{Direction, client::filter::FilterDefinition},
+	api::{
+		Direction,
+		client::{filter::FilterDefinition, uiaa::AuthType},
+	},
 	events::sticky::StickyDurationMs,
 	thirdparty::Medium,
 };
 use serde_json::Value as JsonValue;
 use tokio::time::Instant;
 use tuwunel_core::{
-	Err, Result, err,
+	Err, Error, Result, err,
 	utils::{string::str_from_bytes, time::millis},
 	warn,
 };
@@ -19,9 +22,66 @@ use tuwunel_matrix::{
 	event::{STICKY_DURATION_MAX, Sticky},
 	pdu::SENDER_DEVICE,
 };
-use tuwunel_service::{Services, rooms::timeline::PdusIterItem};
+use tuwunel_service::{Services, appservice::RegistrationInfo, rooms::timeline::PdusIterItem};
 
-use crate::Ruma;
+use crate::{Ruma, message::is_ignored_pdu, router::uiaa_stages};
+
+/// Why a caller cannot register an account by name.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Closed {
+	/// Registration is disabled.
+	Registration,
+
+	/// Registration is enabled, but not with a password.
+	Password,
+}
+
+impl From<Closed> for Error {
+	fn from(closed: Closed) -> Self {
+		match closed {
+			| Closed::Registration => err!(Request(Forbidden("Registration has been disabled."))),
+			| Closed::Password =>
+				err!(Request(Forbidden("Password registration has been disabled."))),
+		}
+	}
+}
+
+/// Whether `POST /login/get_token` can answer this user with a token.
+///
+/// Both settings must allow it, and the user must be able to authenticate
+/// again. The settings are checked first, so a server without them reads
+/// nothing from the database.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn may_get_login_token(
+	services: &Services,
+	sender_user: &UserId,
+	can_reauthenticate: impl Future<Output = bool> + Send,
+) -> bool {
+	let login = &services.config.authentication.login;
+
+	login.via_existing_session
+		&& login.via_token
+		&& services.users.is_active_local(sender_user).await
+		&& can_reauthenticate.await
+}
+
+/// Whether the user has a way to complete a request that asks them to
+/// authenticate again.
+///
+/// Without a device, as an appservice may act, only a JWT serves, since the
+/// other stages keep a session for the device.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn can_reauthenticate(
+	services: &Services,
+	sender_user: &UserId,
+	sender_device: Option<&DeviceId>,
+) -> bool {
+	uiaa_stages(services, Some(sender_user), sender_device)
+		.map(|(mut stages, _)| {
+			stages.any(|stage| sender_device.is_some() || stage == AuthType::Jwt)
+		})
+		.await
+}
 
 pub(crate) fn normalize_profile_fields(mut filter: FilterDefinition) -> FilterDefinition {
 	filter.profile_fields.ids.sort_unstable();
@@ -29,15 +89,18 @@ pub(crate) fn normalize_profile_fields(mut filter: FilterDefinition) -> FilterDe
 	filter
 }
 
+/// Refuses an invite by a non-admin while the server blocks them.
+///
+/// There is no room ID yet when the invite comes with the room's creation.
 pub(crate) async fn invite_check(
 	services: &Services,
 	sender_user: &UserId,
-	room_id: &RoomId,
+	room_id: Option<&RoomId>,
 ) -> Result {
 	if services.config.rooms.invites.block_non_admin
 		&& !services.admin.user_is_admin(sender_user).await
 	{
-		warn!("{sender_user} is not an admin and attempted to send an invite to {room_id}");
+		warn!(%sender_user, ?room_id, "User is not an admin and attempted to send an invite");
 		return Err!(Request(Forbidden("Invites are not allowed on this server.")));
 	}
 
@@ -54,6 +117,36 @@ pub(crate) async fn is_self_redaction(
 		.get_pdu(event_id)
 		.await
 		.is_ok_and(|target| target.sender() == user_id)
+}
+
+/// Refuses an event requested by its ID when it is kept from `user_id`.
+///
+/// MSC4406's error names the sender only when the requester ignores them. An
+/// event kept back for another reason (its sender's server, its type) reads as
+/// absent.
+pub(crate) async fn check_ignored_pdu<Pdu>(
+	services: &Services,
+	event: &Pdu,
+	user_id: &UserId,
+) -> Result
+where
+	Pdu: Event,
+{
+	if !is_ignored_pdu(services, event, user_id).await {
+		return Ok(());
+	}
+
+	let sender = event.sender();
+
+	if !services
+		.users
+		.user_is_ignored(sender, user_id)
+		.await
+	{
+		return Err!(Request(NotFound("Event not found.")));
+	}
+
+	Err(Error::sender_ignored(sender))
 }
 
 /// Whether events from `sender` are kept from `user_id`, because the sender's
@@ -120,6 +213,38 @@ pub(crate) fn txnid_event_id(response: &[u8]) -> Result<OwnedEventId> {
 		.ok_or_else(|| err!(Database("Invalid event_id in txn_id data: {response:?}.")))
 }
 
+/// Refuses a request on the account data or tags of a user it may not act as.
+///
+/// An appservice may act as any user in its namespace, whichever user the
+/// request is sent as.
+pub(crate) fn assert_account_data_owner(
+	sender_user: &UserId,
+	user_id: &UserId,
+	appservice_info: Option<&RegistrationInfo>,
+	message: &str,
+) -> Result {
+	if !is_owner(Some(sender_user), user_id, appservice_info) {
+		return Err!(Request(Forbidden("{message}")));
+	}
+
+	Ok(())
+}
+
+/// Whether a request may act on what belongs to a user.
+///
+/// Either the sender is that user, or the request carries the token of an
+/// appservice whose own user or namespace covers it. A route without required
+/// authentication gives an appservice's request no sender, so the second holds
+/// without the first.
+pub(crate) fn is_owner(
+	sender_user: Option<&UserId>,
+	user_id: &UserId,
+	appservice_info: Option<&RegistrationInfo>,
+) -> bool {
+	sender_user == Some(user_id)
+		|| appservice_info.is_some_and(|registration| registration.is_user_match(user_id))
+}
+
 /// Whether the sender of a request is a guest.
 ///
 /// A request on an appservice's own token is never a guest's, whichever user
@@ -158,20 +283,49 @@ pub(crate) fn poll_deadline(timeout: u64) -> Instant {
 		.expect("configuration must limit maximum timeout")
 }
 
+/// The page on which a user approves the reset of their cross-signing keys.
+///
+/// Fails if the server does not provide OAuth, since it then has no such page.
+pub(crate) fn cross_signing_reset_url(services: &Services) -> Result<String> {
+	let issuer = services.oauth.get_server()?.issuer_url()?;
+	let base = issuer.trim_end_matches('/');
+
+	Ok(format!("{base}/_tuwunel/oidc/account?action=org.matrix.cross_signing_reset"))
+}
+
+/// Refuses a caller to whom registration is closed.
+///
+/// `POST /register` applies this check to named accounts. The availability,
+/// registration email and token validity routes apply it before they examine
+/// the name, address or token, so their refusal says nothing about one. A
+/// caller holding an appservice token is exempt.
+pub(crate) fn check_registration_open(
+	services: &Services,
+	appservice_info: Option<&RegistrationInfo>,
+) -> Result<(), Closed> {
+	match appservice_info {
+		| None if !services.config.registration.enable => Err(Closed::Registration),
+		| None if !services.config.allows_password_registration() => Err(Closed::Password),
+		| _ => Ok(()),
+	}
+}
+
 /// Bind a new account's canonical email address unless another account holds
 /// it.
 ///
 /// An address held elsewhere is skipped with a warning rather than failing the
-/// registration that brought it.
+/// registration that brought it. Without a time of validation, the address
+/// counts as validated when it is added.
 pub(crate) async fn bind_new_account_email(
 	services: &Services,
 	user_id: &UserId,
 	email_canon: &str,
+	validated_at: Option<MilliSecondsSinceUnixEpoch>,
 ) -> Result {
 	let now = MilliSecondsSinceUnixEpoch::now();
 	let bound = services
 		.threepid
-		.bind_unclaimed(user_id, email_canon, Medium::Email, now)
+		.bind_unclaimed(user_id, email_canon, Medium::Email, validated_at.unwrap_or(now), now)
 		.await?;
 
 	if !bound {

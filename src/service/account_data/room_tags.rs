@@ -5,16 +5,37 @@
 //! they edit its JSON rather than a typed copy, so fields the server does not model survive. A
 //! stored event whose content or tag set is not an object is refused rather than replaced.
 
+use std::collections::BTreeMap;
+
 use futures::TryFutureExt;
 use ruma::{
 	RoomId, UserId,
 	events::{
 		RoomAccountDataEventType,
-		tag::{TagEvent, TagInfo, TagName, Tags},
+		tag::{TagInfo, TagName, Tags},
 	},
+	serde::Raw,
 };
-use serde_json::{Map as JsonMap, Value as JsonValue, json};
-use tuwunel_core::{Result, err, implement};
+use serde::Deserialize;
+use serde_json::{Map as JsonMap, Value as JsonValue, json, value::RawValue as RawJsonValue};
+use tuwunel_core::{Err, Result, err, implement, utils::result::NotFound};
+
+type RawTags = Raw<BTreeMap<TagName, Raw<TagInfo>>>;
+
+#[derive(Deserialize)]
+struct StoredTags {
+	content: StoredContent,
+}
+
+#[derive(Deserialize)]
+struct StoredContent {
+	tags: Option<RawTags>,
+}
+
+/// Longest tag name, in bytes.
+///
+/// Matrix v1.20 §Room Tagging: "The name of a tag MUST NOT exceed 255 bytes."
+const MAX_TAG_LENGTH: usize = 255;
 
 /// Add a tag to the room in the user's account data.
 ///
@@ -22,6 +43,7 @@ use tuwunel_core::{Result, err, implement};
 /// only the named tag changes, so other tags and fields the server does not model are kept. Given
 /// `info` replaces a tag already present; without it, a present tag keeps its own and nothing is
 /// written. A stored event whose tags cannot be read fails the call rather than being replaced.
+/// A name over `MAX_TAG_LENGTH` is refused, but one already stored can be removed.
 ///
 /// # Panics
 ///
@@ -34,6 +56,8 @@ pub async fn set_room_tag(
 	tag: TagName,
 	info: Option<TagInfo>,
 ) -> Result {
+	check_tag_name(tag.as_ref())?;
+
 	self.modify(Some(room_id), user_id, RoomAccountDataEventType::Tag, |event| {
 		with_tag(event?.unwrap_or_else(untagged), &tag, info)
 	})
@@ -56,17 +80,85 @@ pub async fn remove_room_tag(&self, user_id: &UserId, room_id: &RoomId, tag: &Ta
 	.await
 }
 
+/// Whether the user has placed the tag on the room, readable or not.
+///
+/// Only the tag's name is judged, so one whose value is damaged still counts.
+/// Content without tags, or with `null` for them, has none.
+///
+/// # Errors
+///
+/// Returns an error when the stored tags cannot be read as a set.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub async fn has_room_tag(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	tag: &TagName,
+) -> Result<bool> {
+	let stored: Option<StoredTags> = self
+		.get_room(room_id, user_id, RoomAccountDataEventType::Tag)
+		.await
+		.present()?;
+
+	let named = |tags: RawTags| {
+		tags.deserialize_as_unchecked::<BTreeMap<TagName, &RawJsonValue>>()
+			.map(|tags| tags.contains_key(tag))
+	};
+
+	let placed = stored
+		.and_then(|event| event.content.tags)
+		.map(named)
+		.transpose()
+		.map_err(|e| err!(Database("Invalid room tags in database: {e}")))?
+		.unwrap_or(false);
+
+	Ok(placed)
+}
+
 /// The tags the user has placed on the room, absent when there are none.
 ///
-/// Account data is stored as the whole event rather than as its content, so a
-/// read naming the content type here fails on every record.
+/// A client can replace the whole `m.tag` event. Unreadable tags in it are
+/// skipped individually. A deletion leaves no tags.
 #[implement(super::Service)]
 pub async fn get_room_tags(&self, user_id: &UserId, room_id: &RoomId) -> Result<Tags> {
 	self.services
 		.account_data
 		.get_room(room_id, user_id, RoomAccountDataEventType::Tag)
-		.map_ok(|event: TagEvent| event.content.tags)
+		.map_ok(readable_tags)
 		.await
+}
+
+fn readable_tags(StoredTags { content: StoredContent { tags } }: StoredTags) -> Tags {
+	tags.and_then(|tags| tags.deserialize().ok())
+		.into_iter()
+		.flatten()
+		.filter_map(|(name, info)| info.deserialize().ok().map(|info| (name, info)))
+		.collect()
+}
+
+/// Refuses `m.tag` content that names a tag over the length limit.
+///
+/// The account data routes store such content whole, so no tag in it passes
+/// [`Service::set_room_tag`](super::Service::set_room_tag).
+pub fn check_tag_names(content: &JsonMap<String, JsonValue>) -> Result {
+	content
+		.get("tags")
+		.and_then(JsonValue::as_object)
+		.into_iter()
+		.flat_map(JsonMap::keys)
+		.map(String::as_str)
+		.try_for_each(check_tag_name)
+}
+
+fn check_tag_name(name: &str) -> Result {
+	if name.len() > MAX_TAG_LENGTH {
+		return Err!(Request(InvalidParam(
+			"A tag name cannot be longer than {MAX_TAG_LENGTH} bytes."
+		)));
+	}
+
+	Ok(())
 }
 
 fn untagged() -> JsonValue { json!({ "type": RoomAccountDataEventType::Tag, "content": {} }) }

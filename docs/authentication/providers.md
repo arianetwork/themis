@@ -32,7 +32,7 @@ please refer to the section on [environment variables](#configuring-via-environm
 | Field | Description |
 |---|---|
 | `brand` | Brand name of the provider: `Apple`, `Facebook`, `GitHub`, `GitLab`, `Google`, `Keycloak`, `MAS`, `Twitter`, or any custom string. Case-insensitive. Known brands get built-in defaults and workarounds. |
-| `client_id` | The OAuth application ID issued by the provider. This becomes the provider's unique ID within Tuwunel and **must never change**: Tuwunel associates stored identities to it. |
+| `client_id` | The OAuth application ID issued by the provider. This becomes the provider's unique ID within Tuwunel and **must never change**: Tuwunel associates stored identities to it. Clients see it as the provider's ID, or a digest of it if it holds characters other than `0-9 a-z A-Z . _ ~ -` or is longer than 255 characters. |
 
 ### Authentication
 
@@ -45,8 +45,8 @@ please refer to the section on [environment variables](#configuring-via-environm
 
 | Field | Default | Description |
 |---|---|---|
-| `issuer_url` | brand default | Provider's OIDC issuer URL. Pre-supplied for well-known public providers. Required for self-hosted providers. Must match exactly what the provider expects and **must never change**. |
-| `base_path` | brand default | Extra path after `issuer_url` leading to the `.well-known` directory. GitHub uses `login/oauth/`, for example. Pre-populated for known brands. |
+| `issuer_url` | brand default | Provider's OIDC issuer URL. Pre-supplied for GitHub, GitLab, and Google. Required for every other provider. Must match exactly what the provider expects and **must never change**. |
+| `base_path` | none | Extra path after `issuer_url` leading to the `.well-known` directory. Set it if discovery does not find the document directly under `issuer_url`. End it with `/`. A path that starts with `/` replaces any path in `issuer_url`. |
 | `discovery_url` | none | Fully overrides the `.well-known/openid-configuration` location. For developers or non-standard providers. |
 | `discovery` | `true` | Whether to perform OIDC discovery at all. When `false`, each endpoint comes from its URL override, or else from its default, which for most endpoints is a path under `issuer_url`. |
 
@@ -61,17 +61,15 @@ The callback URL is where the provider returns the browser after sign-in.
 > several), or set `callback_url` to the old URL. Otherwise sign-in through
 > that provider fails on the provider's page.
 
-> [!IMPORTANT]
-> Changes to `callback_url` require a Tuwunel restart. Reloading the
-> configuration does not apply them.
-
 1. Your reverse proxy must forward `/_tuwunel/` to Tuwunel.
 2. Register `https://<your-matrix-server>/_tuwunel/sso/callback/<client_id>`
    as the callback URL in the provider's OAuth application settings. Replace
    `<your-matrix-server>` with your Matrix server's public hostname and
    `<client_id>` with this provider's configured `client_id`.
 3. Set `callback_url` in the provider's `[[global.identity_provider]]` table
-   to exactly the same URL, then restart Tuwunel.
+   to exactly the same URL.
+4. [Reload the configuration](../deploying/configuration-reload.md) or restart
+   Tuwunel.
 
 The legacy path `/_matrix/client/unstable/login/sso/callback/<client_id>`
 keeps working until `3.0` in either of these cases:
@@ -83,15 +81,20 @@ keeps working until `3.0` in either of these cases:
 Tuwunel logs a warning at startup in both cases. Follow the steps above to
 switch to the new URL.
 
+> [!IMPORTANT]
+> If you change your settings so that either case applies, restart Tuwunel.
+> It adds the legacy path only at startup, when some provider needs it then, so
+> a reload may not be enough. A reload applies other changes to `callback_url`.
+
 ### Login behavior
 
 | Field | Default | Description |
 |---|---|---|
-| `default` | `false` | Mark this provider as the default for `/_matrix/client/v3/login/sso/redirect` (the endpoint without a provider ID). Required when multiple providers are configured and some clients (e.g. FluffyChat) need a single redirect target. If exactly one provider is configured it is implicitly the default. |
+| `default` | `false` | Set to `true` to make this the provider that `/_matrix/client/v3/login/sso/redirect` (the endpoint without a provider ID) sends users to. If exactly one provider is configured it is implicitly the default. With several and none marked, that endpoint shows a page where the user chooses one, with the exceptions under [Multiple providers](#multiple-providers). |
 | `name` | `brand` | Display name shown on the login page. Useful when multiple providers share the same brand. |
-| `icon` | brand default | MXC URI for the provider's icon. Known brands have built-in icons. |
+| `icon` | *(none)* | `mxc://` address of the provider's icon. An address in another form is not sent to clients. |
 | `scope` | `openid email profile`; MAS: `openid` | List of OAuth scopes to request. An empty array uses the default shown here. Users can further restrict scopes during authorization. |
-| `forward_action_prompt` | `false` | Forward the `action` query parameter from the SSO redirect endpoints to this provider as an OpenID Connect `prompt`. When enabled, `action=register` makes the upstream authorization request carry `prompt=create` so the provider shows its registration screen; `action=login` is left unforwarded. Only enable it for providers that support the OIDC `prompt=create` ("Initiating User Registration") extension. See [Registration hints](#registration-hints-for-oauth-aware-clients). |
+| `forward_action_prompt` | `false` | Open this provider's sign-up screen when a client asks to register. Tuwunel turns `action=register` on the SSO redirect endpoints into the OpenID Connect `prompt=create` parameter and leaves `action=login` unforwarded. It also forwards `prompt=create` from a client of the [OIDC server](oidc-server.md), in the cases under [Registration hints](#registration-hints-for-oauth-aware-clients). Only enable it for providers that support the OIDC `prompt=create` ("Initiating User Registration") extension. |
 
 **(Experimental)** Multiple providers can share `default = true`. All must
 authorize successfully in sequence.
@@ -240,11 +243,19 @@ them for non-standard or undiscoverable providers.
 
 ### Session
 
+Set these fields in the provider's `[[global.identity_provider]]` table.
+
 | Field | Default | Description |
 |---|---|---|
 | `grant_session_duration` | `300` | Seconds the authorization session stays valid before expiring (default: 5 minutes). |
 | `check_cookie` | `true` | Verify the redirect cookie during the callback for CSRF protection. Disable only if a reverse proxy strips cookies. |
 | `check_id_token` | `true` | Check the subject, issue time, issuer, audience, authorized party, expiry and nonce of the ID token the provider returns at sign-in. Disable only for a provider whose ID token does not conform. |
+
+> [!WARNING]
+> Give the provider's URLs as `https`. The ID token check does not verify the
+> token's signature and relies on TLS to the provider. Over plain HTTP, anyone
+> able to alter the connection can forge a sign-in. Tuwunel logs a warning for
+> each provider URL that uses `http`.
 
 
 ## Configuring via environment variables
@@ -300,8 +311,8 @@ client_secret = "your_github_client_secret"
 callback_url = "https://matrix.example.com/_tuwunel/sso/callback/Ov23liYourGitHubClientId"
 ```
 
-GitHub's `issuer_url` and `base_path` are pre-configured. `client_id` doubles
-as the provider ID in the callback URL.
+GitHub's `issuer_url` is pre-configured. `client_id` doubles as the provider ID
+in the callback URL.
 
 ### Google
 
@@ -486,7 +497,8 @@ another provider in a sequence (the first case in the
 Changing `trusted` or `userid_claims` does not move it, and neither does an
 approval. Deactivating the account does not unlink the identity either. Its
 sign-ins are refused with `M_USER_DEACTIVATED`, so a deactivated user cannot
-sign straight back in.
+sign straight back in. `!admin users reactivate` brings the account back with
+its link, so to give the identity another account, move it instead.
 
 #### Move the identity with an approval
 
@@ -628,39 +640,72 @@ never attempt to derive one from claims at all.
 
 ### Registration hints for OAuth-aware clients
 
-Clients that implement MSC3824 OAuth-aware login can append an `action`
-parameter to the SSO redirect endpoint to signal whether the user means to log
+A client can tell Tuwunel that the user wants to create an account. With
+`forward_action_prompt` enabled on a provider, Tuwunel passes this on, and the
+provider opens its sign-up screen instead of its sign-in screen. It applies to
+you if users create accounts through an identity provider.
+
+The option is off by default because not every provider supports it. It relies
+on `prompt=create`, from the OpenID Connect "Initiating User Registration"
+extension. A provider without that extension may ignore the parameter or reject
+the request. To turn it on:
+
+1. Open the provider's OIDC discovery document, at
+   `<issuer_url>/.well-known/openid-configuration` or at its `discovery_url` if
+   you set one. Continue only if `prompt_values_supported` lists `create`.
+2. Set `forward_action_prompt = true` in the provider's
+   `[[global.identity_provider]]` table.
+3. [Reload the configuration](../deploying/configuration-reload.md) or restart
+   Tuwunel.
+
+If the provider then rejects the request or still shows its sign-in screen when
+a user asks to register, set the option back to `false`.
+
+#### Clients that use the SSO redirect
+
+Clients that implement MSC3824 (OAuth-aware login) can append an `action`
+parameter to the SSO redirect endpoint. It says whether the user means to log
 in or to register:
 
 ```
 /_matrix/client/v3/login/sso/redirect?action=register
 ```
 
-Advertise that Tuwunel understands this flow by setting
-`oidc_aware_preferred = true` under [Global SSO options](#global-sso-options).
+Set `oidc_aware_preferred = true` under
+[Global SSO options](#global-sso-options) to advertise that Tuwunel understands
+this.
 
-Tuwunel only delegates the account screen to the provider: the hint is
-honored by forwarding it upstream rather than by rendering a local page. Enable
-`forward_action_prompt` on a provider and an incoming `action=register` is
-translated to the OpenID Connect `prompt=create` parameter on that provider's
-authorization request: the provider opens its sign-up screen instead of its
-sign-in screen. `action=login` and a missing `action` are left untouched; a
-`prompt` you configure through `extra_authorization_parameters` still applies in
-those cases, while for `action=register` the derived `prompt=create` takes
-precedence over it.
+Tuwunel shows no registration page of its own here. It only passes the request
+to the provider. For `action=register`, the `prompt=create` it sends takes
+precedence over a `prompt` set in `extra_authorization_parameters`. For
+`action=login` or no `action`, Tuwunel adds no `prompt`, so your configured one
+still applies.
 
-`prompt=create` comes from the OpenID Connect "Initiating User Registration"
-extension, which not every provider implements. A provider that does not
-support it may ignore the parameter or reject the request, so the option
-defaults to off. Enable it only after confirming your provider advertises
-`create` in the `prompt_values_supported` field of its OIDC discovery metadata.
+#### Clients that use the OIDC server
+
+Clients that sign in through Tuwunel's [OIDC server](oidc-server.md) send
+`prompt=create` to its authorization endpoint instead. The same
+`forward_action_prompt` option passes it to the provider in these cases:
+
+- The request names the provider with `idp_id`.
+- The request names no provider, `authentication.oidc.native_auth` is off, and
+  this is the [default provider](#multiple-providers).
+
+With `authentication.oidc.native_auth` on, a request that names no provider
+opens Tuwunel's [built-in page](oidc-server.md#native-authentication). A
+provider chosen there receives no sign-up hint.
+
+With native auth off, Tuwunel's own metadata advertises `create` to clients
+only when the default provider has both `forward_action_prompt` and
+`registration` enabled.
 
 ## Multiple providers
 
 When multiple providers are configured, each appears separately on the
-client's login page (unless `single_sso = true`). The `default` field controls
-which provider `/_matrix/client/v3/login/sso/redirect` (without a provider ID)
-redirects to:
+client's login page, unless `single_sso` or `sso_custom_providers_page`
+replaces the list with one button (see [Global SSO options](#global-sso-options)).
+The `default` field controls which provider
+`/_matrix/client/v3/login/sso/redirect` (without a provider ID) redirects to:
 
 ```toml
 [[global.identity_provider]]
@@ -675,7 +720,21 @@ client_id = "google_client_id"
 # ...
 ```
 
-If no provider is marked `default`, the first provider handles that redirect.
+If no provider is marked `default`, that endpoint shows a page where the user
+chooses one. There are two exceptions:
+
+- With `single_sso = true`, it starts the sequence at the first provider.
+- With `sso_custom_providers_page = true`, the page is yours to serve from your
+  reverse proxy.
+
+A next-generation (OAuth) sign-in can show a choice only on Tuwunel's
+[built-in login page](oidc-server.md). That page is off by default
+(`authentication.oidc.native_auth = false`). While it is off, an OAuth sign-in
+that names no provider goes to the provider marked `default`. If none is marked,
+it goes to the first one in provider order.
+
+When several providers are configured and none is marked `default`, Tuwunel logs
+a warning at startup, unless `sso_custom_providers_page` is on.
 
 Providers are ordered by key, compared as text rather than as numbers. In the
 configuration file, an entry's key is its position among the
@@ -715,23 +774,31 @@ These admin room commands help manage OAuth state:
 1. The client fetches `/_matrix/client/v3/login` and finds an `m.login.sso`
    entry listing configured providers.
 2. The user selects a provider; the client redirects to
-   `/_matrix/client/v3/login/sso/redirect/<client_id>`.
+   `/_matrix/client/v3/login/sso/redirect/<id>`, with the ID from that list.
 3. Tuwunel redirects the user to the provider's authorization endpoint.
 4. The provider authenticates the user and redirects back to
    `/_tuwunel/sso/callback/<client_id>`.
-5. Tuwunel exchanges the code for tokens, fetches user claims, maps them to a
-   Matrix user ID, and issues a login token back to the client. Tuwunel's own
+5. Tuwunel exchanges the code for tokens, fetches user claims, and maps them to
+   a Matrix user ID.
+6. Tuwunel sends the browser back to the client with a login token. Its own
    sign-in pages, and destinations matching
    [`oidc_registration_allowed_redirect_hosts` or `authentication.oidc.approved_redirect_hosts`](oidc-server.md#dynamic-registration-controls),
    continue directly. Every other destination, including other addresses on the
-   server's own origin, asks the user to confirm it first.
+   server's own origin, first shows a **Continue sign-in** page that asks the
+   user to confirm it.
+
+The login token is issued when the user continues from that page, so time spent
+reading it does not count against `authentication.login.token_ttl`. The page
+itself lasts 10 minutes, or `authentication.login.token_ttl` if that is longer.
+After that it answers `This page has expired. Go back to your app and sign in
+again.`
 
 > [!WARNING]
 > Never serve content that untrusted users can script from the homeserver's own
 > origin. The confirmation page cannot protect a sign-in from script running
 > there.
 
-The public SSO redirect endpoint ignores `loginToken`. Provider chains carry
-the authenticated account internally and require the browser grant cookie at
-every chained step, even when ordinary single-provider cookie checks are
-disabled for that provider.
+The public SSO redirect endpoint ignores `loginToken`. When providers authorize
+in sequence, Tuwunel itself carries the signed-in account from one provider to
+the next. Every step of the sequence requires the browser's grant cookie, even
+for a provider with `check_cookie = false`.

@@ -46,16 +46,23 @@ jobs:
 
     - id: init
       name: Initialize
-      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         build-mode: none
         dependency-caching: true
         languages: ${{matrix.language}}
         analysis-kinds: ${{fromJSON(inputs.analysis)[matrix.language]}}
         queries: ${{fromJSON(inputs.queries)[matrix.language]}}
+        # Test files are not shipped; the analyze step leaves out inline test modules.
+        config: |
+          paths-ignore:
+            - '**/tests/**'
+            - '**/tests.rs'
 
     - id: analyze
       name: Analyze
-      uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      env:
+        CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
       with:
         category: /language:${{matrix.language}}

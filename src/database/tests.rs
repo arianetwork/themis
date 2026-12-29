@@ -8,13 +8,17 @@ use std::{
 	env::temp_dir,
 	fmt::Debug,
 	fs::remove_dir_all,
+	iter::repeat_with,
 	path::{Path, PathBuf},
 	process::id as process_id,
 	sync::Arc,
 };
 
 use futures::{StreamExt, TryStreamExt};
-use rocksdb::WriteBatch;
+use rocksdb::{
+	WriteBatch,
+	perf::{PerfMetric, PerfStatsLevel, set_perf_stats, with_thread_local},
+};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tracing::subscriber::NoSubscriber;
@@ -24,7 +28,8 @@ use tuwunel_core::{
 	config::{Config, Figment, Sources},
 	log::{LogLevelReloadHandles, Logging, capture::State},
 	metrics::Metrics,
-	ruma::{EventId, RoomId, UserId, serde::Raw},
+	ruma::{EventId, OwnedEventId, RoomId, UserId, serde::Raw},
+	utils::{rand::event_id as random_event_id, sys::maximize_fd_limit},
 };
 
 use crate::{
@@ -51,6 +56,34 @@ async fn catalog_handles_match_names() -> Result {
 	}
 
 	assert!(Arc::ptr_eq(&db[map!("pduid_pdu")], db.get("pduid_pdu")?));
+	Ok(())
+}
+
+/// The database's own statistics are read without a map's handle.
+///
+/// RocksDB keeps them with the default column family, which no map uses.
+#[tokio::test]
+#[tracing::instrument(level = "debug")]
+async fn database_statistics_are_kept_outside_the_maps() -> Result {
+	const DB_STATS: &str = "rocksdb.dbstats";
+	const NO_WRITES: &str = "Cumulative writes: 0 writes";
+
+	let db = open_database("database-statistics").await?;
+	let map = db.get("global")?;
+
+	map.insert(b"statistics", b"one write");
+
+	let database = db.engine.db_property(DB_STATS)?;
+	let column = map.property(DB_STATS)?;
+
+	assert!(database.contains("Cumulative writes: "), "{database}");
+	assert!(!database.contains(NO_WRITES), "the write was not counted: {database}");
+	assert!(
+		column.contains(NO_WRITES),
+		"RocksDB now counts writes in a map's family; `Map::property`'s doc and the split in \
+		 `debug database-stats` can be revisited: {column}"
+	);
+
 	Ok(())
 }
 
@@ -1509,7 +1542,15 @@ fn base_config(path: &Path) -> Figment {
 }
 
 fn new_server(raw_config: &Figment) -> Result<Arc<Server>> {
-	let config = Config::new(raw_config)?;
+	// Concurrent database tests can exhaust the process's descriptor limit.
+	maximize_fd_limit()?;
+
+	// Uncapped, the worker pools of concurrent database tests stall each other.
+	let raw_config = raw_config
+		.clone()
+		.join(("database.pool.max_workers", 64));
+
+	let config = Config::new(&raw_config)?;
 	let runtime = Handle::current();
 	let logging = Logging {
 		subscriber: Arc::new(NoSubscriber::new()),
@@ -1573,4 +1614,66 @@ async fn sort_flushes_every_column_family() -> Result {
 	drop(database);
 
 	Ok(())
+}
+
+/// Small cache pools, private and shared alike, still keep an index block.
+///
+/// RocksDB drops a block at its last release while the block's shard is over
+/// capacity, so with a shard smaller than the index block, every lookup that
+/// reaches the table reads that block again.
+#[tokio::test]
+async fn small_pools_keep_index_blocks() -> Result {
+	const READS: usize = 1_000;
+	const BYTES_MAX: u64 = 8192 * 1_000; // 8 KiB a lookup, room for a data block
+
+	// Either pool gets 1 MiB: the private one by its column's size hints, the
+	// shared one as half of the configured capacity.
+	let path = database_path("small-pools");
+	let raw_config = base_config(&path)
+		.merge(("cache.eventid_pdu_capacity", 16 * 1024))
+		.merge(("rocksdb.cache_capacity_mb", 2.0));
+
+	let server = new_server(&raw_config)?;
+	let database = Database::open(&server).await?;
+
+	// Column, rows, bytes in a value; both write an index of over 20 KiB.
+	let columns = [("eventid_pduid", 20_000, 16), ("alias_roomid", 2_000, 4096)];
+
+	for (name, rows, value_size) in columns {
+		let map = database.get(name)?;
+		let keys: Vec<_> = repeat_with(random_event_id).take(rows).collect();
+
+		for key in &keys {
+			map.insert(key, vec![0_u8; value_size]);
+		}
+
+		// One flush writes one file, whose index is one block.
+		database.engine.sort()?;
+
+		// The row cache answers a repeated key, so the measured keys are new ones.
+		let (warm_up, rest) = keys.split_at(READS);
+		let (measured, _) = rest.split_at(READS);
+
+		set_perf_stats(PerfStatsLevel::EnableCount);
+		block_bytes_read(map, warm_up)?;
+		let bytes = block_bytes_read(map, measured)?;
+
+		assert!(bytes > 0, "{name}: the lookups read no block at all");
+		assert!(bytes < BYTES_MAX, "{name}: {READS} lookups read {bytes} bytes of blocks");
+	}
+
+	Ok(())
+}
+
+/// Counts the bytes of blocks read from storage while looking up the keys.
+///
+/// RocksDB counts per thread, so the lookups run on the caller's own.
+fn block_bytes_read(map: &Map, keys: &[OwnedEventId]) -> Result<u64> {
+	with_thread_local(|context| {
+		for key in keys {
+			map.get_blocking(key)?;
+		}
+
+		Ok(context.metric(PerfMetric::BlockReadByte))
+	})
 }

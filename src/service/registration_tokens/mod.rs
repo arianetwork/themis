@@ -5,8 +5,15 @@
 //! revocation share one interface.
 
 mod data;
+#[cfg(test)]
+mod tests;
 
-use std::{collections::HashSet, fmt::Display, sync::Arc};
+use std::{
+	collections::{HashMap, HashSet},
+	fmt::Display,
+	net::IpAddr,
+	sync::{Arc, Mutex},
+};
 
 use data::Data;
 /// Database-backed registration token metadata and expiration policy.
@@ -15,11 +22,27 @@ use data::Data;
 pub use data::{DatabaseTokenInfo, TokenExpires};
 use futures::{Stream, StreamExt, pin_mut};
 use tuwunel_core::{
-	Err, Result, error,
-	utils::{IterStream, random_string},
+	Err, Result,
+	config::IpSource,
+	error,
+	utils::{
+		IterStream, random_string,
+		string::{REGISTRATION_TOKEN_MAX_LENGTH, is_registration_token},
+	},
+	warn,
+};
+
+use crate::{
+	login_ratelimit::address_key,
+	threepid::{Ratelimiter, ratelimit::check_bucket},
 };
 
 const RANDOM_TOKEN_LENGTH: usize = 16;
+
+/// Refills per second, and the burst, of each address's questions about a
+/// token's validity: Synapse's figures for the same route.
+const VALIDITY_RC_PER_SECOND: f64 = 0.1;
+const VALIDITY_RC_BURST: f64 = 5.0;
 
 /// Manages configured and database-backed registration tokens.
 ///
@@ -28,6 +51,16 @@ const RANDOM_TOKEN_LENGTH: usize = 16;
 pub struct Service {
 	db: Data,
 	services: Arc<crate::services::OnceServices>,
+
+	/// One bucket for each address, at most 65536 of them.
+	///
+	/// At capacity the table drops refilled buckets or, if none has refilled, the
+	/// one used longest ago. A restart empties it.
+	validity_ratelimiter: Ratelimiter<IpAddr>,
+
+	/// Source of the addresses the validity limit receives; fixed at startup,
+	/// since a reload cannot change it.
+	ip_source: IpSource,
 }
 
 /// Registration token returned by the valid-token stream.
@@ -77,9 +110,18 @@ impl Display for TokenInfo {
 
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
+		let ip_source = args
+			.server
+			.config
+			.http
+			.ip_source
+			.unwrap_or_default();
+
 		Ok(Arc::new(Self {
 			db: Data::new(args.db),
 			services: args.services.clone(),
+			validity_ratelimiter: Mutex::new(HashMap::new()),
+			ip_source,
 		}))
 	}
 
@@ -90,18 +132,22 @@ impl Service {
 	/// Creates a database-backed registration token.
 	///
 	/// A supplied token is stored verbatim; otherwise a random token of `length` characters is
-	/// generated, defaulting to the service length. Existing database tokens are rejected.
+	/// generated, defaulting to the service length. Existing database tokens are rejected, as are
+	/// a token outside the specification's grammar and a length it does not allow.
 	pub async fn create_token(
 		&self,
 		token: Option<&str>,
 		length: Option<usize>,
 		expires: TokenExpires,
 	) -> Result<(String, DatabaseTokenInfo)> {
-		let token = token.map(ToOwned::to_owned).unwrap_or_else(|| {
-			let length = length.unwrap_or(RANDOM_TOKEN_LENGTH);
+		let length = length.unwrap_or(RANDOM_TOKEN_LENGTH);
+		let lengths = 1..=REGISTRATION_TOKEN_MAX_LENGTH;
+		let token = match token {
+			| Some(token) if is_registration_token(token) => token.to_owned(),
+			| None if lengths.contains(&length) => random_string(length),
 
-			random_string(length)
-		});
+			| _ => return outside_grammar(),
+		};
 
 		let info = self.db.save_token(&token, expires).await?;
 
@@ -141,28 +187,40 @@ impl Service {
 		self.db.update_token(token, expires).await
 	}
 
-	/// Reports whether at least one valid registration token is available.
+	/// Reports whether registration asks for a token.
 	///
-	/// The check stops at the first configured or valid stored token. Invalid database entries
-	/// encountered before that result are removed as the stream advances.
+	/// A configured token or token file always does, even while the file yields no token. Without
+	/// either, one valid stored token is enough, and invalid entries met before it are removed.
 	pub async fn is_enabled(&self) -> bool {
-		let stream = self.iterate_tokens().await;
+		if self
+			.services
+			.config
+			.registration
+			.has_token_source()
+		{
+			return true;
+		}
 
-		pin_mut!(stream);
+		let stored = self.db.iterate_and_clean_tokens();
 
-		stream.next().await.is_some()
+		pin_mut!(stored);
+
+		stored.next().await.is_some()
 	}
 
 	/// Loads every registration token supplied by configuration.
 	///
 	/// Whitespace-delimited tokens are read from the optional token file and combined with the inline
-	/// token. Failure to read the file is logged and leaves only other configured tokens.
+	/// token. A file that cannot be read or holds no token is logged and leaves only other
+	/// configured tokens.
 	pub async fn get_config_tokens(&self) -> HashSet<String> {
 		let mut tokens = HashSet::new();
 
 		if let Some(file) = &self.services.config.registration.token_file {
 			match tokio::fs::read_to_string(file).await {
 				| Err(e) => error!("Failed to read the registration token file: {e}"),
+				| Ok(text) if text.trim_ascii().is_empty() =>
+					warn!("The registration token file holds no token."),
 				| Ok(text) => tokens.extend(
 					text.split_ascii_whitespace()
 						.map(ToOwned::to_owned),
@@ -175,6 +233,24 @@ impl Service {
 		}
 
 		tokens
+	}
+
+	/// Applies the limit on asking whether a token is valid, for one client
+	/// address.
+	///
+	/// It keeps a caller from finding a short token by trying many. A loopback peer
+	/// with no header source configured may stand for every client of a local proxy
+	/// and is not limited. IPv6 clients in one /64 share an allowance. An exhausted
+	/// one's error names the wait for its next question.
+	pub fn check_validity_rate_limit(&self, client: IpAddr) -> Result {
+		if !self.ip_source.identifies_client(client) {
+			return Ok(());
+		}
+
+		let client = address_key(client);
+		let (rate, burst) = (VALIDITY_RC_PER_SECOND, VALIDITY_RC_BURST);
+
+		check_bucket(&self.validity_ratelimiter, &client, || client, rate, burst)
 	}
 
 	/// Validates a registration token without consuming a use.
@@ -237,4 +313,11 @@ impl Service {
 
 		config_tokens.chain(db_tokens)
 	}
+}
+
+fn outside_grammar<T>() -> Result<T> {
+	Err!(Request(InvalidParam(
+		"A registration token has 1 to {REGISTRATION_TOKEN_MAX_LENGTH} characters from \
+		 [0-9a-zA-Z._~-]."
+	)))
 }

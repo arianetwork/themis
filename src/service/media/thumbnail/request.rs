@@ -1,23 +1,26 @@
 //! Routes thumbnail requests through stored and generated media.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt, pin_mut};
 use ruma::{Mxc, UserId, http_headers::ContentDisposition};
-use tokio::{sync::Notify, time::timeout};
 use tuwunel_core::{
-	Err, Result, boxed, err, implement,
+	Err, Error, Result, boxed, err, implement,
 	utils::{result::LogDebugErr, stream::IterStream},
 };
 
-#[cfg(feature = "media_thumbnail")]
-use super::generate::picture_dim;
 #[cfg(all(test, feature = "media_thumbnail"))]
 use super::tests::source_fetched;
+#[cfg(feature = "media_thumbnail")]
+use super::{
+	super::video::is_video,
+	generate::{picture_dim, undecoded},
+};
 use super::{
 	super::{Media, data::Metadata},
 	Animate, Dim,
+	sniff::{Sequence, sequence},
 };
 
 impl super::super::Service {
@@ -68,11 +71,12 @@ impl super::super::Service {
 		timeout_ms: Duration,
 		user: &UserId,
 	) -> Result<Media> {
-		if let Ok(media) = self
+		match self
 			.get_thumbnail(mxc, dim, animate, Some(timeout_ms))
 			.await
 		{
-			return Ok(media);
+			| Err(error) if error.is_not_found() => (),
+			| answer => return answer,
 		}
 
 		if self
@@ -98,20 +102,43 @@ impl super::super::Service {
 		let fetched = match normalized.is_original() {
 			| true =>
 				self.fetch_remote_content(mxc, None, timeout_ms)
-					.await?,
+					.await,
 			| false =>
 				self.fetch_remote_thumbnail(mxc, None, timeout_ms, &normalized, animate)
-					.await?,
+					.await,
 		};
+
+		let fetched = match fetched {
+			| Ok(fetched) => fetched,
+			| Err(error) if error.is_not_found() => {
+				return self
+					.answer_from_before(mxc, dim, animate)
+					.await
+					.ok_or(error);
+			},
+			| Err(error) => return Err(error),
+		};
+
+		// the frame standing in for a video is made from the file, once stored
+		#[cfg(feature = "media_thumbnail")]
+		if normalized.is_original()
+			&& fetched.animates.is_some()
+			&& is_video(fetched.media.content_type.as_deref())
+		{
+			drop(lock);
+			return self.get_thumbnail(mxc, dim, animate, None).await;
+		}
 
 		// a peer may ignore the parameter and this answers the caller directly,
 		// so the variant is repaired before it leaves rather than one request on
-		if animate.accepts_fetched(&fetched) {
-			return Ok(fetched.media);
-		}
+		let media = match animate.accepts_fetched(&fetched) {
+			| true => fetched.media,
+			| false =>
+				self.store_still(mxc, &normalized, fetched.media)
+					.await?,
+		};
 
-		self.store_still(mxc, &normalized, fetched.media)
-			.await
+		self.finish(dim, media).await
 	}
 
 	/// Downloads a thumbnail, waiting for a pending upload when requested.
@@ -133,41 +160,23 @@ impl super::super::Service {
 		animate: Animate,
 		timeout_duration: Option<Duration>,
 	) -> Result<Media> {
-		if let Ok(media) = self.get_stored_thumbnail(mxc, dim, animate).await {
-			return Ok(media);
+		match self.get_stored_thumbnail(mxc, dim, animate).await {
+			| Err(error) if error.is_not_found() => (),
+			| answer => return answer,
 		}
 
 		let Some(timeout_duration) = timeout_duration else {
 			return Err!(Request(NotFound("Media thumbnail not found.")));
 		};
 
-		let Ok(_pending) = self.db.search_pending_mxc(mxc).await else {
-			return Err!(Request(NotFound("Media thumbnail not found.")));
-		};
-
-		let notifier = self
-			.mxc_state
-			.notifiers
-			.lock()?
-			.entry(mxc.to_string().into())
-			.or_insert_with(|| Arc::new(Notify::new()))
-			.clone();
-
-		if timeout(timeout_duration, notifier.notified())
-			.await
-			.is_err()
-		{
-			return Err!(Request(NotYetUploaded("Media has not been uploaded yet.")));
-		}
-
+		self.wait_pending(mxc, timeout_duration).await?;
 		self.get_stored_thumbnail(mxc, dim, animate).await
 	}
 
 	/// Downloads a stored or generated thumbnail.
 	///
-	/// Requests normalize to a bounded storage bucket. An existing variant is
-	/// returned directly; a missing variant is generated from the original or
-	/// answered from promoted storage when the original row is absent.
+	/// Requests normalize to a bounded storage bucket, and a crop of other
+	/// proportions is cut from what the bucket holds.
 	#[tracing::instrument(
 		name = "thumbnail",
 		level = "debug",
@@ -180,31 +189,67 @@ impl super::super::Service {
 		dim: &Dim,
 		animate: Animate,
 	) -> Result<Media> {
-		let dim = dim.normalized();
+		let media = self
+			.answer_bucket(mxc, &dim.normalized(), animate)
+			.await?;
 
-		// the sentinel is the key the original is stored under rather than a
-		// size, so a request reaching it is answered from the original itself
-		if dim.is_original() {
-			return self.answer_original(mxc, animate).await;
-		}
-
-		if let Ok(metadata) = self
-			.db
-			.search_file_metadata(mxc, &dim, animate)
-			.await
-		{
-			return self
-				.answer_stored(mxc, &dim, animate, metadata)
-				.await;
-		}
-
-		let Ok(metadata) = self.original_metadata(mxc).await else {
-			return self.answer_promoted(mxc, animate).await;
-		};
-
-		self.get_thumbnail_generate(mxc, &dim, animate, metadata)
-			.await
+		self.finish(dim, media).await
 	}
+}
+
+/// Answers from the square crop that small requests were stored as before.
+///
+/// A peer that is gone cannot be asked again, so a picture already cached
+/// from it must not be lost to a change of the sizes kept here. Only media that
+/// is not found is answered for this way.
+#[implement(super::super::Service)]
+#[tracing::instrument(name = "before", level = "debug", skip(self))]
+async fn answer_from_before(&self, mxc: &Mxc<'_>, dim: &Dim, animate: Animate) -> Option<Media> {
+	let before = dim.normalized_before()?;
+	let metadata = self
+		.db
+		.search_file_metadata(mxc, &before, animate)
+		.await
+		.ok()?;
+
+	let media = self
+		.answer_stored(mxc, &before, animate, metadata)
+		.await
+		.ok()?;
+
+	self.finish(dim, media).await.ok()
+}
+
+/// Answers with what a bucket holds.
+///
+/// An existing variant is returned directly; a missing variant is generated
+/// from the original or answered from promoted storage when the original row
+/// is absent.
+#[implement(super::super::Service)]
+#[tracing::instrument(name = "bucket", level = "debug", skip(self))]
+async fn answer_bucket(&self, mxc: &Mxc<'_>, dim: &Dim, animate: Animate) -> Result<Media> {
+	// the sentinel is the key the original is stored under rather than a
+	// size, so a request reaching it is answered from the original itself
+	if dim.is_original() {
+		return self.answer_original(mxc, animate).await;
+	}
+
+	if let Ok(metadata) = self
+		.db
+		.search_file_metadata(mxc, dim, animate)
+		.await
+	{
+		return self
+			.answer_stored(mxc, dim, animate, metadata)
+			.await;
+	}
+
+	let Ok(metadata) = self.original_metadata(mxc).await else {
+		return self.answer_promoted(mxc, animate).await;
+	};
+
+	self.get_thumbnail_generate(mxc, dim, animate, metadata)
+		.await
 }
 
 /// Answers a request past every bucket, which names the original file.
@@ -226,10 +271,16 @@ async fn answer_original<'a>(&'a self, mxc: &'a Mxc<'_>, animate: Animate) -> Re
 		return self.answer_promoted(mxc, animate).await;
 	};
 
-	let bytes = self.fetch_bytes(&data.key).await?;
+	// a video never stands in for its thumbnail, so its largest frame does
+	if is_video(data.content_type.as_deref()) {
+		return Box::pin(self.answer_bucket(mxc, &Dim::largest(), animate)).await; // recursion cycle
+	}
 
-	if animate.accepts_picture(&bytes) {
-		return Ok(into_media(data, bytes.into()));
+	let bytes = self.fetch_bytes(&data.key).await?;
+	let walk = sequence(&bytes);
+
+	if animate.accepts_walk(Some(walk.animates()), &bytes) {
+		return Ok(into_media(data, walk, bytes.into()));
 	}
 
 	let dim = picture_dim(&bytes);
@@ -246,13 +297,13 @@ async fn answer_original<'a>(&'a self, mxc: &'a Mxc<'_>, animate: Animate) -> Re
 			.await;
 	}
 
-	// no still can be derived from a picture that will not decode, and every
-	// bucket answers that with the original rather than refusing
-	let Ok(image) = self.decode(&bytes) else {
-		return match animate.accepts_fallback(&bytes) {
-			| true => Ok(into_media(data, bytes.into())),
-			| false => Err!(Request(NotFound("Media thumbnail not found."))),
-		};
+	let image = match self.decode(mxc, &bytes) {
+		| Ok(image) => image,
+		| Err(error) => {
+			let accepted = animate.accepts_fallback_walk(Some(walk.names_animation()), &bytes);
+
+			return undecoded(error, accepted, || into_media(data, walk, bytes.into()));
+		},
 	};
 
 	drop((bytes, data));
@@ -353,12 +404,13 @@ async fn answer_stored(
 	data: Metadata,
 ) -> Result<Media> {
 	let bytes = self.fetch_bytes(&data.key).await?;
+	let walk = sequence(&bytes);
 
-	if animate.accepts_picture(&bytes) {
-		return Ok(into_media(data, bytes.into()));
+	if animate.accepts_walk(Some(walk.animates()), &bytes) {
+		return Ok(into_media(data, walk, bytes.into()));
 	}
 
-	let image = self.decode_still(&bytes)?;
+	let image = self.decode_still(mxc, &bytes)?;
 
 	drop((bytes, data));
 
@@ -398,6 +450,14 @@ pub(in super::super) async fn store_still(
 	Ok(animated)
 }
 
+/// Hands the picture back as it stands, there being no thumbnailer to cut it.
+///
+/// A crop then keeps the proportions of what is stored.
+#[cfg(not(feature = "media_thumbnail"))]
+#[implement(super::super::Service)]
+#[tracing::instrument(name = "finish", level = "debug", skip_all)]
+async fn finish(&self, _dim: &Dim, media: Media) -> Result<Media> { Ok(media) }
+
 /// Hands the original back in place of the thumbnail it cannot generate.
 ///
 /// The row this is given is the original's own, so the caller is answered with
@@ -425,16 +485,32 @@ pub(super) async fn get_thumbnail_generate(
 #[tracing::instrument(name = "saved", level = "debug", skip_all)]
 pub(super) async fn get_thumbnail_saved(&self, data: Metadata) -> Result<Media> {
 	let bytes = self.fetch_bytes(&data.key).await?;
+	let walk = sequence(&bytes);
 
-	Ok(into_media(data, bytes.into()))
+	Ok(into_media(data, walk, bytes.into()))
 }
-/// Transfers stored metadata and content into a media response.
+
+/// The refusal of media that no thumbnail can be made of.
 ///
-/// Content type and disposition move out of the metadata row without cloning.
-pub(super) fn into_media(data: Metadata, content: Vec<u8>) -> Media {
+/// It is the request's fault and final, so neither a pending upload nor a peer
+/// is asked after it.
+pub(in super::super) fn unsupported() -> Error {
+	err!(Request(Unknown("Cannot generate thumbnails for the requested content.")))
+}
+
+/// Transfers stored metadata and content into a thumbnail response.
+///
+/// A picture that animates is answered under the type its container names,
+/// since the row of an original holds only what its uploader declared.
+pub(super) fn into_media(data: Metadata, walk: Sequence, content: Vec<u8>) -> Media {
+	let content_type = walk
+		.animated_type()
+		.map(ToOwned::to_owned)
+		.or(data.content_type);
+
 	Media {
 		content,
-		content_type: data.content_type,
+		content_type,
 		content_disposition: data.content_disposition,
 	}
 }

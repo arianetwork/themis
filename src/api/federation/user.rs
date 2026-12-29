@@ -16,7 +16,7 @@ use ruma::{
 	},
 	uint,
 };
-use tuwunel_api_client::{claim_keys_helper, get_keys_helper};
+use tuwunel_api_client::{KeyQuery, claim_keys_helper, get_keys_helper};
 use tuwunel_core::{
 	Err, Result,
 	utils::{future::TryExtExt, stream::IterStream},
@@ -58,12 +58,12 @@ pub(crate) async fn get_devices_route(
 
 	let master_key = services
 		.users
-		.get_master_key(None, user_id, &allowed_signatures)
+		.get_master_key(user_id, &allowed_signatures)
 		.ok();
 
 	let self_signing_key = services
 		.users
-		.get_self_signing_key(None, user_id, &allowed_signatures)
+		.get_self_signing_key(user_id, &allowed_signatures)
 		.ok();
 
 	let devices = services
@@ -75,8 +75,7 @@ pub(crate) async fn get_devices_route(
 				.profile
 				.allow_device_name_federation
 				.then_some(display_name)
-				.flatten()
-				.or_else(|| Some(device_id.as_str().into()));
+				.flatten();
 
 			services
 				.users
@@ -127,14 +126,15 @@ pub(crate) async fn get_keys_route(
 
 	let device_keys = take(&mut body.body.device_keys);
 	let device_keys = shared_users(&services, body.origin(), device_keys).await;
-	let result = get_keys_helper(
-		&services,
-		None,
-		&device_keys,
-		|u| Some(u.server_name()) == body.origin.as_deref(),
-		allow_device_name,
-	)
-	.await?;
+	let query = KeyQuery {
+		sender_user: None,
+		device_keys: &device_keys,
+		allowed_signatures: |u: &UserId| Some(u.server_name()) == body.origin.as_deref(),
+		include_display_names: allow_device_name,
+		timeout: None,
+	};
+
+	let result = get_keys_helper(&services, query).await?;
 
 	Ok(get_keys::v1::Response {
 		device_keys: result.device_keys,
@@ -160,7 +160,7 @@ pub(crate) async fn claim_keys_route(
 
 	let one_time_keys = take(&mut body.body.one_time_keys);
 	let one_time_keys = shared_users(&services, body.origin(), one_time_keys).await;
-	let result = claim_keys_helper(&services, &one_time_keys).await?;
+	let result = claim_keys_helper(&services, &one_time_keys, None).await?;
 
 	Ok(claim_keys::v1::Response { one_time_keys: result.one_time_keys })
 }

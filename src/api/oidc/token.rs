@@ -3,25 +3,28 @@ use std::{net::IpAddr, time::Duration};
 use axum::{
 	Json,
 	body::Body,
-	extract::{Form, State},
+	extract::{Form, State, rejection::FormRejection},
 	response::IntoResponse,
 };
 use http::{
 	Response, StatusCode,
 	header::{CACHE_CONTROL, PRAGMA},
 };
-use ruma::{OwnedDeviceId, UserId};
+use ruma::{OwnedDeviceId, UserId, api::error::ErrorKind};
 use serde::Deserialize;
 use serde_json::json;
-use tuwunel_core::{Err, Error, Result, err, info, utils::time::now, warn};
+use tuwunel_core::{Error, Result, err, info, utils::time::now, warn};
 use tuwunel_service::{
 	Services,
 	antispam::Login,
-	oauth::server::{DEVICE_CODE_GRANT, DeviceGrantPoll, IdTokenClaims, Server, narrow_scope},
+	oauth::server::{DEVICE_CODE_GRANT, DeviceGrantPoll, IdTokenClaims, Server},
 	users::{NewDevice, device::generate_refresh_token},
 };
 
-use super::{oauth_error, require_account_usable};
+use super::{
+	invalid_scope, oauth_error, oauth_form, oauth_limited, requested_scope,
+	require_account_usable,
+};
 use crate::{ClientIp, UserAgent};
 
 #[derive(Debug, Deserialize)]
@@ -61,7 +64,7 @@ pub(crate) async fn token_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	user_agent: UserAgent,
-	Form(body): Form<TokenRequest>,
+	form: Result<Form<TokenRequest>, FormRejection>,
 ) -> impl IntoResponse {
 	let requester = Requester {
 		ip: client,
@@ -70,34 +73,47 @@ pub(crate) async fn token_route(
 
 	// RFC 6749 §5.1 and §5.2 require Cache-Control: no-store and Pragma: no-cache
 	// on all token endpoint responses (success and error).
-	let inner = if services.oauth.check_rate_limit(client).is_err() {
-		oauth_error(StatusCode::TOO_MANY_REQUESTS, "slow_down", "Too many token requests")
+	let inner = if let Err(limited) = services.oauth.check_rate_limit(client) {
+		oauth_limited(&limited, "Too many token requests")
 	} else {
-		match body.grant_type.as_str() {
-			| "authorization_code" => token_authorization_code(&services, &body, requester)
-				.await
-				.unwrap_or_else(token_error_response),
-
-			| "refresh_token" => token_refresh(&services, &body)
-				.await
-				.unwrap_or_else(token_error_response),
-
-			| DEVICE_CODE_GRANT => token_device_code(&services, &body, requester)
-				.await
-				.unwrap_or_else(token_error_response),
-
-			| _ => oauth_error(
-				StatusCode::BAD_REQUEST,
-				"unsupported_grant_type",
-				"Unsupported grant_type",
-			),
+		match oauth_form(form) {
+			| Ok(body) => grant_tokens(&services, &body, requester).await,
+			| Err(refusal) => refusal,
 		}
 	};
+
 	let mut response = inner.into_response();
 	let headers = response.headers_mut();
 	headers.insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
 	headers.insert(PRAGMA, http::HeaderValue::from_static("no-cache"));
 	response
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn grant_tokens(
+	services: &Services,
+	body: &TokenRequest,
+	requester: Requester<'_>,
+) -> Response<Body> {
+	match body.grant_type.as_str() {
+		| "authorization_code" => token_authorization_code(services, body, requester)
+			.await
+			.unwrap_or_else(token_error_response),
+
+		| "refresh_token" => token_refresh(services, body)
+			.await
+			.unwrap_or_else(token_error_response),
+
+		| DEVICE_CODE_GRANT => token_device_code(services, body, requester)
+			.await
+			.unwrap_or_else(token_error_response),
+
+		| _ => oauth_error(
+			StatusCode::BAD_REQUEST,
+			"unsupported_grant_type",
+			"Unsupported grant_type",
+		),
+	}
 }
 
 async fn token_authorization_code(
@@ -151,8 +167,9 @@ async fn token_authorization_code(
 	issue_tokens(services, grant).await
 }
 
-/// RFC 8628 §3.4: poll the device-code grant; pending, denied and expired map
-/// to the §3.5 error codes.
+/// Polls the device-code grant (RFC 8628 §3.4).
+///
+/// Every outcome but approval maps to a §3.5 error code.
 async fn token_device_code(
 	services: &Services,
 	body: &TokenRequest,
@@ -178,6 +195,12 @@ async fn token_device_code(
 			StatusCode::BAD_REQUEST,
 			"authorization_pending",
 			"The user has not yet completed authorization",
+		)),
+
+		| DeviceGrantPoll::SlowDown => Ok(oauth_error(
+			StatusCode::BAD_REQUEST,
+			"slow_down",
+			"Polling too often; wait five seconds longer between requests",
 		)),
 
 		| DeviceGrantPoll::Denied => Ok(oauth_error(
@@ -221,31 +244,14 @@ async fn issue_tokens(services: &Services, grant: ApprovedGrant<'_>) -> Result<R
 
 	require_account_usable(services, user_id).await?;
 
-	let strict_scope = services
-		.server
-		.config
-		.authentication
-		.oidc
-		.strict_scope;
-
-	let (granted_scope, requested_device_id) = narrow_scope(scope, strict_scope)?;
+	let (granted_scope, requested_device_id) = match requested_scope(services, scope) {
+		| Ok(narrowed) => narrowed,
+		| Err(error) => return Ok(invalid_scope(&error)),
+	};
 
 	let requested_device: Option<OwnedDeviceId> = requested_device_id
 		.as_deref()
 		.map(OwnedDeviceId::from);
-
-	if requested_device.is_none()
-		&& services
-			.server
-			.config
-			.authentication
-			.oidc
-			.require_device_scope
-	{
-		return Err!(Request(InvalidParam(
-			"a device scope (urn:matrix:client:device:<id>) is required"
-		)));
-	}
 
 	let (access_token, expires_in) = services.users.generate_access_token(true);
 	let refresh_token = generate_refresh_token();
@@ -305,6 +311,7 @@ async fn issue_tokens(services: &Services, grant: ApprovedGrant<'_>) -> Result<R
 		expires_in,
 		refresh_token: Some(&refresh_token),
 		initial_device_display_name: Some(device_display_name),
+		oauth_idp: idp_id.as_deref().unwrap_or_default().into(),
 		..Default::default()
 	};
 
@@ -312,14 +319,6 @@ async fn issue_tokens(services: &Services, grant: ApprovedGrant<'_>) -> Result<R
 		.users
 		.create_device(user_id, new_device)
 		.await?;
-
-	// Tag the device with the IdP that authenticated it; a native (local
-	// account) grant carries no provider, so the device stays untagged.
-	if let Some(idp_id) = idp_id {
-		services
-			.users
-			.mark_oidc_device(user_id, &device_id, &idp_id);
-	}
 
 	info!("{user_id} logged in via OIDC on {device_id} ({device_display_name})");
 
@@ -397,9 +396,11 @@ fn token_refresh_response(
 	Ok(Json(response).into_response())
 }
 
-/// RFC 6749 §5.2: map error to correct HTTP status and OAuth2 error code.
-/// Client-side errors (invalid grant, bad params) → 400 invalid_grant.
-/// Server-side errors → 500 server_error with sanitized message.
+/// Names an error by its RFC 6749 §5.2 code.
+///
+/// A missing or malformed parameter is `invalid_request`, and any other fault of
+/// the client's `invalid_grant`, the one code on which clients end a session. A
+/// fault of ours is a 500 `server_error` without detail.
 #[expect(clippy::needless_pass_by_value)]
 fn token_error_response(e: Error) -> Response<Body> {
 	if !e.status_code().is_client_error() {
@@ -410,5 +411,10 @@ fn token_error_response(e: Error) -> Response<Body> {
 		);
 	}
 
-	oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", &e.sanitized_message())
+	let code = match e.kind() {
+		| ErrorKind::InvalidParam => "invalid_request",
+		| _ => "invalid_grant",
+	};
+
+	oauth_error(StatusCode::BAD_REQUEST, code, &e.sanitized_message())
 }

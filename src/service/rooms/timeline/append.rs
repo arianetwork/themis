@@ -21,7 +21,7 @@ use tuwunel_core::{
 		result::{LogErr, NotFound},
 	},
 };
-use tuwunel_database::{Json, Txn};
+use tuwunel_database::Txn;
 use tuwunel_matrix::{
 	event::Event,
 	pdu::{PduCount, PduEvent, PduId, RawPduId},
@@ -155,8 +155,7 @@ pub(super) struct Append<'a, Leafs> {
 	/// Guard serializing the room's state transition.
 	pub(super) state_lock: &'a RoomMutexGuard,
 
-	/// A federated event's pending redactions, whose rows the event's write
-	/// deletes.
+	/// The pending redactions the event met, whose rows its write deletes.
 	pub(super) arrival: Option<&'a Arrival>,
 }
 
@@ -442,7 +441,7 @@ where
 		.await;
 
 	let redaction = self
-		.prepare_redaction(pdu, shortroomid, push.thread_root(), install.joins())
+		.prepare_redaction(pdu, shortroomid, install.joins())
 		.await;
 
 	// Lock before taking the count, so each pair's resets, notifications and
@@ -522,10 +521,9 @@ where
 		| None => txn,
 	};
 
-	let placed = Placed { pdu, pdu_id };
 	let (txn, staging, redacted) = match redaction {
 		| Ok(Some(redaction)) =>
-			self.stage_prepared_redaction(txn, redaction, &counters, staging, placed)
+			self.stage_prepared_redaction(txn, redaction, &counters, staging, pdu)
 				.await,
 		| prepared => (txn, staging, prepared.map(|_| None)),
 	};
@@ -792,14 +790,9 @@ async fn stage_prepared_redaction<'a>(
 	redaction: Redaction,
 	counters: &Counters,
 	mut staging: Staging<'a>,
-	placed: Placed<'_>,
+	reason: &PduEvent,
 ) -> (Txn, Staging<'a>, Result<Option<RawPduId>>) {
-	let context = StagingContext {
-		counters,
-		staging: &mut staging,
-		reason: placed.pdu,
-		placed: Some(placed),
-	};
+	let context = StagingContext { counters, staging: &mut staging, reason };
 
 	let (txn, redacted) = self
 		.stage_redaction(txn, redaction, context)
@@ -898,7 +891,7 @@ fn stage_row(
 	mut txn: Txn,
 	&Placement { pdu_id, pdu, json, client_txn, .. }: &Placement<'_>,
 ) -> Txn {
-	txn.raw_put(&self.db.pduid_pdu, pdu_id, Json(json));
+	self.stage_json(&mut txn, pdu_id, json);
 	txn.insert_raw(&self.db.eventid_pduid, pdu.event_id.as_bytes(), pdu_id);
 	txn.del_raw(&self.db.eventid_outlierpdu, pdu.event_id.as_bytes());
 	txn.put_raw(

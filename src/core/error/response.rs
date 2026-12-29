@@ -1,5 +1,6 @@
+use axum::Json;
 use bytes::BytesMut;
-use http::StatusCode;
+use http::{HeaderName, HeaderValue, StatusCode, header::RETRY_AFTER};
 use http_body_util::Full;
 use ruma::{
 	ServerName,
@@ -11,12 +12,13 @@ use ruma::{
 };
 
 use super::Error;
-use crate::error;
+use crate::{error, implement, utils::time::whole_seconds};
 
 impl axum::response::IntoResponse for Error {
 	fn into_response(self) -> axum::response::Response {
+		let retry_after = self.retry_after_header();
 		let response: UiaaResponse = self.into();
-		response
+		let response = response
 			.try_into_http_response::<BytesMut>()
 			.inspect_err(|e| error!("error response error: {e}"))
 			.map_or_else(
@@ -26,7 +28,13 @@ impl axum::response::IntoResponse for Error {
 						.map(Full::new)
 						.into_response()
 				},
-			)
+			);
+
+		// Ruma cuts off the fraction of a remote's wait, which would end it early.
+		let retry_after =
+			retry_after.filter(|_| response.status() == StatusCode::TOO_MANY_REQUESTS);
+
+		(retry_after, response).into_response()
 	}
 }
 
@@ -38,12 +46,16 @@ impl From<Error> for UiaaResponse {
 		}
 
 		let status = match &error {
-			| _ if withheld_origin(&error).is_some() =>
-				return matrix_response(StatusCode::BAD_GATEWAY, error.client_body()),
+			| _ if withheld_origin(&error).is_some() => StatusCode::BAD_GATEWAY,
 
 			// A remote's 401 reads to a client as its own session failing.
 			| Error::Federation(..) if error.status_code() == StatusCode::UNAUTHORIZED =>
 				StatusCode::BAD_REQUEST,
+
+			// A remote's rate limit is on this server, so it gives the client no wait.
+			| Error::Federation(..) | Error::Reqwest(..)
+				if error.status_code() == StatusCode::TOO_MANY_REQUESTS =>
+				StatusCode::BAD_GATEWAY,
 
 			| _ => error.status_code(),
 		};
@@ -52,16 +64,22 @@ impl From<Error> for UiaaResponse {
 			.is_server_error()
 			.then(|| error!(?error, "request failed"));
 
-		matrix_response(status, error.client_body())
+		match error {
+			| Error::HttpJson(_, Json(body)) =>
+				Self::MatrixError(RumaError::new(status, ErrorBody::Json(body))),
+
+			| error => matrix_response(status, error.client_body()),
+		}
 	}
 }
 
 impl Error {
-	/// The error body a local client is answered with.
+	/// The standard error body a local client is answered with.
 	///
 	/// A remote's error of a kind we do not relay becomes an `M_UNKNOWN` body
 	/// naming the remote. A body kept for a client to read later withholds the
-	/// same detail the live response does.
+	/// same detail the live response does. An `HttpJson` error is answered with
+	/// its own JSON instead, which this standard form does not carry.
 	#[must_use]
 	pub fn client_body(&self) -> StandardErrorBody {
 		withheld_origin(self)
@@ -69,6 +87,18 @@ impl Error {
 			.map(|message| StandardErrorBody::new(ErrorKind::Unknown, message))
 			.unwrap_or_else(|| StandardErrorBody::new(self.kind(), self.sanitized_message()))
 	}
+}
+
+/// The `Retry-After` header for an answer built by hand from this error.
+///
+/// Standard error responses already include it; a page or an OAuth answer must
+/// attach it. An error that names no wait has none.
+#[implement(Error)]
+#[must_use]
+pub fn retry_after_header(&self) -> Option<[(HeaderName, HeaderValue); 1]> {
+	self.retry_after()
+		.map(whole_seconds)
+		.map(|wait| [(RETRY_AFTER, wait.as_secs().into())])
 }
 
 /// The remote whose error a local client is not shown, when this is one.
@@ -136,6 +166,7 @@ pub(super) fn bad_request_code(kind: &ErrorKind) -> StatusCode {
 		| NotFound | NotImplemented | FeatureDisabled | Unrecognized => StatusCode::NOT_FOUND,
 
 		// 403
+		| BadState
 		| GuestAccessForbidden
 		| ThreepidAuthFailed
 		| UserDeactivated

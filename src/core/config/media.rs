@@ -105,7 +105,9 @@ pub struct Media {
 	/// blocks reserved for privileged processes. Media is stored beside the
 	/// database by default, and a full disk prevents database writes, so
 	/// uploads stop first with M_RESOURCE_LIMIT_EXCEEDED and resume when space
-	/// returns. Remote media, URL previews, and thumbnails are never refused.
+	/// returns. While space is short, remote media is served without being
+	/// stored, except through the legacy endpoints. URL previews and thumbnails
+	/// are made and stored regardless.
 	/// Accepts an integer byte count or an SI/IEC string such as "10 GiB"; 0
 	/// disables the check for cases such as a network mount reporting no free
 	/// space.
@@ -204,6 +206,12 @@ pub struct Media {
 	/// corresponding database entries. This is disabled by default because
 	/// accidentally moving the directory or making it inaccessible would
 	/// otherwise lose database metadata.
+	///
+	/// Nothing is removed at a start that finds none of the recorded files in
+	/// `<database_path>/media`, or while `media.storage_providers` selects
+	/// anything other than that directory. This protects only the first start
+	/// without the directory's volume: files stored after it land in the empty
+	/// directory, and the next start removes the metadata of everything else.
 	///
 	/// legacy: prune_missing_media
 	#[serde(default)]
@@ -342,8 +350,9 @@ pub struct Import {
 /// ```
 ///
 /// Tips:
-/// - The import runs once and is then recorded as done; changing these
-///   keys afterwards has no effect.
+/// - The import is recorded as done once it has found at least one file;
+///   changing these keys after that has no effect. An import that found
+///   none of the files logs a warning and runs again at the next start.
 /// - The source provider needs no entry in `media.storage_providers`.
 ///   Keep it out of that list, and keep the list non-empty, so imported
 ///   files are not also written back into the source.
@@ -701,7 +710,7 @@ pub struct UrlPreview {
 /// external program named in `command`, such as `ffmpeg`, which must be
 /// installed where the server runs; the frame it writes is then
 /// thumbnailed under the limits of `[global.media.thumbnail]`. With
-/// `command` empty (the default), videos are served without a thumbnail.
+/// `command` empty (the default), videos have no thumbnail.
 ///
 /// Tips:
 /// - The published container images hold only the `tuwunel` binary and a
@@ -732,7 +741,7 @@ pub struct VideoThumbnail {
 	/// substitutes `{input}` with the temporary source-video path and
 	/// `{width}` and `{height}` with the requested dimensions. The program
 	/// writes one frame to standard output as PNG, JPEG, WebP, or GIF; an
-	/// empty list serves videos without thumbnails.
+	/// empty list leaves videos without thumbnails.
 	///
 	/// reloadable: yes
 	/// example: [
@@ -750,8 +759,8 @@ pub struct VideoThumbnail {
 	///
 	/// One deadline covers waiting for a slot, staging the video, and running
 	/// the program, preventing queueing from multiplying the timeout. Expiry
-	/// kills the program and anything it spawned, then serves the video
-	/// without a thumbnail. Extraction requires a nonempty
+	/// kills the program and anything it spawned, then refuses the
+	/// thumbnail. Extraction requires a nonempty
 	/// `media.video_thumbnail.command`.
 	///
 	/// reloadable: yes
@@ -775,7 +784,7 @@ pub struct VideoThumbnail {
 
 	/// Limits the byte size of staged videos and extracted frames.
 	///
-	/// Oversized videos are served without thumbnails rather than staged, and
+	/// Oversized videos get no thumbnail rather than being staged, and
 	/// oversized frames are refused rather than decoded from truncated data.
 	/// Accepts an integer byte count or an SI/IEC string such as "128 MiB".
 	/// Extraction requires a nonempty `media.video_thumbnail.command`.

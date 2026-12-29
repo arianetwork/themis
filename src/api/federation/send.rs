@@ -1,16 +1,15 @@
 use std::{
 	collections::BTreeMap,
-	iter::once,
 	net::IpAddr,
 	sync::atomic::{AtomicBool, Ordering},
 	time::{Duration, Instant},
 };
 
 use axum::extract::State;
-use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future::join};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedDeviceId,
-	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, ServerName, TransactionId, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedEventId,
+	OwnedRoomId, OwnedUserId, RoomId, ServerName, TransactionId, UserId,
 	api::{
 		error::ErrorKind,
 		federation::transactions::{
@@ -60,10 +59,6 @@ type RoomsPdus = SmallVec<[RoomPdus; 1]>;
 type RoomPdus = (OwnedRoomId, TxnPdus);
 type TxnPdus = SmallVec<[(usize, Pdu); 1]>;
 type Pdu = (OwnedRoomId, OwnedEventId, CanonicalJsonObject);
-
-/// Recipient devices of one `AllDevices` to-device send paired with their
-/// inbox counts.
-type Deliveries = SmallVec<[(OwnedDeviceId, u64); 1]>;
 
 /// # `PUT /_matrix/federation/v1/send/{txnId}`
 ///
@@ -390,12 +385,108 @@ async fn handle_edus(
 	txn_id: &TransactionId,
 	edus: impl Stream<Item = (usize, Edu)> + Send,
 ) -> Result {
-	edus.for_each_concurrent(automatic_width(), |(i, edu)| {
-		handle_edu(services, client, origin, txn_id, i, edu)
-	})
-	.await;
+	let split = |(mut messages, mut edus): (Vec<_>, Vec<_>), (i, edu)| {
+		match edu {
+			| Edu::DirectToDevice(content) =>
+				messages.extend(is_sent_by(origin, &content).then_some(content)),
+			| edu => edus.push((i, edu)),
+		}
+
+		(messages, edus)
+	};
+
+	let (messages, edus) = edus.ready_fold(Default::default(), split).await;
+	let messages = handle_direct_to_device(services, client, origin, messages);
+	let edus = edus
+		.into_iter()
+		.stream()
+		.for_each_concurrent(automatic_width(), |(i, edu)| {
+			handle_edu(services, client, origin, txn_id, i, edu)
+		});
+
+	join(messages, edus)
+		.boxed() // erase region
+		.await;
 
 	Ok(())
+}
+
+/// Delivers a transaction's to-device messages, less those already received.
+///
+/// A message is skipped when the origin's recorded transaction held it, or when
+/// this one repeats it. The record is replaced after delivery, so an interruption
+/// can repeat messages but loses none. It is replaced only when something was
+/// new, so a shorter resend keeps it. It stays locked meanwhile, so a resend
+/// that overlaps the first copy waits and finds what that one delivered.
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(
+		messages = messages.len(),
+	)
+)]
+async fn handle_direct_to_device(
+	services: &Services,
+	client: &IpAddr,
+	origin: &ServerName,
+	messages: Vec<DirectDeviceContent>,
+) {
+	if messages.is_empty() {
+		return;
+	}
+
+	let message_ids: Vec<_> = messages
+		.iter()
+		.map(|content| content.message_id.clone())
+		.collect();
+
+	let _record_lock = services
+		.transaction_ids
+		.lock_to_device_record(origin)
+		.await;
+
+	let record = services
+		.transaction_ids
+		.to_device_record(origin)
+		.await;
+
+	let fresh: Vec<_> = messages
+		.into_iter()
+		.filter(move |content| !record.contains(&content.message_id))
+		.unique_by(|content| content.message_id.clone())
+		.collect();
+
+	if fresh.is_empty() {
+		return;
+	}
+
+	fresh
+		.into_iter()
+		.stream()
+		.for_each_concurrent(automatic_width(), |content| {
+			handle_edu_direct_to_device(services, client, content)
+		})
+		.await;
+
+	services
+		.transaction_ids
+		.set_to_device_record(origin, message_ids.iter().map(AsRef::as_ref));
+}
+
+fn is_sent_by(
+	origin: &ServerName,
+	DirectDeviceContent { sender, .. }: &DirectDeviceContent,
+) -> bool {
+	let is_sent = sender.server_name() == origin;
+
+	if !is_sent {
+		debug_warn!(
+			%sender, %origin,
+			"received direct to device EDU for user not belonging to origin"
+		);
+	}
+
+	is_sent
 }
 
 #[tracing::instrument(
@@ -430,9 +521,6 @@ async fn handle_edu(
 		| Edu::DeviceListUpdate(content) =>
 			handle_edu_device_list_update(services, client, origin, content).await,
 
-		| Edu::DirectToDevice(content) =>
-			handle_edu_direct_to_device(services, client, origin, content).await,
-
 		| Edu::SigningKeyUpdate(content) =>
 			handle_edu_signing_key_update(services, client, origin, content).await,
 
@@ -463,11 +551,7 @@ async fn handle_edu_presence_update(
 	origin: &ServerName,
 	update: PresenceUpdate,
 ) {
-	if update.user_id.server_name() != origin {
-		debug_warn!(
-			%update.user_id, %origin,
-			"received presence EDU for user not belonging to origin"
-		);
+	if !accepts_update(origin, &update.user_id) {
 		return;
 	}
 
@@ -483,6 +567,24 @@ async fn handle_edu_presence_update(
 		.await
 		.log_err()
 		.ok();
+}
+
+/// Whether this server accepts an update a peer sends about a user.
+///
+/// A peer speaks only for its own users. An ID that breaks even the historical
+/// grammar should reach clients in events alone, so an update about one is
+/// dropped too.
+fn accepts_update(origin: &ServerName, user_id: &UserId) -> bool {
+	let accepted = user_id.server_name() == origin && user_id.validate_historical().is_ok();
+
+	if !accepted {
+		debug_warn!(
+			%user_id, %origin,
+			"Ignoring an update about a malformed user ID or another server's user"
+		);
+	}
+
+	accepted
 }
 
 async fn handle_edu_receipt(
@@ -538,11 +640,7 @@ async fn handle_edu_receipt_room_user(
 	user_id: &UserId,
 	user_updates: ReceiptData,
 ) {
-	if user_id.server_name() != origin {
-		debug_warn!(
-			%user_id, %origin,
-			"received read receipt EDU for user not belonging to origin"
-		);
+	if !accepts_update(origin, user_id) {
 		return;
 	}
 
@@ -584,11 +682,7 @@ async fn handle_edu_typing(
 	origin: &ServerName,
 	typing: TypingContent,
 ) {
-	if typing.user_id.server_name() != origin {
-		debug_warn!(
-			%typing.user_id, %origin,
-			"received typing EDU for user not belonging to origin"
-		);
+	if !accepts_update(origin, &typing.user_id) {
 		return;
 	}
 
@@ -645,11 +739,7 @@ async fn handle_edu_device_list_update(
 ) {
 	let DeviceListUpdateContent { user_id, .. } = content;
 
-	if user_id.server_name() != origin {
-		debug_warn!(
-			%user_id, %origin,
-			"received device list update EDU for user not belonging to origin"
-		);
+	if !accepts_update(origin, &user_id) {
 		return;
 	}
 
@@ -662,33 +752,9 @@ async fn handle_edu_device_list_update(
 async fn handle_edu_direct_to_device(
 	services: &Services,
 	_client: &IpAddr,
-	origin: &ServerName,
 	content: DirectDeviceContent,
 ) {
-	let DirectDeviceContent {
-		ref sender,
-		ref ev_type,
-		ref message_id,
-		messages,
-	} = content;
-
-	if sender.server_name() != origin {
-		debug_warn!(
-			%sender, %origin,
-			"received direct to device EDU for user not belonging to origin"
-		);
-		return;
-	}
-
-	// Check if this is a new transaction id
-	if services
-		.transaction_ids
-		.existing_txnid(sender, None, message_id)
-		.await
-		.is_ok()
-	{
-		return;
-	}
+	let DirectDeviceContent { ref sender, ref ev_type, messages, .. } = content;
 
 	let ev_type = ev_type.to_string();
 
@@ -704,28 +770,16 @@ async fn handle_edu_direct_to_device(
 			handle_edu_direct_to_device_user(services, target_user_id, sender, &ev_type, map)
 		})
 		.await;
-
-	// Save transaction id with empty data
-	services
-		.transaction_ids
-		.add_txnid(sender, None, message_id, &[]);
 }
 
 /// A local account we store or forward to-device events for.
 ///
-/// Qualifying accounts are active, the server user once its account exists, or
-/// an existing account claimed by an appservice namespace so its puppet events
-/// reach the bridge. Without the existence check a broad namespace would let
-/// any peer write rows for local ids nobody holds.
+/// Any account qualifies. A guest and a bridge's user have no password, which is
+/// also how a deactivated account is stored; that one has no device left, so
+/// nothing is stored for it. Without the check a broad appservice namespace would
+/// let any peer queue events to the bridge for local ids nobody holds.
 async fn to_device_deliverable(services: &Services, user_id: &UserId) -> bool {
-	services.globals.user_is_local(user_id)
-		&& ((user_id == services.globals.server_user && services.users.exists(user_id).await)
-			|| services.users.is_active(user_id).await
-			|| (services
-				.appservice
-				.is_interested_in_user(user_id)
-				.await
-				&& services.users.exists(user_id).await))
+	services.globals.user_is_local(user_id) && services.users.exists(user_id).await
 }
 
 async fn handle_edu_direct_to_device_user<Event: Send + Sync>(
@@ -745,88 +799,15 @@ async fn handle_edu_direct_to_device_user<Event: Send + Sync>(
 				.ok()
 				.map(|ev| (tid, ev))
 		})
-		.for_each_concurrent(automatic_width(), |(tid, ev)| {
-			handle_edu_direct_to_device_event(services, &target_user_id, sender, tid, ev_type, ev)
-		})
-		.await;
-}
-
-async fn handle_edu_direct_to_device_event(
-	services: &Services,
-	target_user_id: &UserId,
-	sender: &UserId,
-	target_device_id_maybe: DeviceIdOrAllDevices,
-	ev_type: &str,
-	event: serde_json::Value,
-) {
-	match target_device_id_maybe {
-		| DeviceIdOrAllDevices::DeviceId(ref target_device_id) => {
-			let count = services.users.add_to_device_event(
-				sender,
-				target_user_id,
-				target_device_id,
-				ev_type,
-				&event,
-			);
-
+		.for_each_concurrent(automatic_width(), async |(target, event)| {
 			services
 				.sending
-				.send_to_device_appservices(
-					sender,
-					target_user_id,
-					once((&**target_device_id, count)),
-					ev_type,
-					&event,
-				)
+				.send_to_device_local(sender, &target_user_id, &target, ev_type, &event)
 				.await
 				.log_err()
 				.ok();
-		},
-
-		| DeviceIdOrAllDevices::AllDevices => {
-			let interested = services
-				.appservice
-				.is_interested_in_user(target_user_id)
-				.await;
-
-			let deliveries: Deliveries = services
-				.users
-				.all_device_ids(target_user_id)
-				.map(|target_device_id| {
-					let count = services.users.add_to_device_event(
-						sender,
-						target_user_id,
-						target_device_id,
-						ev_type,
-						&event,
-					);
-
-					(target_device_id, count)
-				})
-				.ready_filter_map(|(target_device_id, count)| {
-					interested.then(|| (target_device_id.to_owned(), count))
-				})
-				.collect()
-				.await;
-
-			if !deliveries.is_empty() {
-				services
-					.sending
-					.send_to_device_appservices(
-						sender,
-						target_user_id,
-						deliveries
-							.iter()
-							.map(|(device_id, count)| (&**device_id, *count)),
-						ev_type,
-						&event,
-					)
-					.await
-					.log_err()
-					.ok();
-			}
-		},
-	}
+		})
+		.await;
 }
 
 async fn handle_edu_signing_key_update(
@@ -837,11 +818,7 @@ async fn handle_edu_signing_key_update(
 ) {
 	let SigningKeyUpdateContent { user_id, master_key, self_signing_key } = content;
 
-	if user_id.server_name() != origin {
-		debug_warn!(
-			%user_id, %origin,
-			"received signing key update EDU from server that does not belong to user's server"
-		);
+	if !accepts_update(origin, &user_id) {
 		return;
 	}
 

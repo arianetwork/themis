@@ -1,14 +1,8 @@
 #![cfg(test)]
 
-use std::{
-	env::{current_exe, var},
-	fs::remove_dir_all,
-	path::{Path, PathBuf},
-	process::Command,
-	sync::Arc,
-};
+use std::{future::ready, path::Path};
 
-use tuwunel::{Args, Runtime, Server, async_start};
+use tuwunel::Args;
 use tuwunel_core::{
 	Err, Result,
 	config::ServerUserLocalpart,
@@ -29,21 +23,17 @@ use tuwunel_database::Deserialized;
 use tuwunel_matrix::pdu::PduBuilder;
 use tuwunel_service::{Services, rooms::state::RoomMutexGuard, users::SERVER_USER_KEY};
 
-use self::fixture::boot_at;
+use self::{
+	fixture::{DatabasePath, boot_at},
+	phases::{child_phase, run_phases},
+};
 
 #[expect(dead_code)] // Only the readiness probe is used from the client harness.
 mod client;
 #[expect(dead_code)] // Every phase reopens one database, so only `boot_at` is used.
 mod fixture;
-
-const CHILD_DATABASE_ENV: &str = "SERVER_USER_IDENTITY_TEST_DATABASE";
-const CHILD_PHASE_ENV: &str = "SERVER_USER_IDENTITY_TEST_PHASE";
-
-struct DatabasePath(PathBuf);
-
-impl Drop for DatabasePath {
-	fn drop(&mut self) { remove_dir_all(&self.0).ok(); }
-}
+#[path = "fixture/phases.rs"]
+mod phases;
 
 /// The identity is stamped on the first boot and compared exactly afterwards.
 ///
@@ -53,11 +43,7 @@ impl Drop for DatabasePath {
 /// there. Separate child processes boot the one database six times.
 #[test]
 fn server_user_identity_is_durable() -> Result {
-	if let Ok(phase) = var(CHILD_PHASE_ENV) {
-		let database: PathBuf = var(CHILD_DATABASE_ENV)
-			.expect("server user identity child database is configured")
-			.into();
-
+	if let Some((phase, database)) = child_phase() {
 		return match phase.as_str() {
 			| "seed" => seed_phase(&database),
 			| "foreign" => foreign_phase(&database),
@@ -70,12 +56,9 @@ fn server_user_identity_is_durable() -> Result {
 	}
 
 	let database = DatabasePath(Args::test_database_path("server-user-identity"));
+	let phases = ["seed", "foreign", "read_only", "legacy", "adopted", "changed"];
 
-	for phase in ["seed", "foreign", "read_only", "legacy", "adopted", "changed"] {
-		run_child(&database.0, phase)?;
-	}
-
-	Ok(())
+	run_phases(&database.0, &phases).map(drop)
 }
 
 /// Boots fresh, then leaves behind a pre-stamp database whose admin alias
@@ -92,7 +75,11 @@ fn seed_phase(database: &Path) -> Result {
 		let (human, room_id) = rebuild_admin_room(services).await?;
 
 		services.alias.remove_alias(admin_alias).await?;
-		services.alias.set_alias(admin_alias, &room_id)?;
+		services
+			.alias
+			.set_alias(admin_alias, &room_id)
+			.await?;
+
 		services.db["global"].remove(SERVER_USER_KEY);
 		services.users.validate_server_user().await?;
 		assert_eq!(established(services).await?, None);
@@ -257,51 +244,15 @@ fn changed_phase(database: &Path) -> Result {
 
 /// Starts the server under the given identity expecting the guard to refuse it.
 ///
-/// Startup itself fails, so the shutdown ladder of `boot` never runs here.
+/// A server that starts all the same is stopped at once, and the test fails.
 fn refused(database: &Path, localpart: &str, refusal: &str) -> Result {
-	let args = Args::default_test(&[])
-		.with_database_path(database)
-		.with_option(format!("admin.server_user_localpart={localpart:?}"));
-
-	let (runtime, server) = start(&args)?;
-	let result = runtime.block_on(async_start(&server));
-
-	drop(runtime);
-
-	let error = result
-		.map(drop)
+	let option = format!("admin.server_user_localpart={localpart:?}");
+	let error = boot_at(database, &[], [option.as_str()], |_: &Services, _: &str| ready(Ok(())))
 		.expect_err("a refused identity must not start");
 
 	assert!(error.to_string().contains(refusal), "{error}");
 
 	Ok(())
-}
-
-fn run_child(database: &Path, phase: &str) -> Result {
-	let output = Command::new(current_exe()?)
-		.env(CHILD_DATABASE_ENV, database)
-		.env(CHILD_PHASE_ENV, phase)
-		.output()?;
-
-	if !output.status.success() {
-		let stdout = String::from_utf8_lossy(&output.stdout);
-		let stderr = String::from_utf8_lossy(&output.stderr);
-
-		return Err!(
-			"server user identity {phase} child failed with \
-			 {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-			output.status,
-		);
-	}
-
-	Ok(())
-}
-
-fn start(args: &Args) -> Result<(Runtime, Arc<Server>)> {
-	let runtime = Runtime::new(Some(args))?;
-	let server = Server::new(Some(args), Some(&runtime))?;
-
-	Ok((runtime, server))
 }
 
 async fn established(services: &Services) -> Result<Option<ServerUserLocalpart>> {

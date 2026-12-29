@@ -77,7 +77,8 @@ fn boot_removes_database_on_unwind() -> Result {
 /// federation both answer 403 while federation is disabled.
 ///
 /// The room summary request names a remote alias, so answering it needs a
-/// federation query the server must refuse before any lookup or connection.
+/// federation query the server must refuse before any lookup or connection. The
+/// directory route answers the same refusal as an unknown alias.
 #[test]
 fn boots_with_federation_disabled() -> Result {
 	let options = ["federation.enable=false", "logging.enable=false", POOL_CAP];
@@ -87,7 +88,13 @@ fn boots_with_federation_disabled() -> Result {
 		let outbound = format!("{base}/_matrix/client/v1/room_summary/%23room:remote.example");
 
 		expect_federation_disabled(services, &inbound).await?;
-		expect_federation_disabled(services, &outbound).await
+		expect_federation_disabled(services, &outbound).await?;
+
+		let directory = format!("{base}/_matrix/client/v3/directory/room/%23room:remote.example");
+
+		expect_error(services, &directory, StatusCode::NOT_FOUND, "M_NOT_FOUND")
+			.await
+			.map(drop)
 	})
 }
 
@@ -98,12 +105,47 @@ async fn expect_federation_disabled(services: &Services, url: &str) -> Result {
 	Ok(())
 }
 
+/// A failed appservice load leaves the server serving, and its stop clean.
+///
+/// Two configured appservices share a token, which the load refuses. `boot`
+/// returns the error of any stage of the run or the stop.
+#[test]
+fn a_failed_service_leaves_the_stop_clean() -> Result {
+	let options = [
+		r#"appservice.first.as_token="smoke-shared-as-token""#,
+		r#"appservice.first.hs_token="smoke-first-hs-token""#,
+		r#"appservice.first.sender_localpart="smoke_first""#,
+		r#"appservice.second.as_token="smoke-shared-as-token""#,
+		r#"appservice.second.hs_token="smoke-second-hs-token""#,
+		r#"appservice.second.sender_localpart="smoke_second""#,
+		"logging.enable=false",
+		POOL_CAP,
+	];
+
+	boot("failed-service", options, async |services, base| {
+		services.appservice.loaded().await;
+		assert!(!services.appservice.ready(), "the shared token was accepted");
+
+		let versions = format!("{base}/_matrix/client/versions");
+		let response = services
+			.client
+			.clients
+			.default
+			.get(&versions)
+			.send()
+			.await?;
+
+		assert_eq!(response.status(), StatusCode::OK);
+		Ok(())
+	})
+}
+
 /// An alias server that refuses the connection, and one that accepts it and
 /// never answers, each read as a gateway error rather than a server fault.
 ///
-/// The directory route still reports both as an unknown alias. The held
-/// listener completes the TCP handshake from its backlog and leaves the TLS
-/// hello unanswered, so the connect timeout fires.
+/// The room summary and the directory route answer alike. The held listener
+/// completes the TCP handshake from its backlog and leaves the TLS hello
+/// unanswered, so the connect timeout fires.
 #[test]
 fn unreachable_alias_server_answers_as_a_gateway() -> Result {
 	let options = [
@@ -126,8 +168,9 @@ async fn expect_alias_failure(services: &Services, base: &str, server: &str) -> 
 	let summary = format!("{base}/_matrix/client/v1/room_summary/%23room:{server}");
 	let directory = format!("{base}/_matrix/client/v3/directory/room/%23room:{server}");
 
-	expect_error(services, &summary, StatusCode::BAD_GATEWAY, "M_CONNECTION_FAILED").await?;
-	expect_error(services, &directory, StatusCode::NOT_FOUND, "M_NOT_FOUND").await?;
+	for url in [&summary, &directory] {
+		expect_error(services, url, StatusCode::BAD_GATEWAY, "M_CONNECTION_FAILED").await?;
+	}
 
 	Ok(())
 }

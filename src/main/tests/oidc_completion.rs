@@ -2,7 +2,7 @@
 
 #[expect(
 	dead_code,
-	reason = "Only listener readiness is shared with the client API harness."
+	reason = "Only registration and listener readiness are shared with the client API harness."
 )]
 mod client;
 mod fixture;
@@ -10,8 +10,12 @@ mod fixture;
 #[path = "oidc_completion/browser_session.rs"]
 mod browser_session;
 
+#[path = "fixture/cross_signing.rs"]
+mod cross_signing;
 #[path = "oidc_completion/device_registration.rs"]
 mod device_registration;
+#[path = "oidc_completion/key_reset.rs"]
+mod key_reset;
 
 #[path = "fixture/config.rs"]
 mod config;
@@ -31,7 +35,7 @@ use futures::{
 };
 use reqwest::{
 	Client, Response, StatusCode, Url,
-	header::{HeaderName, HeaderValue, SET_COOKIE},
+	header::{HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE},
 	redirect::Policy,
 };
 use serde_json::{Value, from_value, json};
@@ -41,12 +45,17 @@ use tuwunel_core::{Config, Result, itertools::Itertools, ruma::UserId, utils::It
 use tuwunel_service::{
 	Services,
 	oauth::server::AuthRequest,
-	users::{LoginTokenPurpose, PASSWORD_SENTINEL, Register},
+	users::{LoginTokenPurpose, PASSWORD_SENTINEL},
 };
 
 use self::{
-	browser_session::browser_session, config::amend, device_registration::device_registration,
-	fixture::boot, session_selection::session_selection,
+	browser_session::browser_session,
+	client::{PASSWORD, register_account},
+	config::amend,
+	device_registration::device_registration,
+	fixture::boot,
+	key_reset::key_reset,
+	session_selection::session_selection,
 };
 
 struct Case<'a> {
@@ -60,7 +69,6 @@ struct Case<'a> {
 type Attempts = Vec<(StatusCode, String)>;
 
 const USERNAME: &str = "oidccompletion";
-const PASSWORD: &str = "oidc-completion-test-password";
 const REGISTRATION_TOKEN: &str = "oidc-registration-test";
 const STATE: &str = "state&<quoted>\"'";
 
@@ -110,16 +118,7 @@ fn provider((brand, name): (&str, &str)) -> [String; 5] {
 }
 
 async fn exercise(services: &Services, base: &str) -> Result {
-	let user = UserId::parse_with_server_name(USERNAME, services.globals.server_name())?;
-
-	services
-		.users
-		.full_register(Register {
-			user_id: Some(&user),
-			password: Some(PASSWORD),
-			..Default::default()
-		})
-		.await?;
+	let user = register_account(services, USERNAME, PASSWORD).await?;
 
 	let client = Client::builder()
 		.redirect(Policy::none())
@@ -144,6 +143,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	account_state(services, &client, base, &user).await?;
 	session_selection(services, &client, base, &user).await?;
 	browser_session(services, base, &user).await?;
+	key_reset(services, &client, base, &user).await?;
 	device_registration(&client, base).await?;
 
 	for (redirect, native, waived, automatic) in [
@@ -178,7 +178,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		let html = response.text().await?;
 
 		assert!(!html.contains("http-equiv=\"refresh\""));
-		assert!(!html.contains(redirect));
+		assert!(html.contains("Sign-in cancelled"));
+		assert!(html.contains(&format!("href=\"{redirect}?error=access_denied&amp;")));
 		assert_eq!(
 			client
 				.get(completion.as_str())
@@ -256,7 +257,7 @@ async fn check_password_limits(services: &Services, client: &Client, base: &str)
 	let grant = services
 		.oauth
 		.get_server()?
-		.create_device_grant(&client_id, "openid");
+		.create_device_grant(&client_id, "openid urn:matrix:client:api:*");
 
 	let missing = Client::builder()
 		.redirect(Policy::none())
@@ -297,6 +298,9 @@ async fn check_password_limits(services: &Services, client: &Client, base: &str)
 			.await?;
 
 		assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+		// A token takes eleven days at this test's rate; the wait stated stops at one.
+		assert_eq!(response.headers()[RETRY_AFTER], "86400");
 
 		let response = post_form(&missing, base, "native", &fields).await?;
 
@@ -648,7 +652,7 @@ async fn device_account_state(
 	let grant = services
 		.oauth
 		.get_server()?
-		.create_device_grant(client_id, "openid");
+		.create_device_grant(client_id, "openid urn:matrix:client:api:*");
 
 	let token = "account-state-device-login";
 	let fields = [
@@ -815,7 +819,7 @@ async fn new_native_request(
 			("client_id", client_id),
 			("redirect_uri", redirect),
 			("response_type", "code"),
-			("scope", "openid"),
+			("scope", "openid urn:matrix:client:api:*"),
 		])
 		.send()
 		.await?

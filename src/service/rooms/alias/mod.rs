@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{iter::once, sync::Arc, time::Duration};
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use http::StatusCode;
@@ -9,21 +9,31 @@ use ruma::{
 	OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId,
 	RoomOrAliasId, ServerName, UserId,
 	api::{
-		appservice::query::query_room_alias::v1::Request as QueryAlias,
 		error::{ErrorBody, ErrorKind},
 		federation::query::get_room_information::v1::Request,
 	},
 	events::StateEventType,
 };
+use tokio::time::timeout;
 use tuwunel_core::{
 	Err, Error, Result, boxed, debug, debug_warn, err, implement,
 	result::NotFound,
-	utils::{MutexMap, MutexMapGuard, ReadyExt, stream::TryIgnore},
+	utils::{IterStream, MutexMap, MutexMapGuard, TryReadyExt, stream::TryIgnore},
+	warn,
 };
-use tuwunel_database::{Deserialized, Ignore, Interfix, Map, Txn, serialize_key};
+use tuwunel_database::{Deserialized, Handle, Ignore, Interfix, Map, Txn, serialize_key};
 use tuwunel_matrix::Event;
 
 use crate::appservice::RegistrationInfo;
+
+/// How long a remote alias's server has to be found and to answer.
+const QUERY_LIMIT: Duration = Duration::from_secs(15);
+
+/// How long an appservice has to make a room for another server's lookup.
+///
+/// Some servers give up on their lookup after ten seconds, and a late answer
+/// counts to them as a failure of this server.
+const SERVER_LIMIT: Duration = Duration::from_secs(8);
 
 /// An alias held free for one creation until the guard drops.
 ///
@@ -136,8 +146,9 @@ pub async fn create_alias_by(
 		return Ok(false);
 	};
 
-	self.set_alias_by(alias, room_id, user_id)
-		.map(|()| true)
+	self.set_alias_by(alias, room_id, user_id).await?;
+
+	Ok(true)
 }
 
 /// Reserves a free local alias until the returned guard drops, or returns
@@ -158,40 +169,32 @@ pub async fn reserve_alias(&self, alias: &RoomAliasId) -> Result<Option<Reservat
 }
 
 impl Service {
-	pub fn set_alias(&self, alias: &RoomAliasId, room_id: &RoomId) -> Result {
+	/// Maps a local alias to a room as the server user.
+	///
+	/// See [`Service::set_alias_by`] for what it replaces.
+	pub async fn set_alias(&self, alias: &RoomAliasId, room_id: &RoomId) -> Result {
 		self.check_alias_local(alias)?;
 
 		self.set_alias_by(alias, room_id, &self.services.globals.server_user)
+			.await
 	}
 
+	/// Maps a local alias to a room, moving it from any room it maps already.
+	///
+	/// One write maps the alias and removes it from the listing of the room it
+	/// leaves. It also removes the alias from the listing of the room it joins,
+	/// where an older version may have left it, so it is listed there once. A
+	/// mapping that cannot be decoded is replaced; one that cannot be read
+	/// refuses.
 	#[tracing::instrument(skip(self))]
-	pub fn set_alias_by(
+	pub async fn set_alias_by(
 		&self,
 		alias: &RoomAliasId,
 		room_id: &RoomId,
 		user_id: &UserId,
 	) -> Result {
-		self.check_alias_local(alias)?;
-
-		if alias == self.services.admin.admin_alias
-			&& user_id != self.services.globals.server_user
-		{
-			return Err!(Request(Forbidden("Only the server user can set this alias")));
-		}
-
-		let count = self.services.globals.next_count();
-
-		let localpart = alias.alias().as_bytes();
-		let key = serialize_key((room_id, *count))?;
-
-		Txn::insert_each_slice(&[
-			(&self.db.alias_userid, localpart, user_id.as_bytes()),
-			(&self.db.alias_roomid, localpart, room_id.as_bytes()),
-			(&self.db.aliasid_alias, key.as_slice(), alias.as_bytes()),
-		])
-		.execute();
-
-		Ok(())
+		self.map_alias(alias, room_id, user_id, Some(user_id))
+			.await
 	}
 
 	/// Removes a local alias on a user's behalf and returns its room.
@@ -214,11 +217,12 @@ impl Service {
 	///
 	/// The returned id names the room the removed mapping pointed at, which a
 	/// caller cannot recover afterwards because the alias no longer resolves.
-	/// It comes back whether or not the alias was that room's canonical one.
+	/// It comes back whether or not the alias was that room's canonical one. One
+	/// write removes the mapping, its creator and its listing.
 	#[tracing::instrument(skip(self))]
 	pub async fn remove_alias(&self, alias: &RoomAliasId) -> Result<OwnedRoomId> {
 		let localpart = alias.alias();
-		let Ok(room_id) = self
+		let Ok(room_id): Result<OwnedRoomId> = self
 			.db
 			.alias_roomid
 			.get(&localpart)
@@ -228,20 +232,17 @@ impl Service {
 			return Err!(Request(NotFound("Alias does not exist or is invalid.")));
 		};
 
-		let prefix = (&room_id, Interfix);
+		let txn = self
+			.unlist(self.services.db.txn(), alias, &room_id)
+			.await?;
 
-		// The row key carries the counter it was written under, so the row to drop is
-		// found by its value; deleting the prefix would take the room's other aliases.
-		self.db
-			.aliasid_alias
-			.stream_prefix_raw(&prefix)
-			.ignore_err()
-			.ready_filter_map(|(key, stored)| stored.eq(alias.as_bytes()).then_some(key))
-			.ready_for_each(|key| self.db.aliasid_alias.remove(key))
-			.await;
-
-		self.db.alias_roomid.remove(localpart.as_bytes());
-		self.db.alias_userid.remove(localpart.as_bytes());
+		[&self.db.alias_roomid, &self.db.alias_userid]
+			.into_iter()
+			.fold(txn, |mut txn, map| {
+				txn.del_raw(map, localpart);
+				txn
+			})
+			.execute();
 
 		Ok(room_id)
 	}
@@ -267,10 +268,12 @@ impl Service {
 
 	/// Resolves a room alias to its room ID and the servers to join it through.
 	///
-	/// For a local alias the alias table is checked first, and when that lookup
-	/// fails any appservice whose namespace claims the alias is queried; a local
-	/// result carries no servers. A remote alias is queried from its server over
-	/// federation.
+	/// For a local alias the alias table is checked first. When that lookup fails,
+	/// each appservice whose namespace claims the alias is queried in turn, each for
+	/// up to `appservice_client.timeout`. A local result carries no servers.
+	///
+	/// A remote alias is queried from its server over federation, within
+	/// `QUERY_LIMIT`.
 	// cross-crate codegen firewall
 	#[boxed]
 	#[tracing::instrument(skip(self), name = "resolve")]
@@ -283,11 +286,9 @@ impl Service {
 				return Ok((room_id, Vec::new()));
 			}
 
-			if let Ok(room_id) = self.resolve_appservice_alias(room_alias).await {
-				return Ok((room_id, Vec::new()));
-			}
+			let room_id = self.resolve_appservice_alias(room_alias).await?;
 
-			return Err!(Request(NotFound("Room with alias not found.")));
+			return Ok((room_id, Vec::new()));
 		}
 
 		return self.remote_resolve(room_alias).await;
@@ -304,7 +305,7 @@ impl Service {
 		let response = self
 			.services
 			.federation
-			.execute(server, request)
+			.execute_lookup(server, request, Some(QUERY_LIMIT))
 			.await
 			.map_err(|error| gateway_error(server, error))?;
 
@@ -402,6 +403,12 @@ impl Service {
 			.deserialized()
 	}
 
+	/// Resolves a local alias through the appservices whose namespace claims it.
+	///
+	/// They are asked in turn until the alias maps a room. When none maps it, one
+	/// that did not answer makes this a gateway error, since it may have a room
+	/// for the alias.
+	#[tracing::instrument(skip(self), level = "trace")]
 	async fn resolve_appservice_alias(&self, room_alias: &RoomAliasId) -> Result<OwnedRoomId> {
 		self.check_alias_local(room_alias)?;
 
@@ -411,23 +418,30 @@ impl Service {
 			.registrations_matching(|info| info.aliases.is_match(room_alias.as_str()))
 			.await;
 
-		for registration in claimants {
-			let request = QueryAlias { room_alias: room_alias.to_owned() };
-			let answer = self
-				.services
-				.appservice
-				.send_request(registration, request)
-				.await;
-
-			if matches!(answer, Ok(Some(_))) {
-				return self
-					.resolve_local_alias(room_alias)
+		let asked = claimants
+			.stream()
+			.map(Ok)
+			.try_fold(true, async |answered, registration| {
+				let answered = self
+					.services
+					.appservice
+					.query_alias(&registration, room_alias)
 					.await
-					.map_err(|_| err!(Request(NotFound("Room does not exist."))));
-			}
-		}
+					&& answered;
 
-		Err!(Request(NotFound("Room does not exist.")))
+				match self.resolve_local_alias(room_alias).await {
+					| Ok(room_id) => Err(room_id),
+					| Err(_) => Ok(answered),
+				}
+			})
+			.await;
+
+		match asked {
+			| Err(room_id) => Ok(room_id),
+			| Ok(true) => Err!(Request(NotFound("Room with alias not found."))),
+			| Ok(false) =>
+				Err!(Request(ConnectionFailed("The bridge for this alias did not answer."))),
+		}
 	}
 
 	fn check_alias_local(&self, alias: &RoomAliasId) -> Result {
@@ -438,22 +452,32 @@ impl Service {
 		Ok(())
 	}
 
+	/// Checks that the caller may use a local alias.
+	///
+	/// An appservice may name only what its namespace holds, and nothing in
+	/// another's exclusive namespace unless its own claim is exclusive too. Anyone
+	/// else is kept out of every exclusive namespace.
 	#[tracing::instrument(skip(self, appservice_info), level = "trace")]
 	pub async fn appservice_checks(
 		&self,
 		room_alias: &RoomAliasId,
-		appservice_info: &Option<RegistrationInfo>,
+		appservice_info: Option<&RegistrationInfo>,
 	) -> Result {
 		self.check_alias_local(room_alias)?;
-		if let Some(info) = appservice_info {
-			if !info.aliases.is_match(room_alias.as_str()) {
-				return Err!(Request(Exclusive("Room alias is not in namespace.")));
-			}
-		} else if self
-			.services
-			.appservice
-			.is_exclusive_alias(room_alias)
-			.await
+
+		let namespace = appservice_info.map(|info| &info.aliases);
+		let alias = room_alias.as_str();
+
+		if namespace.is_some_and(|namespace| !namespace.is_match(alias)) {
+			return Err!(Request(Exclusive("Room alias is not in namespace.")));
+		}
+
+		if !namespace.is_some_and(|namespace| namespace.is_exclusive_match(alias))
+			&& self
+				.services
+				.appservice
+				.is_exclusive_alias(room_alias)
+				.await
 		{
 			return Err!(Request(Exclusive("Room alias reserved by appservice.")));
 		}
@@ -462,10 +486,131 @@ impl Service {
 	}
 }
 
+/// Resolves a local alias for another server that looks it up.
+///
+/// The appservices that claim the alias have eight seconds in all to make a
+/// room for it. A failed lookup is a `404`, since the asking server would count
+/// a gateway error against this one. An alias of a third server is a `404` too,
+/// without a lookup.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub async fn resolve_for_server(&self, alias: &RoomAliasId) -> Result<OwnedRoomId> {
+	self.lookup_for_server(alias)
+		.await
+		.map_err(|_| err!(Request(NotFound("Room alias not found."))))
+}
+
+#[implement(Service)]
+async fn lookup_for_server(&self, alias: &RoomAliasId) -> Result<OwnedRoomId> {
+	self.check_alias_local(alias)?;
+
+	match timeout(SERVER_LIMIT, self.resolve_alias(alias)).await {
+		| Ok(resolved) => resolved.map(|(room_id, _)| room_id),
+		// The appservice may have made the room without an answer.
+		| Err(_) => self.resolve_local_alias(alias).await,
+	}
+}
+
+/// Moves a local alias to a room on a user's behalf, keeping its creator.
+///
+/// `user_id` is who moves the alias, not its new creator: only the server
+/// user may move the admin room's. An alias stored without a creator stays
+/// without one. See [`Service::set_alias_by`] for what the move replaces.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip(self))]
+pub async fn move_alias_by(
+	&self,
+	alias: &RoomAliasId,
+	room_id: &RoomId,
+	user_id: &UserId,
+) -> Result {
+	self.map_alias(alias, room_id, user_id, None)
+		.await
+}
+
+/// Maps a local alias to a room on behalf of `user_id`.
+///
+/// `creator` is recorded as the alias's creator; without one, whatever creator
+/// is stored stays.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip(self))]
+async fn map_alias(
+	&self,
+	alias: &RoomAliasId,
+	room_id: &RoomId,
+	user_id: &UserId,
+	creator: Option<&UserId>,
+) -> Result {
+	self.check_alias_local(alias)?;
+
+	if alias == self.services.admin.admin_alias && user_id != self.services.globals.server_user {
+		return Err!(Request(Forbidden("Only the server user can set this alias")));
+	}
+
+	let left: Option<OwnedRoomId> = self
+		.mapping(alias)
+		.await?
+		.as_ref()
+		.and_then(|mapping| mapping.deserialized().ok());
+
+	let txn = left
+		.as_deref()
+		.filter(|&left| left != room_id)
+		.into_iter()
+		.chain(once(room_id))
+		.try_stream()
+		.try_fold(self.services.db.txn(), |txn, room_id| self.unlist(txn, alias, room_id))
+		.await?;
+
+	// Taken after the reads, so nothing is awaited while the count is held.
+	let count = self.services.globals.next_count();
+
+	let localpart = alias.alias().as_bytes();
+	let key = serialize_key((room_id, *count))?;
+	let creator = creator.map(|creator| (&self.db.alias_userid, localpart, creator.as_bytes()));
+
+	[
+		(&self.db.alias_roomid, localpart, room_id.as_bytes()),
+		(&self.db.aliasid_alias, key.as_slice(), alias.as_bytes()),
+	]
+	.into_iter()
+	.chain(creator)
+	.fold(txn, |mut txn, (map, key, val)| {
+		txn.insert_raw(map, key, val);
+		txn
+	})
+	.execute();
+
+	Ok(())
+}
+
+/// Queues the removal of every row listing an alias under a room.
+///
+/// A row's key carries the counter it was written under, so its rows are
+/// found by value; deleting the prefix would take the room's other aliases. If
+/// the scan fails, the caller abandons the transaction.
+#[implement(Service)]
+#[tracing::instrument(skip(self, txn), level = "trace")]
+async fn unlist(&self, txn: Txn, alias: &RoomAliasId, room_id: &RoomId) -> Result<Txn> {
+	let prefix = (room_id, Interfix);
+
+	self.db
+		.aliasid_alias
+		.stream_prefix_raw(&prefix)
+		.ready_try_filter_map(|(key, stored)| Ok(stored.eq(alias.as_bytes()).then_some(key)))
+		.ready_try_fold(txn, |mut txn, key| {
+			txn.del_raw(&self.db.aliasid_alias, key);
+			Ok(txn)
+		})
+		.await
+}
+
 /// Returns a room's local aliases, each failed read in its place.
 ///
-/// An alias row that does not decode yields its error where the alias would
-/// be, so a caller resolving every alias sees the failure;
+/// An alias is listed only while it maps to the room: older versions left a row
+/// under each room an alias moved from. An alias row that does not decode, or an
+/// alias whose room cannot be read, yields its error where the alias would be,
+/// so a caller resolving every alias sees the failure;
 /// [`Service::local_aliases_for_room`] skips such rows.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
@@ -479,6 +624,41 @@ pub fn try_local_aliases_for_room<'a>(
 		.aliasid_alias
 		.stream_prefix(&prefix)
 		.map_ok(|(_, alias): (Ignore, &RoomAliasId)| alias)
+		.try_filter_map(move |alias| self.mapped(alias, room_id))
+}
+
+/// Passes an alias through while it maps to a room.
+///
+/// Older versions left a listing row under each room an alias moved from, so a
+/// row alone does not show where its alias resolves.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+async fn mapped<'a>(
+	&self,
+	alias: &'a RoomAliasId,
+	room_id: &RoomId,
+) -> Result<Option<&'a RoomAliasId>> {
+	let alias = self
+		.mapping(alias)
+		.await?
+		.is_some_and(|mapping| mapping.eq(room_id.as_bytes()))
+		.then_some(alias);
+
+	Ok(alias)
+}
+
+/// Reads the stored room of a local alias, undecoded.
+///
+/// Only a missing row is `None`, so a failed read never passes for a free
+/// alias.
+#[implement(Service)]
+#[tracing::instrument(skip(self), level = "trace")]
+async fn mapping(&self, alias: &RoomAliasId) -> Result<Option<Handle<'_>>> {
+	self.db
+		.alias_roomid
+		.get(alias.alias())
+		.await
+		.present()
 }
 
 /// Maps a failed alias query to the error its client is answered with.
@@ -494,7 +674,8 @@ pub fn try_local_aliases_for_room<'a>(
 /// through unchanged.
 ///
 /// For an alias naming another server, `Error::Err` comes only from the
-/// resolver, for a failed address lookup.
+/// resolver, for a failed address lookup, and from a query that ran out of
+/// time.
 fn gateway_error(server: &ServerName, error: Error) -> Error {
 	match error {
 		| Error::Federation(..) if answers_absent(&error) => {
@@ -509,8 +690,11 @@ fn gateway_error(server: &ServerName, error: Error) -> Error {
 				"This server's configuration does not permit contacting {server}."
 			)))
 		},
-		| Error::Reqwest(_) | Error::Err(_) | Error::BadServerResponse(_) => {
-			debug_warn!(%server, %error, "Alias query failed without a usable answer.");
+		| Error::Reqwest(_)
+		| Error::Err(_)
+		| Error::BadServerResponse(_)
+		| Error::ResponseTooLarge(_) => {
+			warn!(%server, %error, "Alias query failed without a usable answer.");
 
 			err!(Request(ConnectionFailed("Failed to fetch alias from {server}.")))
 		},

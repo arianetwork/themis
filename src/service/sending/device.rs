@@ -1,17 +1,32 @@
 use std::iter::once;
 
 use futures::StreamExt;
-use ruma::{DeviceId, OwnedRoomId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedRoomId, UserId, to_device::DeviceIdOrAllDevices};
 use serde::Serialize;
-use tuwunel_core::{Result, implement, utils::stream::BroadbandExt};
+use tuwunel_core::{
+	Result, debug_warn, implement,
+	smallvec::SmallVec,
+	utils::{
+		result::LogErr,
+		stream::{BroadbandExt, ReadyExt},
+	},
+};
 
 use super::{Destination, EduBuf, SendingEvent, Service, TAG_DEVICE_LIST_CHANGED, TAG_TO_DEVICE};
 use crate::appservice::{RegistrationInfo, receivers};
 
-/// One recipient device of a to-device event paired with its inbox count.
+/// One recipient device of a to-device event paired with its count.
 ///
-/// The count uniquifies the appservice transaction hash.
+/// The count orders the event in the device's inbox, if the device exists, and
+/// uniquifies the appservice transaction hash either way.
 type Delivery<'a> = (&'a DeviceId, u64);
+
+/// Recipient devices of one `AllDevices` to-device event paired with their
+/// inbox counts.
+///
+/// The IDs are owned, since the scan that lists the devices borrows each only
+/// until it advances.
+type Deliveries = SmallVec<[(OwnedDeviceId, u64); 1]>;
 
 /// Wire shape of one `de.sorunome.msc2409.to_device` entry (MSC4203).
 ///
@@ -28,13 +43,99 @@ struct AsToDeviceEvent<'a> {
 	to_device_id: &'a DeviceId,
 }
 
-/// Queue stored to-device events for delivery to interested appservices
-/// (MSC4203).
+/// Deliver a to-device event to one device of a local user, or to all of them.
 ///
-/// `deliveries` are the concrete recipient devices already written to the
-/// inbox, after `AllDevices` expansion. Each delivery becomes one queue row
-/// per interested appservice with a URL, written under one cork; with no such
-/// appservice nothing is serialized.
+/// Each recipient device gets the event in its inbox, and each appservice
+/// interested in the user gets a copy per device (MSC4203). A named device that
+/// does not exist gets nothing stored, since no sync or logout would ever remove
+/// it, but the appservices still get their copy. The error returned is from
+/// queueing those copies; the inbox writes stand.
+#[implement(Service)]
+#[tracing::instrument(
+	skip(self, target, content),
+	level = "debug",
+	fields(
+		%target_user,
+	),
+)]
+pub async fn send_to_device_local(
+	&self,
+	sender: &UserId,
+	target_user: &UserId,
+	target: &DeviceIdOrAllDevices,
+	event_type: &str,
+	content: &serde_json::Value,
+) -> Result {
+	let users = &self.services.users;
+	let store = |device_id: &DeviceId| {
+		users.add_to_device_event(sender, target_user, device_id, event_type, content)
+	};
+
+	match target {
+		| DeviceIdOrAllDevices::DeviceId(device_id) => {
+			// A failed read counts as present, so it never loses a message.
+			let exists = users
+				.try_device_exists(target_user, device_id)
+				.await
+				.log_err()
+				.unwrap_or(true);
+
+			let unstored = || {
+				debug_warn!(
+					%sender, %target_user, %device_id,
+					"Not storing a to-device event for an unknown device."
+				);
+
+				*self.services.globals.next_count()
+			};
+
+			// Taken after the read, so nothing is awaited while the count is held.
+			let count = exists
+				.then(|| store(device_id))
+				.unwrap_or_else(unstored);
+
+			let delivery = once((&**device_id, count));
+
+			self.send_to_device_appservices(sender, target_user, delivery, event_type, content)
+				.await
+		},
+
+		| DeviceIdOrAllDevices::AllDevices => {
+			let interested = self
+				.services
+				.appservice
+				.is_interested_in_user(target_user)
+				.await;
+
+			let deliveries: Deliveries = users
+				.all_device_ids(target_user)
+				.map(|device_id| (device_id, store(device_id)))
+				.ready_filter_map(|(device_id, count)| {
+					interested.then(|| (device_id.to_owned(), count))
+				})
+				.collect()
+				.await;
+
+			if deliveries.is_empty() {
+				return Ok(());
+			}
+
+			let deliveries = deliveries
+				.iter()
+				.map(|(device_id, count)| (&**device_id, *count));
+
+			self.send_to_device_appservices(sender, target_user, deliveries, event_type, content)
+				.await
+		},
+	}
+}
+
+/// Queue to-device events for delivery to interested appservices (MSC4203).
+///
+/// `deliveries` are the concrete recipient devices, after `AllDevices`
+/// expansion, and may name one this server does not know. Each delivery becomes
+/// one queue row per interested appservice with a URL, written under one cork;
+/// with no such appservice nothing is serialized.
 #[implement(Service)]
 #[tracing::instrument(
 	skip(self, deliveries, content),
@@ -43,7 +144,7 @@ struct AsToDeviceEvent<'a> {
 		%target_user,
 	),
 )]
-pub async fn send_to_device_appservices<'a, I>(
+pub(crate) async fn send_to_device_appservices<'a, I>(
 	&self,
 	sender: &'a UserId,
 	target_user: &'a UserId,

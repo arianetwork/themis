@@ -8,17 +8,18 @@ use image::{
 };
 use ruma::{
 	Mxc,
+	api::error::ErrorKind,
 	http_headers::{ContentDisposition, ContentDispositionType},
 	media::Method,
 };
-use tuwunel_core::{Err, Result, err, implement, utils::BoolExt};
+use tuwunel_core::{Err, Error, Result, debug_warn, err, implement, utils::BoolExt};
 
 #[cfg(test)]
 use super::tests::caller_after_animation;
 use super::{
-	super::{Media, data::Metadata},
+	super::{Media, data::Metadata, video::Reason},
 	Animate, Dim,
-	request::into_media,
+	request::{into_media, unsupported},
 	sniff::{Sequence, sequence},
 };
 
@@ -27,6 +28,8 @@ const PNG: &str = "image/png";
 
 /// Bytes the decoder is budgeted per pixel of the picture it is asked for.
 pub(super) const BYTES_PER_PIXEL: u64 = 4;
+
+const TOO_LARGE: &str = "The picture is too large to make a thumbnail of.";
 
 /// Filename a generated still thumbnail is disposed under, per the media
 /// repository specification, rather than the source filename.
@@ -44,7 +47,7 @@ pub(super) fn picture_dim(bytes: &[u8]) -> Dim { header_dim(bytes).unwrap_or_els
 /// A header that will not read, or that reads as having no extent, answers
 /// `None` rather than a size nothing could be encoded at. Callers that must
 /// name a size regardless take [`picture_dim`] instead.
-fn header_dim(bytes: &[u8]) -> Option<Dim> {
+pub(super) fn header_dim(bytes: &[u8]) -> Option<Dim> {
 	reader(bytes)
 		.ok()
 		.and_then(|reader| reader.into_decoder().ok())
@@ -79,16 +82,6 @@ pub(super) fn orientation(decoder: &mut impl ImageDecoder) -> Orientation {
 		.unwrap_or(Orientation::NoTransforms)
 }
 
-/// Decodes a picture that may not be served in the state it is held in.
-///
-/// Serving it is what the request forbade, so a decode that fails leaves
-/// nothing answerable and the caller has no fallback to offer.
-#[implement(super::super::Service)]
-pub(super) fn decode_still(&self, bytes: &[u8]) -> Result<DynamicImage> {
-	self.decode(bytes)
-		.map_err(|_| err!(Request(NotFound("Media thumbnail not found."))))
-}
-
 /// Re-encode a fetched picture as a still thumbnail and store it.
 ///
 /// A peer that ignores the parameter answers a cold fetch with animation, and
@@ -108,12 +101,31 @@ pub(in super::super) async fn store_still(
 		.is_original()
 		.then(|| picture_dim(&animated.content));
 
-	let image = self.decode_still(&animated.content)?;
+	let image = self.decode_still(mxc, &animated.content)?;
 
 	drop(animated);
 
 	self.store_thumbnail(mxc, standin.as_ref().unwrap_or(dim), image)
 		.await
+}
+
+/// Decodes a picture that may not be served in the state it is held in.
+///
+/// The request forbids falling back to the original when the decode fails.
+#[implement(super::super::Service)]
+pub(super) fn decode_still(&self, mxc: &Mxc<'_>, bytes: &[u8]) -> Result<DynamicImage> {
+	self.decode(mxc, bytes).map_err(refusal)
+}
+
+fn refusal(error: Error) -> Error {
+	match is_too_large(&error) {
+		| true => error,
+		| false => unsupported(),
+	}
+}
+
+pub(in super::super) fn is_too_large(error: &Error) -> bool {
+	error.kind() == ErrorKind::TooLarge
 }
 
 /// Generate a thumbnail.
@@ -146,10 +158,11 @@ pub(super) async fn get_thumbnail_generate(
 
 	let bytes = self.fetch_bytes(&data.key).await?;
 
-	// the gates below read this walk too, so it is taken at most once
-	let walk = animation_enabled.then(|| sequence(&bytes));
+	// the gates below read this walk too, so it is taken once
+	let walk = sequence(&bytes);
+	let is_animated = animates_at(dim, animation_enabled.then_some(walk), &bytes)?;
 
-	let (encoded, admission, bytes) = if animates_at(dim, walk, &bytes)? {
+	let (encoded, admission, bytes) = if is_animated {
 		let permit = admission.expect("animation work has source admission");
 		let output = self
 			.store_animated(mxc, dim, bytes, permit)
@@ -167,30 +180,31 @@ pub(super) async fn get_thumbnail_generate(
 	// so its buffer is not carried across the still encode below
 	let animated = animate.allowed().and(encoded);
 
-	let media = into_media(data, bytes.into());
-	let frame = self.video_frame(mxc, dim, &media).await;
+	let media = into_media(data, walk, bytes.into());
+	let frame = self.video_frame(mxc, dim, &media).await?;
 	let from_video = frame.is_some();
 
-	let Ok(image) = self.decode(frame.as_deref().unwrap_or(&media.content)) else {
-		// a frame the thumbnailer refuses is this video's verdict too; without
-		// it the program would run again on the next request for any size
-		if from_video {
-			self.remember_failure(mxc);
-		}
+	let image = match self.decode(mxc, frame.as_deref().unwrap_or(&media.content)) {
+		| Ok(image) => image,
+		| Err(error) => {
+			// a frame the thumbnailer refuses is this video's verdict too; without
+			// it the program would run again on the next request for any size
+			if from_video {
+				let reason = match is_too_large(&error) {
+					| true => Reason::TooLarge,
+					| false => Reason::NoFrame,
+				};
 
-		if let Some(animated) = animated {
-			return Ok(animated);
-		}
+				self.remember_failure(mxc, reason);
+			}
 
-		// no still can be derived from a picture that will not decode, and the
-		// original answers in its place unless it is the animation the request
-		// forbade
-		let named = walk.map(Sequence::names_animation);
+			let accepted =
+				animate.accepts_fallback_walk(Some(walk.names_animation()), &media.content);
 
-		return match animate.accepts_fallback_walk(named, &media.content) {
-			| true => Ok(media),
-			| false => Err!(Request(NotFound("Media thumbnail not found."))),
-		};
+			return animated
+				.map(Ok)
+				.unwrap_or_else(|| undecoded(error, accepted, || media));
+		},
 	};
 
 	drop(frame);
@@ -198,11 +212,10 @@ pub(super) async fn get_thumbnail_generate(
 	// a video is never servable in place of its own thumbnail, so its frame is
 	// re-encoded however small it is
 	let source = Dim::new(image.width(), image.height(), None);
-	let animates = walk.map(Sequence::animates);
 
 	if !from_video
 		&& dim.is_passthrough(&source)?
-		&& animate.accepts_walk(animates, &media.content)
+		&& animate.accepts_walk(Some(walk.animates()), &media.content)
 	{
 		return Ok(media);
 	}
@@ -242,6 +255,25 @@ fn animates_at(dim: &Dim, walk: Option<Sequence>, content: &[u8]) -> Result<bool
 		.map(|through| !through)
 }
 
+/// What a request is answered with when its picture will not decode.
+///
+/// A picture past the pixel limit is refused. Any other stands in for its own
+/// thumbnail where the request accepts it, since a client may read what this
+/// server cannot.
+pub(super) fn undecoded<Original>(
+	error: Error,
+	accepted: bool,
+	original: Original,
+) -> Result<Media>
+where
+	Original: FnOnce() -> Media,
+{
+	match accepted && !is_too_large(&error) {
+		| true => Ok(original()),
+		| false => Err(refusal(error)),
+	}
+}
+
 /// Encode a still PNG thumbnail at these dimensions and store it.
 ///
 /// The generate path and the still-repair path share this, so a given size
@@ -269,7 +301,7 @@ pub(super) async fn store_thumbnail(
 /// Encodes one still thumbnail into a PNG buffer.
 ///
 /// The buffer and writer remain confined to this synchronous kernel.
-fn encode_png(thumbnail: DynamicImage) -> Result<Vec<u8>> {
+pub(super) fn encode_png(thumbnail: DynamicImage) -> Result<Vec<u8>> {
 	let mut content = Vec::new();
 	let () = {
 		let mut cursor = Cursor::new(&mut content);
@@ -299,39 +331,76 @@ pub(super) async fn store_encoded(
 	content_type: &str,
 	filename: &str,
 ) -> Result<Media> {
+	let media = encoded(content, content_type, filename);
+	let key = self.db.create_file_metadata(
+		mxc,
+		None,
+		dim,
+		media.content_disposition.as_ref(),
+		media.content_type.as_deref(),
+	)?;
+
+	self.create_media_file(&key, &media.content)
+		.await?;
+
+	Ok(media)
+}
+
+/// An encoded still as the media answering a request.
+///
+/// It carries the type and the name of a stored still, but nothing stores it.
+pub(super) fn still(content: Vec<u8>) -> Media { encoded(content, PNG, STILL_NAME) }
+
+fn encoded(content: Vec<u8>, content_type: &str, filename: &str) -> Media {
 	let content_disposition = ContentDisposition {
 		disposition_type: ContentDispositionType::Inline,
 		filename: Some(filename.to_owned()),
 	};
 
-	let key = self.db.create_file_metadata(
-		mxc,
-		None,
-		dim,
-		Some(&content_disposition),
-		Some(content_type),
-	)?;
-
-	self.create_media_file(&key, &content).await?;
-
-	let media = Media {
+	Media {
 		content,
 		content_type: Some(content_type.to_owned()),
 		content_disposition: Some(content_disposition),
-	};
-
-	Ok(media)
+	}
 }
 
 /// Decode a picture whose header declares no more than the configured pixel
 /// count.
 ///
-/// The dimensions are checked before any decoder allocates, since
-/// `Limits` enforces only a byte budget and leaves a decoder free to ignore it.
+/// A larger one is refused with a 413, or with a 502 when it is another
+/// server's.
 #[implement(super::super::Service)]
 #[tracing::instrument(name = "decode", level = "trace", skip_all)]
-pub(super) fn decode(&self, bytes: &[u8]) -> Result<DynamicImage> {
+pub(super) fn decode(&self, mxc: &Mxc<'_>, bytes: &[u8]) -> Result<DynamicImage> {
 	let budget = self.services.config.media.thumbnail.max_pixels;
+
+	decode_within(bytes, budget).map_err(|error| match is_too_large(&error) {
+		| true => self.too_large(mxc),
+		| false => error,
+	})
+}
+
+/// The refusal of a picture past the pixel limit.
+///
+/// Our own media answers 413, and another server's 502.
+#[implement(super::super::Service)]
+pub(in super::super) fn too_large(&self, mxc: &Mxc<'_>) -> Error {
+	let is_ours = self
+		.services
+		.globals
+		.server_is_ours(mxc.server_name);
+
+	match is_ours {
+		| true => err!(Request(TooLarge("{TOO_LARGE}"))),
+		| false => err!(RequestStatus(BAD_GATEWAY, TooLarge("{TOO_LARGE}"))),
+	}
+}
+
+/// Decode a picture whose header declares no more pixels than the budget.
+///
+/// The dimensions are checked before any decoder allocates, since
+/// `Limits` enforces only a byte budget and leaves a decoder free to ignore it.
+pub(super) fn decode_within(bytes: &[u8], budget: u64) -> Result<DynamicImage> {
 	let (width, height) = reader(bytes)?
 		.into_dimensions()
 		.map_err(|error| err!(debug_warn!(?error, "Failed to read picture dimensions.")))?;
@@ -339,7 +408,9 @@ pub(super) fn decode(&self, bytes: &[u8]) -> Result<DynamicImage> {
 	let pixels = u64::from(width).saturating_mul(u64::from(height));
 
 	if pixels > budget {
-		return Err!(debug_warn!(%width, %height, "Picture is past the {budget} pixel budget."));
+		debug_warn!(%width, %height, %budget, "Picture is past the pixel budget.");
+
+		return Err!(Request(TooLarge("{TOO_LARGE}")));
 	}
 
 	limited_reader(bytes, budget)?

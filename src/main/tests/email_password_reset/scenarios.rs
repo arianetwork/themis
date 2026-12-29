@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::time::sleep;
 use tuwunel_core::{
-	Result, err,
+	Config, Result, err,
 	ruma::{MilliSecondsSinceUnixEpoch, UserId, thirdparty::Medium},
 	utils::hash::verify_password,
 };
@@ -16,18 +16,22 @@ use tuwunel_service::{
 
 use super::{
 	Reset, RestartState, Substitution,
+	client::register_account,
+	config::amend,
 	http::{
 		AuthenticatedPasswordChange, PasswordTokenRequest, authenticated_password_change,
 		confirm_email, jwt_password_change, password_login, password_uiaa_session,
 		request_password_token, request_token_failure, reset_password, view_confirmation,
 	},
 	jwt::mint,
+	requests::{asks_for_a_proof, dropped_send_is_not_sent, offers_email, repeats_without_mail},
 };
 
 const A_OLD_PASSWORD: &str = "email-reset-a-old-password";
 const A_NEW_PASSWORD: &str = "email-reset-a-new-password";
 const A_UNCONFIRMED_PASSWORD: &str = "email-reset-a-unconfirmed-password";
 const A_UNKNOWN_PASSWORD: &str = "email-reset-a-unknown-password";
+const A_REFUSED_PASSWORD: &str = "email-reset-a-refused-password";
 const A_EXPIRED_PASSWORD: &str = "email-reset-a-expired-password";
 const A_WRONG_SECRET_PASSWORD: &str = "email-reset-a-wrong-secret-password";
 const A_UNBOUND_PASSWORD: &str = "email-reset-a-unbound-password";
@@ -41,7 +45,7 @@ const A_NON_EMAIL_PASSWORD: &str = "email-reset-non-email-password";
 const B_FINAL_PASSWORD: &str = "email-reset-b-final-password";
 const B_FINAL_SECRET: &str = "email-reset-b-final-secret";
 const A_EMAIL: &str = "strass-reset@example.org";
-const A_EMAIL_VARIANT: &str = "Straß-Reset@Example.Org";
+pub(super) const A_EMAIL_VARIANT: &str = "Straß-Reset@Example.Org";
 const A_INITIAL_TOKENS: [&str; 2] = [
 	"email-reset-user-a-device-token-one-0001",
 	"email-reset-user-a-device-token-two-0002",
@@ -59,7 +63,7 @@ const B_TOKEN: &str = "email-reset-user-b-device-token-0001";
 const C_EMAIL: &str = "reset-non-password@example.org";
 const C_FAILED_PASSWORD: &str = "email-reset-c-failed-password";
 const C_REPLAY_PASSWORD: &str = "email-reset-c-replay-password";
-const CLIENT_SECRET: &str = "email-reset-client-secret";
+pub(super) const CLIENT_SECRET: &str = "email-reset-client-secret";
 pub(super) const JWT_SECRET: &str = "email-reset-jwt-secret";
 
 #[derive(Clone, Copy)]
@@ -79,26 +83,8 @@ pub(super) async fn first_phase(
 	base: String,
 	smtp_listener: TcpListener,
 ) -> Result<RestartState> {
-	let user_a = UserId::parse_with_server_name("email-reset-a", services.globals.server_name())?;
-	let user_b = UserId::parse_with_server_name("email-reset-b", services.globals.server_name())?;
-
-	services
-		.users
-		.full_register(Register {
-			user_id: Some(&user_a),
-			password: Some(A_OLD_PASSWORD),
-			..Default::default()
-		})
-		.await?;
-
-	services
-		.users
-		.full_register(Register {
-			user_id: Some(&user_b),
-			password: Some(B_PASSWORD),
-			..Default::default()
-		})
-		.await?;
+	let user_a = register_account(services, "email-reset-a", A_OLD_PASSWORD).await?;
+	let user_b = register_account(services, "email-reset-b", B_PASSWORD).await?;
 
 	create_devices(services, &user_a, &A_INITIAL_TOKENS).await?;
 	let new_device = NewDevice {
@@ -127,7 +113,7 @@ pub(super) async fn first_phase(
 	services
 		.threepid
 		.put_binding(&user_a, A_EMAIL, Medium::Email, now, now)
-		.await;
+		.await?;
 
 	let unknown_token = request_token_failure(
 		&client,
@@ -158,6 +144,8 @@ pub(super) async fn first_phase(
 		device: b_device.as_str(),
 	};
 
+	dropped_send_is_not_sent(&client, &base, &smtp_listener).await?;
+
 	let (sid, token) = request_password_token(PasswordTokenRequest {
 		client: &client,
 		smtp_listener,
@@ -167,6 +155,8 @@ pub(super) async fn first_phase(
 		client_secret: CLIENT_SECRET,
 	})
 	.await?;
+
+	repeats_without_mail(&client, &base, &sid).await?;
 
 	let confirmation = view_confirmation(&client, &base, &sid, CLIENT_SECRET, &token).await?;
 
@@ -193,8 +183,10 @@ pub(super) async fn first_phase(
 	let masked = reset_password(&client, &base, unconfirmed).await?;
 	let masked_body = serde_json::from_str::<Value>(&masked.1)?;
 
-	assert_eq!(masked.0, 403, "unconfirmed password reset: {}", masked.1);
-	assert_eq!(masked_body.get("errcode").and_then(Value::as_str), Some("M_FORBIDDEN"));
+	assert_eq!(masked.0, 401, "unconfirmed password reset: {}", masked.1);
+	assert_eq!(masked_body["errcode"], "M_UNAUTHORIZED");
+	offers_email(&masked_body);
+	asks_for_a_proof(&client, &base).await?;
 
 	let unknown = Reset {
 		sid: "email-reset-unknown-sid",
@@ -243,6 +235,16 @@ pub(super) async fn first_phase(
 		"the confirmation replay destroyed the validated proof"
 	);
 
+	repeats_without_mail(&client, &base, &sid).await?;
+
+	assert!(
+		services
+			.threepid
+			.session_validated(&sid, CLIENT_SECRET)
+			.await,
+		"repeating the request undid the validation"
+	);
+
 	Ok(RestartState {
 		sid,
 		b_session,
@@ -280,6 +282,8 @@ pub(super) async fn second_phase(
 	};
 
 	verify_restart_state(phase).await?;
+
+	refuse_without_password_login(phase).await?;
 
 	complete_persisted_reset(phase).await?;
 
@@ -344,7 +348,7 @@ pub(super) async fn verify_spent_after_restart(
 	services
 		.threepid
 		.put_binding(&user_b, B_EMAIL, Medium::Email, now, now)
-		.await;
+		.await?;
 
 	let pending = services
 		.threepid
@@ -358,7 +362,7 @@ pub(super) async fn verify_spent_after_restart(
 		.await?;
 
 	let token = pending
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("active control did not mint a token"))?;
 
@@ -444,13 +448,48 @@ async fn verify_restart_state(phase: Phase<'_>) -> Result {
 	Ok(())
 }
 
-async fn complete_persisted_reset(phase: Phase<'_>) -> Result {
-	let wrong_secret = Reset {
-		sid: &phase.state.sid,
-		client_secret: "email-reset-wrong-client-secret",
-		new_password: A_WRONG_SECRET_PASSWORD,
+/// A server without password login refuses the reset and leaves the proof valid.
+///
+/// The same proof resets the password in the next step, once the setting is
+/// back.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn refuse_without_password_login(phase: Phase<'_>) -> Result {
+	let original = amend(phase.services, |mut config| {
+		config.authentication.login.with_password = false;
+		config
+	})?;
+
+	let reset = persisted_reset(phase, A_REFUSED_PASSWORD);
+	let (status, body) = reset_password(phase.client, phase.base, reset).await?;
+
+	phase
+		.services
+		.config
+		.replace(Config::clone(&original))?;
+
+	assert_eq!(status, 403, "reset without password login: {body}");
+
+	let body: Value = serde_json::from_str(&body)?;
+
+	assert_eq!(body["errcode"], "M_FORBIDDEN", "{body}");
+
+	verify_restart_state(phase).await
+}
+
+const fn persisted_reset<'a>(phase: Phase<'a>, new_password: &'a str) -> Reset<'a> {
+	Reset {
+		sid: phase.state.sid.as_str(),
+		client_secret: CLIENT_SECRET,
+		new_password,
 		logout_devices: Some(true),
 		substitution: phase.substitution,
+	}
+}
+
+async fn complete_persisted_reset(phase: Phase<'_>) -> Result {
+	let wrong_secret = Reset {
+		client_secret: "email-reset-wrong-client-secret",
+		..persisted_reset(phase, A_WRONG_SECRET_PASSWORD)
 	};
 
 	let response = reset_password(phase.client, phase.base, wrong_secret).await?;
@@ -476,14 +515,7 @@ async fn complete_persisted_reset(phase: Phase<'_>) -> Result {
 
 	assert_password(phase.services, phase.user_a, A_WRONG_SECRET_PASSWORD, false).await?;
 
-	let reset = Reset {
-		sid: &phase.state.sid,
-		client_secret: CLIENT_SECRET,
-		new_password: A_NEW_PASSWORD,
-		logout_devices: Some(true),
-		substitution: phase.substitution,
-	};
-
+	let reset = persisted_reset(phase, A_NEW_PASSWORD);
 	let response = reset_password(phase.client, phase.base, reset).await?;
 
 	assert_eq!(response.0, 200, "logged-out password reset: {}", response.1);
@@ -500,13 +532,9 @@ async fn complete_persisted_reset(phase: Phase<'_>) -> Result {
 		"logout_devices retained a user A device"
 	);
 
-	let replay = Reset {
-		sid: &phase.state.sid,
-		client_secret: CLIENT_SECRET,
-		new_password: A_REPLAY_PASSWORD,
-		logout_devices: Some(true),
-		substitution: phase.substitution,
-	};
+	let replay = persisted_reset(phase, A_REPLAY_PASSWORD);
+
+	repeats_without_mail(phase.client, phase.base, &phase.state.sid).await?;
 
 	let response = reset_password(phase.client, phase.base, replay).await?;
 
@@ -530,7 +558,7 @@ async fn reject_unbound_reset(phase: Phase<'_>) -> Result {
 		.await?;
 
 	let unbound_token = unbound
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("unbound password-reset proof did not mint a token"))?;
 
@@ -544,7 +572,7 @@ async fn reject_unbound_reset(phase: Phase<'_>) -> Result {
 		.services
 		.threepid
 		.del_binding(phase.user_a, A_EMAIL)
-		.await;
+		.await?;
 
 	let unbound = Reset {
 		sid: &unbound.sid,
@@ -566,9 +594,7 @@ async fn reject_unbound_reset(phase: Phase<'_>) -> Result {
 		.services
 		.threepid
 		.put_binding(phase.user_a, A_EMAIL, Medium::Email, now, now)
-		.await;
-
-	Ok(())
+		.await
 }
 
 async fn failed_password_write(
@@ -604,7 +630,7 @@ async fn failed_password_write(
 	services
 		.threepid
 		.put_binding(&user, C_EMAIL, Medium::Email, now, now)
-		.await;
+		.await?;
 
 	let pending = services
 		.threepid
@@ -612,7 +638,7 @@ async fn failed_password_write(
 		.await?;
 
 	let token = pending
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("failed-write password-reset proof did not mint a token"))?;
 
@@ -678,7 +704,7 @@ async fn verify_device_modes(phase: Phase<'_>) -> Result {
 		.await?;
 
 	let keep_token = keep
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("keep-devices password-reset proof did not mint a token"))?;
 
@@ -806,6 +832,7 @@ async fn verify_authenticated_changes(phase: Phase<'_>) -> Result {
 
 	assert_eq!(response.0, 401, "tokenless JWT password change: {}", response.1);
 	assert_eq!(body.get("errcode").and_then(Value::as_str), Some("M_MISSING_TOKEN"));
+	offers_email(&body);
 	assert_password(phase.services, phase.user_b, B_NEW_PASSWORD, true).await?;
 	assert_password(phase.services, phase.user_b, B_TOKENLESS_JWT_PASSWORD, false).await?;
 
@@ -843,7 +870,7 @@ async fn reject_deactivated_reset(phase: Phase<'_>) -> Result<String> {
 		.await?;
 
 	let token = pending
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("deactivated password-reset proof did not mint a token"))?;
 
@@ -872,7 +899,7 @@ async fn reject_deactivated_reset(phase: Phase<'_>) -> Result<String> {
 		.await?;
 
 	let token = non_email
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("non-email proof did not mint a token"))?;
 
@@ -1012,7 +1039,7 @@ async fn concurrent_completion(
 		.await?;
 
 	let token = pending
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("concurrent password-reset proof did not mint a token"))?;
 

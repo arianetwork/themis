@@ -29,13 +29,15 @@ use serde_json::value::RawValue as RawJsonValue;
 use smallvec::SmallVec;
 use tuwunel_core::{Err, Result, err};
 
+pub(crate) use self::format::nests_as_unsigned;
 pub use self::{
 	Count as PduCount, Id as PduId, Pdu as PduEvent, RawId as RawPduId,
 	builder::{Builder, Builder as PduBuilder},
 	count::Count,
 	format::{
 		check::{check_fields, check_room_id, check_rules, check_size},
-		check_local_size, from_incoming_federation, into_outgoing_federation, server_signatures,
+		check_local_nesting, check_local_size, from_incoming_federation,
+		into_outgoing_federation, nests_to_sign, server_signatures, storable,
 		with_only_server_signatures, with_server_signatures, with_unsigned,
 	},
 	hashes::EventHashes as EventHash,
@@ -304,36 +306,12 @@ impl Pdu {
 		Self::from_value(json)
 	}
 
-	/// Deserializes raw JSON through a canonical JSON value.
-	///
-	/// Canonical conversion normalizes integer and object representation before
-	/// the PDU fields are decoded. No room-version format checks are
-	/// performed.
-	///
-	/// # Panics
-	///
-	/// Panics if the raw JSON contains a value outside canonical JSON, such as
-	/// a floating-point value or an integer outside the canonical range.
-	pub fn from_raw_value(json: &RawJsonValue) -> Result<Self> {
-		let json: CanonicalJsonValue = json.into();
-		Self::from_value(json)
-	}
-
 	/// Deserializes a canonical JSON value into a stored PDU.
 	///
 	/// The input must contain the fields required by `Pdu`. No room-version
 	/// format checks are performed before deserialization.
 	pub fn from_value(json: CanonicalJsonValue) -> Result<Self> {
 		serde_json::from_value(json.into()).map_err(Into::into)
-	}
-
-	/// Deserializes raw JSON directly into a stored PDU.
-	///
-	/// This path uses `Pdu`'s Serde representation without first canonicalizing
-	/// the input. Callers that require canonical validation should use a
-	/// checked constructor.
-	pub fn from_raw_json(json: &RawJsonValue) -> Result<Self> {
-		Self::deserialize(json).map_err(Into::into)
 	}
 
 	/// MSC4025: a pruned clone per the redaction rules, carrying no

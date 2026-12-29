@@ -8,9 +8,10 @@ use serde::Serialize;
 use tuwunel_core::{
 	Err, Result, at, debug, debug_info, err,
 	utils::{
-		ReadyExt, str_from_bytes,
+		BoolExt, ReadyExt, str_from_bytes,
 		stream::{TryExpect, TryIgnore},
 		string_from_bytes,
+		time::now_millis,
 	},
 };
 use tuwunel_database::{Cbor, Database, Deserialized, Ignore, Interfix, Map, Txn, serialize_key};
@@ -129,14 +130,20 @@ impl Data {
 		self.mediaid_pending.remove(&mxc.to_string());
 	}
 
-	/// Count the number of pending MXC URIs for a specific user
+	/// Counts a user's pending MXC URIs that have not expired.
+	///
+	/// The earliest expiry among them comes with the count.
 	pub(super) async fn count_pending_mxc_for_user(&self, user_id: &UserId) -> (usize, u64) {
 		type KeyVal<'a> = (Ignore, (u64, &'a UserId));
+
+		let now = now_millis();
 
 		self.mediaid_pending
 			.stream()
 			.expect_ok()
-			.ready_filter(|(_, (_, pending_user_id)): &KeyVal<'_>| user_id == *pending_user_id)
+			.ready_filter(|(_, (expires_at, pending_user_id)): &KeyVal<'_>| {
+				user_id == *pending_user_id && *expires_at >= now
+			})
 			.ready_fold(
 				(0_usize, u64::MAX),
 				|(count, earliest_expiration), (_, (expires_at, _))| {
@@ -334,16 +341,14 @@ impl Data {
 
 			let content_type = parts
 				.next()
-				.map(string_from_bytes)
+				.and_then(key_text)
 				.transpose()
 				.map_err(|e| err!(Database(error!(?mxc, "Content-type is invalid: {e}"))))?;
 
 			let content_disposition = parts
 				.next()
-				.map(Some)
+				.map(key_text)
 				.ok_or_else(|| err!(Database(error!(?mxc, "Media ID in db is invalid."))))?
-				.filter(|bytes| !bytes.is_empty())
-				.map(string_from_bytes)
 				.transpose()
 				.map_err(|e| err!(Database(error!(?mxc, "Content-disposition is invalid: {e}"))))?
 				.as_deref()
@@ -424,12 +429,31 @@ impl Data {
 	}
 }
 
+/// The MXC URI at the head of a `mediaid_file` key.
+///
+/// An MXC URI holds no `0xFF`, so the rows of one item are adjacent, and its
+/// original comes first, since the original's dimensions are zero.
+pub(super) fn key_mxc(key: &[u8]) -> &[u8] {
+	key.split(|&b| b == 0xFF)
+		.next()
+		.unwrap_or_default()
+}
+
 /// Components of a `mediaid_file` key, innermost first.
 ///
 /// The key is joined on `0xFF` with the content type last and the content
 /// disposition before it, so splitting from the right yields the two the
 /// caller wants without walking the mxc and dimensions ahead of them.
 fn key_parts(key: &[u8]) -> impl Iterator<Item = &[u8]> { key.rsplit(|&b| b == 0xFF) }
+
+/// The text of a key's component, or none where the component is empty.
+///
+/// A row stored without a type or a disposition leaves its component empty.
+fn key_text(part: &[u8]) -> Option<Result<String>> {
+	part.is_empty()
+		.is_false()
+		.then(|| string_from_bytes(part))
+}
 
 fn key_content_type(key: &[u8]) -> Option<&str> {
 	key_parts(key)

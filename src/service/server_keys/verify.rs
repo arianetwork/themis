@@ -13,7 +13,7 @@ use ruma::{
 };
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{Result, err, implement};
-use tuwunel_matrix::{event::gen_event_id_canonical_json, pdu::check_size, room_version};
+use tuwunel_matrix::{event::gen_event_id_canonical_json, pdu::check_size, room_version::rules};
 
 use super::PubKeyMap;
 
@@ -29,7 +29,8 @@ type Validated = (OwnedEventId, CanonicalJsonObject, Verified);
 /// there is not fetched again for each event signed with it.
 #[derive(Clone, Copy)]
 enum Keys {
-	/// Loaded from local storage, or fetched when absent.
+	/// Loaded from local storage, or fetched for a server when none of the keys
+	/// it signed with is held.
 	Fetched,
 
 	/// Loaded from local storage only; a signature by an absent key is skipped.
@@ -52,7 +53,7 @@ pub async fn validate_and_add_event_id_no_fetch(
 ) -> Result<Validated> {
 	let (event_id, value) = gen_event_id_canonical_json(pdu, room_version_id)?;
 	check_size(&value)?;
-	let room_version_rules = room_version::rules(room_version_id)?;
+	let room_version_rules = rules(room_version_id)?;
 
 	let verified = self
 		.verify_event_with(&value, &room_version_rules, Keys::Stored)
@@ -67,8 +68,9 @@ pub async fn validate_and_add_event_id_no_fetch(
 
 /// Verifies an event and returns ruma's verification classification.
 ///
-/// Required keys are loaded or fetched through [`Self::get_event_keys`]. When
-/// no room version is supplied, version 11 rules are used. Callers must inspect
+/// Required keys are loaded or fetched through [`Self::get_event_keys`], and a
+/// signature by a key that is not found is skipped. When no room version is
+/// supplied, version 11 rules are used. Callers must inspect
 /// [`Verified`] to distinguish complete verification from signatures only; a
 /// [`Verified::Signatures`] event is redacted before use, and its signatures
 /// are checked for that redacted form too.
@@ -79,9 +81,27 @@ pub async fn verify_event(
 	room_version_id: Option<&RoomVersionId>,
 ) -> Result<Verified> {
 	let room_version_id = room_version_id.unwrap_or(&RoomVersionId::V11);
-	let room_version_rules = room_version::rules(room_version_id)?;
+	let room_version_rules = rules(room_version_id)?;
 
 	self.verify_event_with(event, &room_version_rules, Keys::Fetched)
+		.await
+}
+
+/// Verifies an event as [`Self::verify_event`] does, using only keys already in
+/// local storage.
+///
+/// When a server whose signature is needed signed with no key held here, the
+/// error names that server and says nothing against the event.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub async fn verify_event_no_fetch(
+	&self,
+	event: &CanonicalJsonObject,
+	room_version_id: &RoomVersionId,
+) -> Result<Verified> {
+	let room_version_rules = rules(room_version_id)?;
+
+	self.verify_event_with(event, &room_version_rules, Keys::Stored)
 		.await
 }
 
@@ -171,7 +191,7 @@ pub async fn verify_json(
 	room_version_id: Option<&RoomVersionId>,
 ) -> Result {
 	let room_version_id = room_version_id.unwrap_or(&RoomVersionId::V11);
-	let room_version_rules = room_version::rules(room_version_id)?;
+	let room_version_rules = rules(room_version_id)?;
 
 	let event_keys = self
 		.get_event_keys(event, &room_version_rules)

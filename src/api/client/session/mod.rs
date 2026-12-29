@@ -1,4 +1,5 @@
 mod appservice;
+mod fallback;
 #[cfg(feature = "jwt_login")]
 pub(crate) mod jwt;
 mod ldap;
@@ -7,6 +8,7 @@ mod password;
 mod refresh;
 mod sso;
 mod token;
+mod uiaa_fallback;
 
 use axum::extract::State;
 use ruma::{
@@ -16,7 +18,7 @@ use ruma::{
 			self,
 			v3::{
 				ApplicationServiceLoginType, IdentityProvider, JwtLoginType, LoginType,
-				PasswordLoginType, SsoLoginType, TokenLoginType,
+				PasswordLoginType, Response as LoginTypes, SsoLoginType, TokenLoginType,
 			},
 		},
 		login::{
@@ -25,7 +27,10 @@ use ruma::{
 		},
 	},
 };
-use tuwunel_core::{Err, Result, err, info, utils::stream::ReadyExt};
+use tuwunel_core::{
+	Err, Result, err, info,
+	utils::{stream::ReadyExt, string::is_namespaced_id},
+};
 use tuwunel_service::{
 	Services,
 	antispam::Login,
@@ -39,13 +44,15 @@ use self::{
 	password::handle_login as password_handle_login, token::handle_login as token_handle_login,
 };
 pub(crate) use self::{
+	fallback::{login_fallback_js_route, login_fallback_route},
 	logout::{logout_all_route, logout_route},
 	refresh::refresh_token_route,
 	sso::{
-		sso_callback_route, sso_complete_js_route, sso_css_route, sso_fallback_route,
+		sso_callback_route, sso_complete_js_route, sso_continue_route, sso_css_route,
 		sso_login_route, sso_login_with_provider_route,
 	},
 	token::login_token_route,
+	uiaa_fallback::{uiaa_fallback_route, uiaa_fallback_submit_route},
 };
 use super::TOKEN_LENGTH;
 use crate::{ClientIp, Ruma, RumaInline, UserAgent};
@@ -59,14 +66,21 @@ pub(crate) async fn get_login_types_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	_body: RumaInline<get_login_types::v3::Request>,
-) -> Result<get_login_types::v3::Response> {
-	let get_login_token = services
-		.config
-		.authentication
-		.login
-		.via_existing_session;
+) -> Result<LoginTypes> {
+	let flows = login_types(&services).collect();
 
-	let list_idps = services.config.lists_identity_providers();
+	Ok(LoginTypes { flows })
+}
+
+/// The login types this server accepts.
+///
+/// A single sign-on ends with a token login, so neither is listed while token
+/// login is off.
+fn login_types(services: &Services) -> impl Iterator<Item = LoginType> + use<> {
+	let config = &services.config.authentication.login;
+	let get_login_token = config.via_existing_session;
+
+	let list_idps = config.via_token && services.config.lists_identity_providers();
 
 	let identity_providers: Option<Vec<_>> = list_idps.then(|| {
 		services
@@ -74,51 +88,42 @@ pub(crate) async fn get_login_types_route(
 			.identity_provider
 			.values()
 			.map(|config| IdentityProvider {
-				id: config.id().to_owned(),
-				brand: Some(config.brand.as_str().into()),
-				icon: config.icon.clone(),
+				id: config.published_id().into_owned(),
+				brand: is_namespaced_id(&config.brand).then(|| config.brand.as_str().into()),
+				icon: config.published_icon().map(ToOwned::to_owned),
 				name: config.display_name().to_owned(),
 			})
 			.collect()
 	});
 
-	let show_sso = identity_providers
-		.as_ref()
-		.is_none_or(|providers| !providers.is_empty());
+	let show_sso = config.via_token
+		&& identity_providers
+			.as_ref()
+			.is_none_or(|providers| !providers.is_empty());
 
 	let appservice = Some(LoginType::ApplicationService(ApplicationServiceLoginType::default()));
 
-	let token = Some(LoginType::Token(TokenLoginType { get_login_token }));
+	let token = config
+		.via_token
+		.then(|| LoginType::Token(TokenLoginType { get_login_token }));
 
-	let password = services
-		.config
-		.authentication
-		.login
+	let password = config
 		.with_password
 		.then(|| LoginType::Password(PasswordLoginType::default()));
 
 	let sso = show_sso.then(|| {
-		let oauth_aware_preferred = services
-			.config
-			.authentication
-			.login
-			.oidc_aware_preferred;
-
 		LoginType::Sso(SsoLoginType {
 			identity_providers: identity_providers.unwrap_or_default(),
-			oauth_aware_preferred,
+			oauth_aware_preferred: config.oidc_aware_preferred,
 		})
 	});
 
 	let has_jwt = cfg!(feature = "jwt_login") && services.config.jwt.enable;
 	let jwt = has_jwt.then(|| LoginType::Jwt(JwtLoginType::default()));
 
-	let flows = [appservice, token, password, sso, jwt]
+	[appservice, token, password, sso, jwt]
 		.into_iter()
 		.flatten()
-		.collect();
-
-	Ok(get_login_types::v3::Response { flows })
 }
 
 /// # `POST /_matrix/client/v3/login`
@@ -128,7 +133,8 @@ pub(crate) async fn get_login_types_route(
 ///
 /// - The user needs to authenticate using their password (or if enabled using a
 ///   JSON Web Token)
-/// - If `device_id` is known: issues an additional access token for that device
+/// - If `device_id` is known: issues a new access token for that device, whose
+///   earlier tokens stop working
 /// - If `device_id` is unknown: creates a new device
 /// - Returns access token that is associated with the user and device
 ///
@@ -154,14 +160,15 @@ pub(crate) async fn login_route(
 			jwt_handle_login(&services, &body, info)
 				.await?
 				.into(),
-		| LoginInfo::ApplicationService(info) =>
-			appservice_handle_login(&services, &body, info)?.into(),
+		| LoginInfo::ApplicationService(info) => appservice_handle_login(&services, &body, info)
+			.await?
+			.into(),
 		| LoginInfo::Password(info) if services.config.authentication.login.with_password => {
 			let client = body
 				.rate_limit_ip
 				.map_err(|message| err!("{message}"))?;
 
-			password_handle_login(&services, &body, info, client)
+			password_handle_login(&services, info, client)
 				.await?
 				.into()
 		},
@@ -188,9 +195,18 @@ pub(crate) async fn login_route(
 		.check_login_for_spam(login, usable)
 		.await?;
 
+	let by_jwt = matches!(body.login_info, LoginInfo::Jwt(_));
+
+	// This login makes accounts without the rest of a registration.
+	if by_jwt {
+		services
+			.account_data
+			.seed_push_rules(&user_id)
+			.await?;
+	}
+
 	// Only another JWT extends an expiring session, so the issuer decides how long it lasts.
-	let expiring =
-		matches!(body.login_info, LoginInfo::Jwt(_)) && services.config.jwt.expire_access_token;
+	let expiring = by_jwt && services.config.jwt.expire_access_token;
 
 	let refreshable = body.body.refresh_token && !expiring;
 	let (access_token, expires_in) = services
@@ -226,6 +242,7 @@ pub(crate) async fn login_route(
 			refresh_token: refresh_token.as_deref(),
 			initial_device_display_name: body.initial_device_display_name.as_deref(),
 			client_ip: Some(client_ip),
+			oauth_idp: None,
 		};
 
 		services

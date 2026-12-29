@@ -10,19 +10,15 @@ mod pushrules_rule_enabled;
 #[cfg(test)]
 mod tests;
 
+use http::StatusCode;
 use ruma::{
-	UserId,
-	events::{GlobalAccountDataEventType, push_rules::PushRulesEvent},
-	push::{
-		AnyPushRuleRef, NewPushRule, PredefinedContentRuleId, PredefinedOverrideRuleId, RuleKind,
-		Ruleset, SimplePushRule,
-	},
+	api::error::{ErrorKind, UserLimitExceededErrorData},
+	push::{AnyPushRuleRef, NewPushRule, RuleKind, Ruleset, SimplePushRule},
 };
-use tuwunel_core::{Err, Result, err, utils::json::serialized_len};
-use tuwunel_service::{
-	Services,
-	account_data::{MAX_RULE_BYTES, MAX_RULE_ID_BYTES, admits_rule},
+use tuwunel_core::{
+	Err, Error, Result, config::WellKnownConfig, err, utils::json::serialized_len,
 };
+use tuwunel_service::account_data::{MAX_RULE_BYTES, MAX_RULE_ID_BYTES, admits_rule};
 
 pub(crate) use self::{
 	notifications::get_notifications_route,
@@ -36,28 +32,11 @@ pub(crate) use self::{
 	pushrules_rule_enabled::{get_pushrule_enabled_route, set_pushrule_enabled_route},
 };
 
-async fn load_push_rules(services: &Services, sender_user: &UserId) -> Result<PushRulesEvent> {
-	services
-		.account_data
-		.get_global(sender_user, GlobalAccountDataEventType::PushRules)
-		.await
-		.map_err(|_| err!(Request(NotFound("PushRules event not found."))))
-}
-
-async fn save_push_rules(
-	services: &Services,
-	sender_user: &UserId,
-	event: &PushRulesEvent,
+fn check_rule_admission(
+	ruleset: &Ruleset,
+	rule: &NewPushRule,
+	well_known: &WellKnownConfig,
 ) -> Result {
-	let ty = GlobalAccountDataEventType::PushRules;
-
-	services
-		.account_data
-		.update(None, sender_user, ty.to_string().into(), &serde_json::to_value(event)?)
-		.await
-}
-
-fn check_rule_admission(ruleset: &Ruleset, rule: &NewPushRule) -> Result {
 	let rule_id = rule.rule_id();
 
 	if rule_id.len() > MAX_RULE_ID_BYTES {
@@ -65,10 +44,25 @@ fn check_rule_admission(ruleset: &Ruleset, rule: &NewPushRule) -> Result {
 	}
 
 	if !admits_rule(ruleset, rule.kind(), rule_id) {
-		return Err!(Request(InvalidParam("Account has too many push rules.")));
+		return Err(too_many_rules(well_known));
 	}
 
 	Ok(())
+}
+
+/// The refusal of a rule past the account's limit.
+///
+/// `M_USER_LIMIT_EXCEEDED` requires an address where the user learns more. It
+/// is the operator's, and without one configured the code is `M_INVALID_PARAM`.
+fn too_many_rules(well_known: &WellKnownConfig) -> Error {
+	let message = "Account has too many push rules.";
+
+	well_known
+		.support_uri()
+		.map(UserLimitExceededErrorData::new)
+		.map(ErrorKind::UserLimitExceeded)
+		.map(|kind| Error::Request(kind, message.into(), StatusCode::BAD_REQUEST))
+		.unwrap_or_else(|| err!(Request(InvalidParam("{message}"))))
 }
 
 fn check_rule_size(ruleset: &Ruleset, kind: RuleKind, rule_id: &str) -> Result {
@@ -91,12 +85,4 @@ fn check_rule_size(ruleset: &Ruleset, kind: RuleKind, rule_id: &str) -> Result {
 	}
 
 	Ok(())
-}
-
-// The deprecated mention push rules are hidden from clients as per MSC4210.
-#[expect(deprecated)]
-fn is_deprecated_mention_rule(rule_id: &str) -> bool {
-	rule_id == PredefinedContentRuleId::ContainsUserName.as_str()
-		|| rule_id == PredefinedOverrideRuleId::ContainsDisplayName.as_str()
-		|| rule_id == PredefinedOverrideRuleId::RoomNotif.as_str()
 }

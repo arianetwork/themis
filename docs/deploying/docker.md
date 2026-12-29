@@ -24,35 +24,110 @@ OCI images for tuwunel are available in the registries listed below.
 [shield-preview]: https://img.shields.io/docker/image-size/jevolk/tuwunel/preview
 [shield-main]: https://img.shields.io/docker/image-size/jevolk/tuwunel/main
 
+### Older CPUs and virtual machines
+
+This applies to x86_64 machines. Use the `x86_64-v1` image if the server stops
+at startup with an error that begins `This build uses processor instructions
+that this CPU does not support`, or if it restarts in a loop with exit code 132.
+[Server restarts endlessly without an error (exit code 132)](../troubleshooting/rocksdb.md#server-restarts-endlessly-without-an-error-exit-code-132)
+covers both.
+
+The tags in the table above do not name a CPU level, and each one covers more
+than one. Every build also has its own tag, which names the release and the
+level. For example:
+
+```
+docker.io/jevolk/tuwunel:v2.1.0-release-default-x86_64-v1-linux-gnu
+```
+
+Change `v2.1.0` to your version. Use that tag as the image name in your
+`docker run` command or your Compose file, then create the container again. A
+tag like this stays on one release, so change the version in it each time you
+upgrade.
+
+A higher level is faster but needs a newer CPU.
+
+| Level | CPU age | Needs, for example |
+|---|---|---|
+| `x86_64-v1` | Any x86_64 CPU | No extra instructions |
+| `x86_64-v2` | CPUs from about 2009 | SSE4.2 |
+| `x86_64-v3` | CPUs from about 2013 | AVX2 |
+
+The years are a rough guide. Many low-power CPUs lack these instructions even
+when they are newer, and a virtual machine can hide instructions that its host
+CPU has. To see which levels you can use, run the command under
+[Static prebuilt binary](generic.md#static-prebuilt-binary) on the machine that
+runs the container. In a virtual machine, run it in the guest. The command
+checks only one instruction for each level. If the server does not start with the
+highest level it shows, use the next level down.
+
 ### Run
 
-When you have the image you can simply run it with
+Before you run the command below, replace two values in it:
+
+- `$LINK` is the image to run, such as
+  `ghcr.io/matrix-construct/tuwunel:latest`.
+- `your.server.name` is your server name, the part after the colon in user IDs
+  such as `@alice:example.com`. You cannot change it later without starting over
+  with an empty database.
 
 ```bash
-docker run -d -p 8448:8008 \
+docker run -d -p 127.0.0.1:8008:8008 \
     -v db:/var/lib/tuwunel/ \
     -e TUWUNEL_SERVER_NAME="your.server.name" \
+    -e TUWUNEL_ADDRESS=0.0.0.0 \
     -e TUWUNEL_ALLOW_REGISTRATION=false \
     --stop-timeout 1800 \
     --name tuwunel $LINK
 ```
 
-The `--stop-timeout` is what lets an upgrade finish its database migration
-instead of being killed part way through; see [Stopping during a
-migration](#stopping-during-a-migration).
+| Option | What it does |
+|---|---|
+| `-d` | Runs the container in the background. |
+| `-p 127.0.0.1:8008:8008` | Connects port 8008 on your machine to the server. Only programs on the same machine can reach it. |
+| `-v db:/var/lib/tuwunel/` | Keeps the database and media in a Docker volume named `db`. |
+| `TUWUNEL_ADDRESS=0.0.0.0` | Lets the published port reach the server. By default it listens only inside the container. |
+| `TUWUNEL_ALLOW_REGISTRATION=false` | Stops people from signing up. |
+| `--stop-timeout 1800` | Gives an upgrade time to finish its database migration before Docker kills the server. See [Stopping during a migration](#stopping-during-a-migration). |
 
-or you can use [docker compose](#docker-compose).
+To check that the server started, run `docker ps`. The status shows
+`health: starting` at first and then `healthy`. If the container stops or
+restarts, run `docker logs tuwunel` to read why.
 
-The `-d` flag lets the container run in detached mode. You may supply an
-optional `tuwunel.toml` config file, the example config can be found
-[here](../configuration/examples.md). You can pass in different env vars to
-change config values on the fly. You can even configure tuwunel completely by
-using env vars. For an overview of possible values, please take a look at the
-[`docker-compose.yml`](docker-compose.yml) file.
+The published port serves plain HTTP. Clients and other servers need HTTPS, so
+put a [reverse proxy](../deploying.md#choosing-a-reverse-proxy) in front of the
+server. Set up the proxy to listen on ports 443 and 8448 and to forward to
+`127.0.0.1:8008`.
 
-If you just want to test tuwunel for a short time, you can use the `--rm`
-flag, which will clean up everything related to your container after you stop
-it.
+That address works for a proxy installed directly on the same machine. In these
+two cases, change the setup. If you already started the container, run
+`docker stop tuwunel` and then `docker rm tuwunel` before you run the changed
+command. Your data stays in the `db` volume.
+
+- If the proxy runs in another container, put both containers on one Docker
+  network. First create it with `docker network create matrix`. In the command
+  above, replace the `-p` option with `--network matrix`. Start the proxy
+  container with `--network matrix` too, and keep its own `-p` options. Set it
+  to forward to `http://tuwunel:8008`.
+- If the proxy runs on another machine, replace `127.0.0.1` in the `-p` option
+  with the private network address of the machine that runs Tuwunel. Set the
+  proxy to forward to port 8008 on that address.
+
+You can set any config value with an environment variable, and you can configure
+Tuwunel entirely that way. The [`docker-compose.yml`](docker-compose.yml) file
+shows a range of them. To use a `tuwunel.toml` config file as well, add these
+options before `$LINK`, with the path to your file. Environment variables
+override the file. The [example config](../configuration/examples.md) lists the
+settings.
+
+```bash
+-v /path/to/tuwunel.toml:/etc/tuwunel.toml -e TUWUNEL_CONFIG=/etc/tuwunel.toml
+```
+
+To test Tuwunel for a short time, add the `--rm` flag. Docker then removes the
+container when you stop it. The `db` volume stays.
+
+To use Docker Compose instead, see [Docker-compose](#docker-compose).
 
 ### Health check
 

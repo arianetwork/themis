@@ -29,7 +29,6 @@ use ruma::{
 	events::{AnyStrippedStateEvent, AnySyncStateEvent, room::member::MembershipState},
 	serde::Raw,
 };
-use serde::de::DeserializeOwned;
 use tuwunel_core::{
 	Err, Result, at, debug_warn, err, implement, trace,
 	utils::{
@@ -42,7 +41,7 @@ use tuwunel_core::{
 use tuwunel_database::{
 	Deserialized, Ignore, IgnoreAll, Interfix, Map, SEP, deserialize_from_slice,
 };
-use tuwunel_matrix::{Event, Pdu, event::Owned};
+use tuwunel_matrix::{Event, Pdu};
 use update::EMPTY_INVITE_STATE;
 /// Input types for applying membership-cache transitions.
 ///
@@ -415,6 +414,15 @@ pub async fn server_in_room_result<'a>(
 	}
 }
 
+/// Tests whether this server participates in a room.
+///
+/// As [`Self::server_in_room`], for our own server name.
+#[implement(Service)]
+pub async fn resident(&self, room_id: &RoomId) -> bool {
+	self.server_in_room(self.services.globals.server_name(), room_id)
+		.await
+}
+
 /// Streams all rooms recorded for a participating server.
 ///
 /// Storage and key-decoding failures are skipped. Each room identifier borrows
@@ -641,7 +649,8 @@ pub fn local_users_invited_to_room<'a>(
 ///
 /// Joins, invites, and knocks always protect the room. When required,
 /// departures protect it until forgotten; read failures propagate.
-/// Callers must hold the room state lock through this check and deletion.
+/// A caller that deletes the room must hold its state lock through this check
+/// and the deletion.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub async fn can_prune_room(&self, room_id: &RoomId, require_forgotten: bool) -> Result<bool> {
@@ -672,25 +681,25 @@ pub async fn can_prune_room(&self, room_id: &RoomId, require_forgotten: bool) ->
 		.await
 }
 
-/// Streams user identifiers from the once-joined index under a room prefix.
+/// Streams the users who have ever joined a room.
 ///
-/// Once-joined rows are currently written with user-first keys, while this
-/// accessor probes a room-first prefix, so the stored layout can yield no
-/// matches. Yielded user identifiers borrow the database cursor and are invalid
-/// after the next poll; consume or own each item before advancing. Storage and
-/// decoding failures are skipped.
+/// The index is keyed by user first, so this reads the whole of it and suits
+/// only an admin's query. Each user identifier borrows the cursor and must be
+/// consumed or owned before the stream advances. Storage and decoding failures
+/// are skipped.
 #[implement(Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn room_useroncejoined<'a>(
 	&'a self,
 	room_id: &'a RoomId,
 ) -> impl Stream<Item = &UserId> + Send + 'a {
-	let prefix = (room_id, Interfix);
 	self.db
 		.roomuseroncejoinedids
-		.keys_prefix(&prefix)
+		.keys()
 		.ignore_err()
-		.map(|(_, user_id): (Ignore, &UserId)| user_id)
+		.ready_filter_map(move |(user_id, joined): (&UserId, &RoomId)| {
+			joined.eq(room_id).then_some(user_id)
+		})
 }
 
 /// Streams all users currently indexed as invited to a room.
@@ -1215,34 +1224,6 @@ fn without_superseded_membership(state: StrippedState, user_id: &UserId) -> Stri
 		.collect()
 }
 
-/// Returns the cached state for a room a user has left.
-///
-/// Native state arrays and compatible single-event rows are normalized into
-/// one vector. Forgotten, missing or unreadable rows return an error. An
-/// unusable stored JSON shape is logged and becomes an empty vector.
-#[implement(Service)]
-#[tracing::instrument(skip(self), level = "trace")]
-pub async fn left_state(
-	&self,
-	user_id: &UserId,
-	room_id: &RoomId,
-) -> Result<Vec<Raw<AnyStrippedStateEvent>>> {
-	let key = (user_id, room_id);
-	self.db
-		.userroomid_leftstate
-		.qry(&key)
-		.await
-		.and_then(|state| {
-			if state.as_ref().eq(FORGOTTEN_STATE) {
-				return Err!(Request(NotFound("Room has been forgotten")));
-			}
-
-			Ok(state)
-		})
-		.deserialized()
-		.map(|state: Raw<Vec<AnyStrippedStateEvent>>| state_events(room_id, &state))
-}
-
 /// Infers a user's cached membership state for one room.
 ///
 /// Current indexes take precedence in join, leave, knock, then invite order.
@@ -1519,10 +1500,10 @@ pub async fn delete_room_join_counts(&self, room_id: &RoomId, force: bool) -> Re
 /// Imported databases can contain one leave event where this service writes an
 /// array of state events. Both shapes are read without rewriting the row, and
 /// malformed values are logged before producing an empty vector.
-fn state_events<T, U>(room_id: &RoomId, state: &Raw<T>) -> Vec<U>
-where
-	U: DeserializeOwned + From<Owned<Pdu>>,
-{
+fn state_events(
+	room_id: &RoomId,
+	state: &Raw<Vec<AnySyncStateEvent>>,
+) -> Vec<Raw<AnySyncStateEvent>> {
 	match state.json().get().trim_start().as_bytes().first() {
 		| Some(b'[') => state
 			.deserialize_as_unchecked()

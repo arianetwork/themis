@@ -95,8 +95,11 @@ pub struct Registration {
 	/// `registration.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse`
 	/// to be true.
 	///
+	/// Use 1 to 64 letters, digits and `.`, `_`, `~` or `-`. Clients need not
+	/// accept another token, so startup warns about one.
+	///
 	/// reloadable: yes
-	/// example: "o&^uCtes4HPf0Vu@F20jQeeWE7"
+	/// example: "o.uCtes4HPf0Vu~F20jQeeWE7"
 	///
 	/// display: sensitive
 	/// legacy: registration_token
@@ -106,6 +109,11 @@ pub struct Registration {
 	///
 	/// Separate multiple tokens with whitespace. The file must be nonempty and
 	/// accessible to the server.
+	///
+	/// While the file yields no token, registration still asks for one and
+	/// accepts only `registration.token` or a token issued by an administrator.
+	/// Consent to open registration does not lift this. Put a token in the file
+	/// or remove this setting.
 	///
 	/// reloadable: yes
 	/// example: "/etc/tuwunel/.reg_token"
@@ -230,6 +238,15 @@ pub struct Guests {
 	/// legacy: allow_guests_auto_join_rooms
 	#[serde(default)]
 	pub allow_auto_join_rooms: bool,
+}
+
+impl Registration {
+	/// Whether a registration token is configured, inline or through a file.
+	///
+	/// The file is not read, so one that is missing or holds no token counts too.
+	#[inline]
+	#[must_use]
+	pub fn has_token_source(&self) -> bool { self.token.is_some() || self.token_file.is_some() }
 }
 
 impl Default for Registration {

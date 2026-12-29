@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use http::Response;
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, Int, OwnedEventId, OwnedServerName,
-	RoomVersionId, ServerName, UserId,
+	RoomVersionId, ServerName, SigningKeyAlgorithm, UserId,
 	api::{
 		EndpointError, OutgoingResponseExt,
 		client::uiaa::UiaaResponse,
@@ -10,7 +12,7 @@ use ruma::{
 	event_id,
 	events::room::{member::MembershipState, policy::RoomPolicyEventContent},
 	room_id,
-	serde::Base64,
+	serde::{Base64, Raw},
 	server_name, user_id,
 };
 use serde::{Deserialize, Serialize};
@@ -23,13 +25,14 @@ use tuwunel_core::{
 	utils::{result::NotFound, time::now_secs},
 };
 use tuwunel_database::{Cbor, deserialize_from_slice, serialize_to_vec};
-use tuwunel_matrix::pdu::{PduEvent, into_outgoing_federation};
+use tuwunel_matrix::pdu::{PduBuilder, PduEvent, into_outgoing_federation};
 
 use super::{
 	FetchOutcome, NoVerdict, OutgoingPolicy, POLICY_REFUSAL_TTL, PolicyCheck, PolicySigState,
-	Removal, check_policy_signature, classify_fetch_error, current_policy_state, folded,
-	inbound_check, insert_policy_signature, is_kick, outbound_signature, relayed, removal,
-	retry_until, settle_signature, signature_outcome, standard_body, standardized, takes_part,
+	Removal, UNSTABLE_POLICY_TYPE, check_policy_signature, classify_fetch_error,
+	current_policy_state, folded, inbound_check, insert_policy_signature, is_kick,
+	outbound_signature, relay::relayed, removal, retry_until, settle_signature,
+	signature_outcome, standard_body, standardized, takes_part,
 };
 use crate::{
 	Services,
@@ -135,7 +138,7 @@ fn policy_signature_must_fit_federation_event() {
 	let fixtures = signature_fixtures();
 	let policy = fixture_policy(&fixtures);
 	let [SignatureVector { room_version, signature, pdu }, _] = fixtures.vectors;
-	let outgoing = OutgoingPolicy { policy, room_version };
+	let outgoing = OutgoingPolicy { policy, room_version, limit: None };
 	let stored = stored_copy(pdu, &fixtures.negative_event_id);
 
 	for target in [65_536, 65_537] {
@@ -361,7 +364,12 @@ async fn a_backed_off_policy_server_is_not_asked() -> Result {
 
 		services
 			.event_handler
-			.fetch_policy_signature(&policy, &CanonicalJsonObject::new(), &RoomVersionId::V12)
+			.fetch_policy_signature(
+				&policy,
+				&CanonicalJsonObject::new(),
+				&RoomVersionId::V12,
+				None,
+			)
 			.await
 	};
 
@@ -508,6 +516,65 @@ fn a_message_less_error_is_still_a_matrix_error() {
 	assert_eq!(rejection(refused, true), (400, json!({"errcode": "M_FORBIDDEN", "error": ""})));
 }
 
+/// A stable policy event decides alone, whether or not it is valid.
+///
+/// The cases run in one room, so the last unstable event stays in its state while
+/// the stable cases run.
+#[tokio::test]
+async fn a_stable_policy_event_governs_alone() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (room, alice) = (room_id!("!governed:localhost"), alice());
+	let state_lock = services.state.mutex.lock(room).await;
+
+	invite_only(services, room, alice, &state_lock).await?;
+
+	let via = "localhost";
+	let (old, new) = (Base64::new(vec![1; 32]), Base64::new(vec![2; 32]));
+	let extra = json!({ "ed25519": new, "ed448": "not base64!", "curve25519": 5 });
+	let (unstable, stable) = (UNSTABLE_POLICY_TYPE, "m.room.policy");
+	let cases = [
+		(unstable, json!({ "via": via, "public_key": old }), Some(&old)),
+		(unstable, json!({ "via": via, "public_keys": { "ed25519": old } }), Some(&old)),
+		(stable, json!({}), None),
+		(stable, json!({ "via": via, "public_key": new }), None),
+		(stable, json!({ "via": via, "public_keys": [new] }), None),
+		(stable, json!({ "via": via, "public_keys": extra }), Some(&new)),
+	];
+
+	for (event_type, content, expected) in cases {
+		let builder = PduBuilder {
+			event_type: event_type.into(),
+			content: Raw::new(&from_value(content.clone())?)?,
+			state_key: Some("".into()),
+			..PduBuilder::default()
+		};
+
+		services
+			.timeline
+			.build_and_append_pdu(builder, alice, room, &state_lock)
+			.await?;
+
+		let policy = services
+			.event_handler
+			.lookup_policy_server(room)
+			.await;
+
+		let key = policy.as_ref().and_then(|policy| {
+			policy
+				.public_keys
+				.get(&SigningKeyAlgorithm::Ed25519)
+		});
+
+		assert_eq!(key, expected, "after {event_type} {content}");
+	}
+
+	Ok(())
+}
+
 #[tokio::test]
 async fn a_message_less_answer_is_classified_and_backs_off() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else {
@@ -522,11 +589,13 @@ async fn a_message_less_answer_is_classified_and_backs_off() -> Result {
 
 	let throttled = services
 		.event_handler
-		.failed_fetch(via, federation_error(429, &limited));
+		.failed_fetch(via, federation_error(429, &limited))
+		.await;
 
 	let refused = services
 		.event_handler
-		.failed_fetch(via, federation_error(400, &refusal));
+		.failed_fetch(via, federation_error(400, &refusal))
+		.await;
 
 	let backoff = services
 		.federation
@@ -537,6 +606,128 @@ async fn a_message_less_answer_is_classified_and_backs_off() -> Result {
 	assert!(matches!(throttled, FetchOutcome::NoVerdict(NoVerdict::Failed(_))));
 	assert!(matches!(refused, FetchOutcome::Refused(Some(_))));
 	assert!(backoff.anchor_secs + backoff.delay_secs >= now + 3_600, "{backoff:?}");
+
+	Ok(())
+}
+
+/// A rate limit goes out as the policy server sent it, with a wait added when it
+/// has none.
+///
+/// The wait added is this server's own pause, which is never recorded as the
+/// policy server's. A wait the policy server names is relayed as sent, and
+/// recorded for a day at most.
+#[tokio::test]
+async fn a_rate_limit_without_a_wait_gets_our_own() -> Result {
+	let config = Figment::new().merge(("sending.retry_grace", 3_600));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (vague, greedy) = (server_name!("vague.example"), server_name!("greedy.example"));
+	let day = Duration::from_hours(24).as_secs();
+	let answered = async |via: &ServerName, body: &Value| {
+		services
+			.federation
+			.record_failure(via, Classification::Transient);
+
+		let outcome = services
+			.event_handler
+			.failed_fetch(via, federation_error(429, body))
+			.await;
+
+		rejection(outcome, false)
+	};
+
+	let open = json!({"errcode": "M_LIMIT_EXCEEDED", "error": "Slow down"});
+	let two_days = json!({
+		"errcode": "M_LIMIT_EXCEEDED",
+		"error": "Slow down",
+		"retry_after_ms": 172_800_000,
+	});
+
+	let (status, body) = answered(vague, &open).await;
+	let wait = body["retry_after_ms"]
+		.as_u64()
+		.unwrap_or_default();
+
+	let named = json!({
+		"errcode": "M_LIMIT_EXCEEDED",
+		"error": "Slow down",
+		"retry_after_ms": wait,
+	});
+
+	assert_eq!((status, body), (429, named));
+
+	let pause = 1_800_000..=3_600_000;
+
+	assert!(pause.contains(&wait), "{wait}");
+
+	// Signs of life clear a failure, but not a deadline the peer asked for.
+	services.federation.note_peer_alive(vague).await;
+
+	let paused = services.federation.peer_backoff(vague).await;
+
+	assert!(paused.is_none(), "our own pause was recorded as the peer's: {paused:?}");
+	assert_eq!(answered(greedy, &two_days).await, (429, two_days.clone()));
+
+	let held = services
+		.federation
+		.peer_backoff(greedy)
+		.await
+		.expect("the peer's own wait is recorded");
+
+	assert!(held.anchor_secs + held.delay_secs <= now_secs() + day, "{held:?}");
+
+	Ok(())
+}
+
+/// A relayed 429 names our own pause under any errcode, which it keeps.
+///
+/// One that speaks of the user's own session goes out as a 403 and names none.
+#[tokio::test]
+async fn a_rate_limit_under_another_code_names_our_pause() -> Result {
+	let config = Figment::new().merge(("sending.retry_grace", 3_600));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let via = server_name!("vague.example");
+	let fetch = async |status, body: &Value| {
+		services
+			.event_handler
+			.failed_fetch(via, federation_error(status, body))
+			.await
+	};
+
+	let answer = async |body: &Value| fetch(429, body).await;
+
+	let named = |outcome| {
+		outbound_signature(outcome, false, via)
+			.expect_err("the send is refused")
+			.retry_after()
+	};
+
+	let busy = json!({"errcode": "M_UNKNOWN", "error": "Busy"});
+	let session = json!({"errcode": "M_UNKNOWN_TOKEN", "error": "Busy"});
+	let pause = Duration::from_mins(30)..=Duration::from_hours(1);
+
+	services
+		.federation
+		.record_failure(via, Classification::Transient);
+
+	assert_eq!(rejection(answer(&busy).await, false), (429, busy.clone()));
+	assert!(named(answer(&busy).await).is_some_and(|wait| pause.contains(&wait)));
+	assert_eq!(rejection(answer(&session).await, false).0, 403);
+	assert_eq!(named(answer(&session).await), None);
+
+	// The body's field goes by the errcode, whatever the status.
+	let vague = json!({"errcode": "M_LIMIT_EXCEEDED", "error": "Busy"});
+	let (status, body) = rejection(fetch(503, &vague).await, false);
+
+	assert_eq!(status, 503);
+	assert!(body["retry_after_ms"].is_u64(), "{body}");
 
 	Ok(())
 }

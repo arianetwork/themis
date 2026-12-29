@@ -36,6 +36,11 @@ use crate::{Result, arrayvec::ArrayString, smallstr::SmallString};
 /// references. It is identical to the empty string literal.
 pub const EMPTY: &str = "";
 
+/// The most characters a registration token may have.
+///
+/// The grammar permits only ASCII, so the same limit applies in bytes.
+pub const REGISTRATION_TOKEN_MAX_LENGTH: usize = 64;
+
 const OPAQUE_ID_LENGTHS: RangeInclusive<usize> = 1..=255;
 
 const NAMESPACED_ID_LENGTHS: RangeInclusive<usize> = 1..=255;
@@ -432,6 +437,37 @@ pub fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
 #[must_use]
 pub fn is_opaque_id(value: &str) -> bool {
 	OPAQUE_ID_LENGTHS.contains(&value.len()) && is_unreserved(value)
+}
+
+/// Fits a string to the grammar of a Matrix opaque identifier.
+///
+/// A valid one is borrowed. In any other, each character outside the grammar
+/// becomes `-`, as does an empty string, and the result ends at 255 characters.
+/// Different strings can come out the same.
+#[must_use]
+pub fn to_opaque_id(value: &str) -> Cow<'_, str> {
+	if is_opaque_id(value) {
+		return value.into();
+	}
+
+	let unreserved = |c: char| u8::try_from(c).is_ok_and(is_unreserved_byte);
+
+	value
+		.chars()
+		.chain(value.is_empty().then_some('-'))
+		.map(|c| if unreserved(c) { c } else { '-' })
+		.take(*OPAQUE_ID_LENGTHS.end())
+		.collect::<String>()
+		.into()
+}
+
+/// Reports whether a string is a registration token clients can be expected to
+/// accept.
+///
+/// The grammar is that of an opaque identifier with at most 64 characters.
+#[must_use]
+pub fn is_registration_token(value: &str) -> bool {
+	value.len() <= REGISTRATION_TOKEN_MAX_LENGTH && is_opaque_id(value)
 }
 
 /// Reports whether every byte of a string is unreserved.

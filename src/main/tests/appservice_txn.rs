@@ -1,24 +1,25 @@
 #![cfg(test)]
 
-use std::iter::once;
-
-use serde_json::{Value, json};
+use serde_json::{Value, json, to_vec};
 use tokio::{net::TcpListener, spawn, sync::mpsc::unbounded_channel};
 use tuwunel_core::{
 	Err, Result, err,
-	ruma::{DeviceId, UserId, device_id},
+	ruma::{DeviceId, UserId, device_id, to_device::DeviceIdOrAllDevices},
 };
-use tuwunel_service::{Services, users::DeviceListChange};
+use tuwunel_service::{Services, sending::EduBuf, users::DeviceListChange};
 
 use self::{
 	maintain::maintain,
 	stub::{Stub, parse, recv_txn, register, serve},
+	to_device::stored,
 };
 
 #[path = "fixture/maintain.rs"]
 mod maintain;
 #[path = "appservice/stub.rs"]
 mod stub;
+#[path = "fixture/to_device.rs"]
+mod to_device;
 
 const TO_DEVICE: &str = "de.sorunome.msc2409.to_device";
 const DEVICE_LISTS: &str = "org.matrix.msc3202.device_lists";
@@ -26,9 +27,13 @@ const OTK_COUNT: &str = "org.matrix.msc3202.device_one_time_keys_count";
 const FALLBACK: &str = "org.matrix.msc3202.device_unused_fallback_key_types";
 
 /// Boots a server with a stub appservice listener and asserts the transactions
-/// it receives: to-device delivery (MSC4203), the MSC3202 transaction
-/// extensions gated on the registration opt-in, and stable-yet-distinct
-/// transaction IDs.
+/// it receives.
+///
+/// They cover to-device delivery (MSC4203) and the MSC3202 transaction
+/// extensions, gated on the registration opt-in. An appservice drops a
+/// transaction whose ID it has seen, so a to-device message or a typing notice
+/// repeated byte for byte goes out under an ID of its own. A bridge gets the
+/// messages for a device this server does not know, though none is stored.
 #[test]
 fn appservice_e2ee_transactions() -> Result { maintain("appservice-txn", [], run_cases) }
 
@@ -46,6 +51,7 @@ async fn run_cases(services: &Services) -> Result {
 		sender_localpart: "_von",
 		users: "@_von_.*",
 		msc3202: true,
+		ephemeral: true,
 	};
 
 	let off = Stub {
@@ -99,6 +105,35 @@ async fn run_cases(services: &Services) -> Result {
 		return Err!("identical consecutive transactions shared txn id {first_txn_id}");
 	}
 
+	let rows = stored(services, &on_ghost, device).await;
+
+	assert_eq!(rows, 0, "the ghost's device does not exist here");
+
+	// So does a repeated typing notice, whose bytes hold nothing unique.
+	let typing = json!({
+		"type": "m.typing",
+		"room_id": "!typing:localhost",
+		"content": { "user_ids": [sender] },
+	});
+
+	let typing = to_vec(&typing)?;
+	let notify = || {
+		let notice = EduBuf::from_slice(&typing);
+
+		services
+			.sending
+			.send_edu_appservice(on.id.to_owned(), notice)
+	};
+
+	notify()?;
+	let (first_txn_id, first) = recv_txn(&mut rx).await?;
+
+	notify()?;
+	let (second_txn_id, second) = recv_txn(&mut rx).await?;
+
+	assert_eq!(parse(&first)?, parse(&second)?, "the two notices differ");
+	assert_ne!(first_txn_id, second_txn_id, "a repeated typing notice shared its txn id");
+
 	stub.abort();
 
 	Ok(())
@@ -111,20 +146,11 @@ async fn send_to_device(
 	device: &DeviceId,
 	content: &Value,
 ) -> Result {
-	let count =
-		services
-			.users
-			.add_to_device_event(sender, target, device, "m.room.encrypted", content);
+	let device = DeviceIdOrAllDevices::DeviceId(device.to_owned());
 
 	services
 		.sending
-		.send_to_device_appservices(
-			sender,
-			target,
-			once((device, count)),
-			"m.room.encrypted",
-			content,
-		)
+		.send_to_device_local(sender, target, &device, "m.room.encrypted", content)
 		.await
 }
 

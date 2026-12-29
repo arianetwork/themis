@@ -96,23 +96,52 @@ line unchanged. A freshly started server reads `Running`.
 ## What a reload applies
 
 Options documented `reloadable: yes` in `tuwunel-example.toml` take effect
-immediately. Three are rejected outright, failing the whole reload:
+immediately. A change to any of these is rejected outright, failing the whole
+reload:
 
 - `server_name`
 - `ip_source`
 - any `[global.storage_provider.<ID>]` section, whether added, removed or
   changed
+- `connection_uri` and `sender` in `[global.smtp]`
+- `url`, `api_key` and `api_secret` in `[global.livekit]`
+- the `[global.telemetry.sentry]` settings
 
-Two more are refused outright rather than merely ignored, because the server
-would refuse to start with them set in a file: `maintenance` and
-`database_restore_backup`. Either one fails the whole reload, not just its own
-key.
+A reload also refuses `maintenance` and `database_restore_backup`, because the
+server would refuse to start with them set in a file. Either one fails the
+whole reload, not just its own key.
 
-A reload also rebuilds the appservice registrations from three places: the
-inline `[global.appservice]` tables, every YAML file under `appservice_dir`, and
-the registrations stored by `!admin appservices register`. A registration that
-is gone from the new set stops receiving events, and the transactions queued for
-it are dropped. A failure to drop them is logged and does not fail the reload.
+Anything else is accepted, but only takes effect where the server reads it.
+Listening sockets are the case worth knowing. `address`, `port`,
+`unix_socket_path` and the `[global.tls]` settings are read once during
+startup, so changing them needs a restart. None of them are marked reloadable.
+
+### Identity providers
+
+A change to an [identity provider](../authentication/providers.md) applies from
+the next sign-in. The first sign-in through each provider after a reload runs
+discovery again, which reads the provider's published settings. A provider with
+`discovery` turned off skips that step. A sign-in under way during the reload
+may still use some of the earlier settings, or fail if the provider changed or
+was removed.
+
+The built-in [OIDC server](../authentication/oidc-server.md) is created only at
+startup. It needs `well_known.client`, plus an identity provider or
+`native_auth`. If the server started without them, restart it after you add
+them.
+
+### Appservice registrations
+
+A reload rebuilds the registrations of your [appservices](../appservices.md),
+such as bridges, from three places:
+
+- the inline `[global.appservice]` tables
+- every YAML file under `appservice_dir`
+- the registrations stored by `!admin appservices register`
+
+A registration that is gone from the new set stops receiving events, and the
+transactions queued for it are dropped. A failure to drop them is logged and
+does not fail the reload.
 
 One registration that cannot be loaded refuses the whole new set. These cause
 that:
@@ -130,10 +159,13 @@ in the log and in the unit's status line. The admin command replies with it:
 Configuration reloaded, but kept the previous appservice registrations: ...
 ```
 
-Anything else is accepted, but only takes effect where the server reads it.
-Listening sockets are the case worth knowing: `address`, `port`,
-`unix_socket_path` and the `[global.tls]` settings are consumed once during
-startup, so changing them needs a restart. None of them are marked reloadable.
+The same mistakes at startup do not stop the server, but they leave some
+registrations out. The log reports `service "appservice" aborted:` with the
+reason. Tuwunel then holds room events for every appservice, including those
+that did load. Correct the mistake, then reload or restart. Once every
+registration has loaded, each held event goes to the registrations it matches
+at that time. Other traffic, such as to-device messages, is not held, so a
+left-out registration misses it.
 
 ## Secrets kept in their own files
 
@@ -151,6 +183,33 @@ configuration:
 Each of these is read at the point it is used, so replacing the contents of the
 file takes effect on the next request that needs it. No reload and no restart
 is required. A reload is only needed to change *which* path an option names.
+
+### A registration token file with no token
+
+The file gives no token when it is empty, holds only whitespace, is missing or
+cannot be read. Registration then still asks for a token. It accepts only
+`registration_token` from the configuration, or a token issued by an
+administrator, for example with `!admin token issue`. Setting
+`yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse`
+does not lift this requirement. The log reports either
+`The registration token file holds no token.` or
+`Failed to read the registration token file`.
+
+Startup and reload both refuse a file that is empty, missing or unreadable,
+so no other change reloads until you fix it. A file that holds only whitespace
+passes with a warning.
+
+> [!WARNING]
+> Removing the option can open registration. With registration enabled, no
+> `registration_token` and no required email verification, the result depends
+> on `yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse`.
+> If it is set, anyone can register without a token, unless a token issued by
+> an administrator is still valid. If it is not set, the reload is refused.
+
+To fix it, do one of these:
+
+- Put a token in the file. This needs no reload.
+- Remove `registration_token_file` from the configuration, then reload.
 
 ## Systemd credentials
 

@@ -1,12 +1,18 @@
+#[cfg(test)]
+mod tests;
+
 use axum::extract::State;
 use futures::StreamExt;
 use rand::seq::SliceRandom;
 use ruma::{
 	OwnedServerName, RoomAliasId, RoomId, UserId,
-	api::client::alias::{create_alias, delete_alias, get_alias},
+	api::{
+		client::alias::{create_alias, delete_alias, get_alias},
+		error::ErrorKind,
+	},
 	events::{StateEventType, room::canonical_alias::RoomCanonicalAliasEventContent},
 };
-use tuwunel_core::{Err, Result, debug, err};
+use tuwunel_core::{Err, Error, Result, debug, err};
 use tuwunel_matrix::pdu::PduBuilder;
 use tuwunel_service::Services;
 
@@ -30,7 +36,7 @@ pub(crate) async fn create_alias_route(
 	// Ahead of the membership check, since a reserved alias has its own errcode.
 	services
 		.alias
-		.appservice_checks(&body.room_alias, &body.appservice_info)
+		.appservice_checks(&body.room_alias, appservice_info)
 		.await?;
 
 	services
@@ -81,7 +87,7 @@ pub(crate) async fn delete_alias_route(
 	let sender_user = body.sender_user();
 	services
 		.alias
-		.appservice_checks(&body.room_alias, &body.appservice_info)
+		.appservice_checks(&body.room_alias, body.appservice_info.as_ref())
 		.await?;
 
 	let room_id = services
@@ -110,12 +116,24 @@ pub(crate) async fn get_alias_route(
 		.alias
 		.resolve_alias(&room_alias)
 		.await
-		.map_err(|_| err!(Request(NotFound("Room with alias not found."))))?;
+		.map_err(unresolved)?;
 
 	let servers = room_available_servers(&services, &room_id, &room_alias, servers).await;
 	debug!(?room_alias, ?room_id, "available servers: {servers:?}");
 
 	Ok(get_alias::v3::Response::new(room_id, servers))
+}
+
+/// Answers a failed lookup as an unknown alias, unless the alias's server could
+/// not be reached.
+///
+/// Only the alias service's own verdict passes. `Error::kind` would also match
+/// an errcode the remote sent, which must not choose our status.
+fn unresolved(error: Error) -> Error {
+	match error {
+		| Error::Request(ErrorKind::ConnectionFailed, ..) => error,
+		| _ => err!(Request(NotFound("Room with alias not found."))),
+	}
 }
 
 /// Removes a deleted alias from the room's canonical alias state.

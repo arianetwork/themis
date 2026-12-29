@@ -1,24 +1,12 @@
 #![cfg(test)]
 
-use std::{
-	env::{current_exe, var},
-	fs::remove_dir_all,
-	future::ready,
-	net::TcpListener,
-	path::{Path, PathBuf},
-	pin::pin,
-	process::Command,
-	sync::Arc,
-	time::Duration,
-};
+use std::{future::ready, path::Path, sync::Arc, time::Duration};
 
 use axum::{
 	Json, Router,
 	extract::State,
 	routing::{get, post},
 };
-use axum_server::from_tcp;
-use futures::future::select;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{Notify, Semaphore};
 use tuwunel::Args;
@@ -30,7 +18,12 @@ use tuwunel_core::{
 };
 use tuwunel_service::{Services, oauth::Session, users::NewDevice};
 
-use self::{client::poll_until, fixture::boot_at};
+use self::{
+	client::poll_until,
+	fixture::{DatabasePath, boot_at},
+	phases::{child_phase, run_phases},
+	plain_stub::{loopback, serve},
+};
 
 #[expect(
 	dead_code,
@@ -39,9 +32,11 @@ use self::{client::poll_until, fixture::boot_at};
 mod client;
 #[expect(dead_code)] // Every phase reopens one database, so only `boot_at` is used.
 mod fixture;
+#[path = "fixture/phases.rs"]
+mod phases;
+#[path = "fixture/plain_stub.rs"]
+mod plain_stub;
 
-const CHILD_DATABASE_ENV: &str = "EMERGENCY_PASSWORD_TEST_DATABASE";
-const CHILD_PHASE_ENV: &str = "EMERGENCY_PASSWORD_TEST_PHASE";
 const EMERGENCY_PASSWORD: &str = "emergency-password-test-secret";
 const SESSION_TOKEN: &str = "emergency-password-test-access-token";
 const PROVIDER_CLIENT_ID: &str = "emergency-password-test-idp";
@@ -49,8 +44,6 @@ const PROVIDER_SESSION_ID: &str = "emergency-password-test-provider-session";
 const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
 const REVOCATION_PATH: &str = "/revoke";
 const DEADLINE: Duration = Duration::from_secs(10);
-
-struct DatabasePath(PathBuf);
 
 /// Identity provider stand-in holding each revocation open until the test has
 /// read the server user's password.
@@ -67,10 +60,6 @@ struct Provider {
 	answer: Semaphore,
 }
 
-impl Drop for DatabasePath {
-	fn drop(&mut self) { remove_dir_all(&self.0).ok(); }
-}
-
 /// Removing `authentication.emergency_password` undoes what setting it did: the
 /// server
 /// user's password is cleared and the sessions opened with it are signed out,
@@ -85,11 +74,7 @@ impl Drop for DatabasePath {
 /// retries.
 #[test]
 fn removing_the_emergency_password_signs_the_server_user_out() -> Result {
-	if let Ok(phase) = var(CHILD_PHASE_ENV) {
-		let database: PathBuf = var(CHILD_DATABASE_ENV)
-			.expect("emergency password child database is configured")
-			.into();
-
+	if let Some((phase, database)) = child_phase() {
 		return match phase.as_str() {
 			| "never_set" => never_set_phase(&database),
 			| "restart" => restart_phase(&database),
@@ -101,10 +86,9 @@ fn removing_the_emergency_password_signs_the_server_user_out() -> Result {
 	}
 
 	let database = DatabasePath(Args::test_database_path("emergency-password-removed"));
+	let phases = ["never_set", "restart", "untouched", "set", "removed"];
 
-	["never_set", "restart", "untouched", "set", "removed"]
-		.into_iter()
-		.try_for_each(|phase| run_child(&database.0, phase))
+	run_phases(&database.0, &phases).map(drop)
 }
 
 /// Boots a fresh database that never set the option and opens a session for
@@ -194,9 +178,9 @@ async fn open_provider_session(services: &Services) {
 /// The provider session's revocation must arrive while the password stands,
 /// and afterwards the password and the session must both be gone.
 fn removed_phase(database: &Path) -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
+	let (listener, origin) = loopback()?;
 	let provider = Arc::new(Provider {
-		issuer: format!("http://{}", listener.local_addr()?),
+		issuer: origin,
 		revoking: Notify::new(),
 		answer: Semaphore::new(0),
 	});
@@ -211,33 +195,16 @@ fn removed_phase(database: &Path) -> Result {
 		issuer.as_str(),
 	];
 
-	listener.set_nonblocking(true)?;
-
 	boot_at(database, &[], options, async |services, _| {
-		let serve = serve_provider(listener, Arc::clone(&provider));
-		let removal = check_removal(services, &provider);
+		let app = Router::new()
+			.route(DISCOVERY_PATH, get(discover))
+			.route(REVOCATION_PATH, post(revoke))
+			.with_state(Arc::clone(&provider));
 
-		select(pin!(serve), pin!(removal))
-			.await
-			.factor_first()
-			.0
+		let _stand_in = serve(services, listener, app)?;
+
+		check_removal(services, &provider).await
 	})
-}
-
-/// Serves discovery and revocation until the test is done.
-///
-/// The server stopping first is an error, never a pass.
-async fn serve_provider(listener: TcpListener, provider: Arc<Provider>) -> Result {
-	let app = Router::new()
-		.route(DISCOVERY_PATH, get(discover))
-		.route(REVOCATION_PATH, post(revoke))
-		.with_state(provider);
-
-	from_tcp(listener)?
-		.serve(app.into_make_service())
-		.await?;
-
-	Err!("the identity provider stand-in stopped serving")
 }
 
 async fn discover(State(provider): State<Arc<Provider>>) -> Json<JsonValue> {
@@ -329,24 +296,4 @@ async fn has_push_rules(services: &Services) -> Result<bool> {
 		.await
 		.optional()
 		.map(|raw| raw.is_some())
-}
-
-fn run_child(database: &Path, phase: &str) -> Result {
-	let output = Command::new(current_exe()?)
-		.env(CHILD_DATABASE_ENV, database)
-		.env(CHILD_PHASE_ENV, phase)
-		.output()?;
-
-	if !output.status.success() {
-		let stdout = String::from_utf8_lossy(&output.stdout);
-		let stderr = String::from_utf8_lossy(&output.stderr);
-
-		return Err!(
-			"emergency password {phase} child failed with \
-			 {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-			output.status,
-		);
-	}
-
-	Ok(())
 }

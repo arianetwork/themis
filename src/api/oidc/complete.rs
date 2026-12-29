@@ -1,24 +1,26 @@
-use std::{iter::once, net::IpAddr};
+use std::net::IpAddr;
 
 use axum::{Form, extract::State, response::Response};
 use const_str::format as const_format;
 use http::StatusCode;
-use ruma::UserId;
-use serde::Deserialize;
+use ruma::{OwnedUserId, UserId};
+use serde::{Deserialize, de::IgnoredAny};
 use tuwunel_api::router::ACCOUNT_HEAD;
 use tuwunel_core::{
-	Err, Result, err,
+	Err, Result,
 	utils::html::{escape as html_escape, escape_template_value},
 };
 use tuwunel_service::{
 	Services,
 	oauth::server::{AuthRequest, ReturnPage},
 };
-use url::{Url, form_urlencoded::Serializer};
+use url::Url;
 
 use super::{
 	account::{account_error_response, account_html_response},
-	consume_login_token, peek_login_token, refresh_html, require_account_usable,
+	consume_login_token, peek_login_token, policy_links, refresh_html,
+	refusal::{ClientReturn, Refusal, cancelled_page},
+	require_account_usable,
 };
 use crate::ClientIp;
 
@@ -26,8 +28,12 @@ use crate::ClientIp;
 pub(crate) struct CompleteParams {
 	oidc_req_id: String,
 
+	/// Absent when the provider refused the sign-in.
 	#[serde(rename = "loginToken")]
-	login_token: String,
+	login_token: Option<String>,
+
+	/// Set in place of the token when the provider refused the sign-in.
+	error: Option<IgnoredAny>,
 
 	/// The button the user pressed on the approval form.
 	///
@@ -43,33 +49,29 @@ struct Approval<'a> {
 	client_uri: &'a str,
 	redirect_uri: &'a str,
 	scope: &'a str,
+	links: &'a str,
 	req_id: &'a str,
 	login_token: &'a str,
 }
 
-static DENIED_HTML: &str = const_format!(
-	r#"
-<!DOCTYPE html>
-<html lang="en">
-	<head>
-		{ACCOUNT_HEAD}
-		<title>Sign-in cancelled · Tuwunel</title>
-	</head>
-	<body class="auth-page">
-		<main class="auth-card auth-complete" aria-labelledby="auth-title">
-			<h1 id="auth-title">Sign-in cancelled</h1>
-			<p class="auth-description">Nothing was shared with the application. You can close this page.</p>
-		</main>
-	</body>
-</html>"#
-);
-
 pub(crate) async fn complete_route(
 	State(services): State<crate::State>,
 	request: axum::extract::Request,
-) -> Result<Response> {
+) -> Response {
 	let query = request.uri().query().unwrap_or_default();
+
+	complete(&services, query)
+		.await
+		.unwrap_or_else(|e| account_error_response(&e))
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn complete(services: &Services, query: &str) -> Result<Response> {
 	let params: CompleteParams = serde_html_form::from_str(query)?;
+
+	if params.error.is_some() {
+		return refuse_code(services, &params).await;
+	}
 
 	let oidc = services.oauth.get_server()?;
 
@@ -79,12 +81,19 @@ pub(crate) async fn complete_route(
 		.peek_auth_request(&params.oidc_req_id)
 		.await?;
 
-	if approval_waived(&services, &auth_req.redirect_uri) {
-		return release_code(&services, &auth_req, &params).await;
+	if approval_waived(services, &auth_req.redirect_uri) {
+		return release_code(services, &auth_req, &params).await;
 	}
 
-	let user_id =
-		peek_login_token(&services, Some(&params.login_token), ReturnPage::Complete).await?;
+	let login_token = params.login_token.as_deref();
+	let user_id = match peek_login_token(services, login_token, ReturnPage::Complete).await {
+		| Ok(user_id) => user_id,
+		| Err(error) => {
+			let refusal = Refusal { code: "access_denied", error };
+
+			return Ok(refusal.page(ClientReturn::from(&auth_req)));
+		},
+	};
 
 	let client = oidc.get_client(&auth_req.client_id).await.ok();
 
@@ -104,8 +113,9 @@ pub(crate) async fn complete_route(
 		client_uri: website,
 		redirect_uri: &auth_req.redirect_uri,
 		scope: &auth_req.scope,
+		links: &policy_links(client.as_ref()),
 		req_id: &params.oidc_req_id,
-		login_token: &params.login_token,
+		login_token: login_token.unwrap_or_default(),
 	};
 
 	Ok(account_html_response(StatusCode::OK, approval.render()))
@@ -156,9 +166,11 @@ impl Approval<'_> {
 	/// Every field is escaped with its braces encoded, the client-supplied ones
 	/// included, since a client names itself at registration and nothing there
 	/// constrains the text. No value can therefore carry a placeholder into a
-	/// later replacement; the token-bearing fields still go last.
+	/// later replacement; the token-bearing fields still go last. The links are
+	/// markup that `policy_links` escaped the same way.
 	fn render(&self) -> String {
 		APPROVAL_HTML
+			.replace("{links}", self.links)
 			.replace("{user}", &escape_template_value(self.user_id.as_str()))
 			.replace("{client}", &escape_template_value(self.client_name))
 			.replace("{redirect}", &escape_template_value(self.redirect_uri))
@@ -193,6 +205,7 @@ static APPROVAL_HTML: &str = const_format!(
 				<dt>Access</dt>
 				<dd><code>{{scope}}</code></dd>
 			</dl>
+			{{links}}
 			<form class="auth-form" method="POST" action="/_tuwunel/oidc/_complete">
 				<input type="hidden" name="oidc_req_id" value="{{req_id}}">
 				<input type="hidden" name="loginToken" value="{{token}}">
@@ -241,23 +254,22 @@ async fn accept_code(services: &Services, params: &CompleteParams) -> Result<Res
 /// The request is retired before the code exists, so a resubmitted form finds
 /// nothing to mint against. The login token is spent on the same pass, which
 /// makes this the one-shot tail of both entry points; a request that vanished
-/// or changed since it was read keeps the token, as a refused peek does.
+/// or changed since it was read keeps the token, as a refused peek does. Once
+/// the request is retired, a refused account ends on a page that can still tell
+/// the client.
 async fn release_code(
 	services: &Services,
 	auth_req: &AuthRequest,
 	params: &CompleteParams,
 ) -> Result<Response> {
 	let oidc = services.oauth.get_server()?;
-	let redirect_url = Url::parse(&auth_req.redirect_uri)
-		.map_err(|_| err!(Request(InvalidParam("Invalid redirect_uri"))))?;
 
-	let scheme = redirect_url.scheme();
-
-	if !matches!(scheme, "http" | "https") && !scheme.contains('.') {
-		return Err!(Request(InvalidParam("Invalid redirect_uri scheme")));
+	if params.login_token.is_none() {
+		return Err!(Request(Forbidden("Missing login token")));
 	}
 
-	let native = scheme == "https"
+	let redirect_url = ClientReturn::from(auth_req).target()?;
+	let native = redirect_url.scheme() == "https"
 		&& oidc
 			.get_client(&auth_req.client_id)
 			.await?
@@ -269,14 +281,14 @@ async fn release_code(
 		.take_auth_request(&params.oidc_req_id, auth_req)
 		.await?;
 
-	let user_id =
-		consume_login_token(services, Some(&params.login_token), ReturnPage::Complete).await?;
-
-	// Account-state refusal also retires the request and spends the login token.
-	require_account_usable(services, &user_id).await?;
+	let client = ClientReturn::from(&auth_req);
+	let user_id = match approving_user(services, params).await {
+		| Ok(user_id) => user_id,
+		| Err(error) => return Ok(Refusal { code: "access_denied", error }.page(client)),
+	};
 
 	let code = oidc.create_auth_code(&auth_req, user_id);
-	let redirect_url = code_redirect(redirect_url, &auth_req, &code);
+	let redirect_url = client.answer(redirect_url, [("code", code.as_str())]);
 	let html = if needs_interstitial(&redirect_url, native) {
 		complete_continue_html(redirect_url.as_str())
 	} else {
@@ -286,48 +298,33 @@ async fn release_code(
 	Ok(account_html_response(StatusCode::OK, html))
 }
 
-fn code_redirect(url: Url, auth_req: &AuthRequest, code: &str) -> Url {
-	let pairs = once(("code", code)).chain(auth_req.state.as_deref().map(|s| ("state", s)));
+#[tracing::instrument(level = "debug", skip_all)]
+async fn approving_user(services: &Services, params: &CompleteParams) -> Result<OwnedUserId> {
+	let token = params.login_token.as_deref();
+	let user_id = consume_login_token(services, token, ReturnPage::Complete).await?;
 
-	match auth_req.response_mode.as_deref() {
-		| mode if mode != Some("fragment") => with_query(url, pairs),
-		| _ => {
-			let body = Serializer::new(String::new())
-				.extend_pairs(pairs)
-				.finish();
-
-			with_fragment(url, &body)
-		},
-	}
-}
-
-fn with_query<'a>(mut url: Url, pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Url {
-	url.query_pairs_mut().extend_pairs(pairs);
-	url
-}
-
-fn with_fragment(mut url: Url, fragment: &str) -> Url {
-	url.set_fragment(Some(fragment));
-	url
+	require_account_usable(services, &user_id)
+		.await
+		.map(|()| user_id)
 }
 
 /// Discard a refused authorization.
 ///
 /// Both single-use credentials are burned even when the request is stale, so a
-/// refusal cannot be resumed by replaying the form. The request is retired
-/// without being read, since nothing here needs its contents.
+/// refusal cannot be resumed by replaying the form. The page links back to the
+/// client only when the request was still there to name it.
 async fn refuse_code(services: &Services, params: &CompleteParams) -> Result<Response> {
-	services
+	let request = services
 		.oauth
 		.get_server()?
 		.retire_auth_request(&params.oidc_req_id)
 		.await;
 
-	consume_login_token(services, Some(&params.login_token), ReturnPage::Complete)
+	consume_login_token(services, params.login_token.as_deref(), ReturnPage::Complete)
 		.await
 		.ok();
 
-	Ok(account_html_response(StatusCode::OK, DENIED_HTML.to_owned()))
+	Ok(cancelled_page(request.as_ref()))
 }
 
 /// Whether returning the authorization code requires a user gesture.
@@ -374,6 +371,7 @@ mod tests {
 			client_uri: "https://attacker.example/app",
 			redirect_uri: "https://attacker.example/callback",
 			scope: "urn:matrix:org.matrix.msc2967.client:api:*",
+			links: "",
 			req_id: "reqid",
 			login_token,
 		}

@@ -1,6 +1,11 @@
 #![cfg(test)]
 
-use std::net::TcpListener;
+use std::{
+	future::pending,
+	net::TcpListener,
+	sync::atomic::Ordering,
+	time::{Duration, Instant},
+};
 
 use axum::{
 	Router,
@@ -9,14 +14,13 @@ use axum::{
 	http::{HeaderMap, StatusCode},
 	response::IntoResponse,
 };
-use axum_server::from_tcp;
+use futures::future::join3;
 use reqwest::{Method, Response};
 use serde_json::Value;
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	net::TcpStream,
 	sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-	task::JoinSet,
 };
 use tuwunel_core::{
 	Result, err,
@@ -35,6 +39,7 @@ use self::{
 	bridge::Bridge,
 	client::{field, register},
 	fixture::boot,
+	plain_stub::{loopback, serve},
 };
 
 #[expect(dead_code)] // Only registration is used from the client harness.
@@ -43,6 +48,9 @@ mod fixture;
 
 #[path = "appservice/bridge.rs"]
 mod bridge;
+
+#[path = "fixture/plain_stub.rs"]
+mod plain_stub;
 
 const USER_TOKEN: &str = "appservice-proxy-user-access-token-0001";
 const AS_TOKEN: &str = "appservice-proxy-as-token";
@@ -72,6 +80,25 @@ const STAND_IN_HEADERS: [(&str, &str); 8] = [
 	("x-hop", "1"),
 ];
 
+/// The CORS headers of an answer, each sent once.
+///
+/// The preflight's own `access-control-max-age` is the only other one.
+const CORS_HEADERS: [&str; 4] = [
+	"access-control-allow-origin",
+	"access-control-allow-methods",
+	"access-control-allow-headers",
+	"access-control-expose-headers",
+];
+
+const ORIGIN: &str = "https://client.invalid";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The lowest limit the server starts with, which keeps the refused body small.
+const MAX_REQUEST_SIZE: usize = 10_000_000;
+
+const LOGIN: &str = "/_matrix/client/v3/login";
+
 struct Seen {
 	method: Method,
 	uri: String,
@@ -88,22 +115,52 @@ struct Seen {
 /// Unclaimed paths stay a plain 404 before authentication, and a claimed path
 /// without a token is 401, which Element Call reads as support.
 #[test]
-fn claimed_paths_reach_the_appservice() -> Result { boot("appservice-proxy", [], exercise) }
+fn claimed_paths_reach_the_appservice() -> Result {
+	boot("appservice-proxy", ["logging.global_default=false"], exercise)
+}
+
+/// An answer the server makes without a handler is a Matrix error with CORS
+/// headers.
+///
+/// A web client can then read why a request failed when it ran out of time,
+/// came while the server was stopping, or named no endpoint. The stand-in here
+/// never answers, so a claimed path is a request that hangs.
+#[test]
+fn errors_made_outside_a_handler_reach_a_browser() -> Result {
+	let request_timeout = format!("http.request_timeout={}", REQUEST_TIMEOUT.as_secs());
+	let max_request_size = format!("http.max_request_size={MAX_REQUEST_SIZE}");
+	let options = [
+		"logging.global_default=false",
+		"http.receive_timeout=1",
+		request_timeout.as_str(),
+		max_request_size.as_str(),
+	];
+
+	boot("appservice-proxy-errors", options, async |services, base| {
+		register(services, "proxy_user", USER_TOKEN).await?;
+
+		let (listener, origin) = loopback()?;
+		let app = Router::new().fallback(pending::<StatusCode>);
+		let _stand_in = serve(services, listener, app)?;
+
+		register_appservice(services, "lk", AS_TOKEN, "rtc/livekit", &origin).await?;
+
+		ordinary_answers(services, base).await?;
+		timed_out_requests(services, base).await?;
+		unreadable_bodies(services, base).await?;
+		requests_while_stopping(services, base).await
+	})
+}
 
 #[tracing::instrument(level = "debug", skip_all)]
 async fn exercise(services: &Services, base: &str) -> Result {
 	let user_id = register(services, "proxy_user", USER_TOKEN).await?;
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let stand_in_url = format!("http://{}/", listener.local_addr()?);
-
-	listener.set_nonblocking(true)?;
+	let (listener, origin) = loopback()?;
+	let stand_in_url = format!("{origin}/");
 
 	let (tx, mut seen) = unbounded_channel();
 	let app = Router::new().fallback(stand_in).with_state(tx);
-	let stand_in = from_tcp(listener)?.serve(app.into_make_service());
-	let mut tasks = JoinSet::new(); // The set aborts the stand-in when the exercise exits.
-
-	tasks.spawn_on(stand_in, services.server.runtime());
+	let _stand_in = serve(services, listener, app)?;
 
 	let probe = format!("{base}{PROBE}");
 
@@ -318,7 +375,12 @@ async fn refused_requests(
 	.await?;
 
 	assert_eq!(refusal(trace).await?, (404, "M_UNRECOGNIZED".into()));
-	assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+	assert_eq!(
+		header(wrong_method.headers(), "access-control-allow-origin"),
+		Some("*"),
+		"a browser cannot read the refusal"
+	);
+	assert_eq!(refusal(wrong_method).await?, (405, "M_UNRECOGNIZED".into()));
 
 	for path in [
 		"/_matrix/client/v1/rtc/livekit/../x",
@@ -374,6 +436,184 @@ async fn federation_requests(
 	assert!(seen.try_recv().is_err(), "a forged federation request was forwarded");
 
 	Ok(())
+}
+
+/// Every answer carries the CORS headers a preflight names, each once.
+///
+/// A preflight reaches no handler, on a path with an endpoint or without one.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn ordinary_answers(services: &Services, base: &str) -> Result {
+	let versions = format!("{base}/_matrix/client/versions");
+	let unknown = format!("{base}/_matrix/client/v3/no_such_endpoint");
+	let create_room = format!("{base}/_matrix/client/v3/createRoom");
+	let hanging = format!("{base}{GET_TOKEN}");
+
+	let supported = send(services, Method::GET, &versions, None).await?;
+	let missing = send(services, Method::GET, &unknown, None).await?;
+	let wrong_method = send(services, Method::DELETE, &create_room, Some(USER_TOKEN)).await?;
+
+	for url in [&versions, &unknown, &create_room, &hanging] {
+		let preflight = preflight(services, url).await?;
+		let headers = preflight.headers();
+
+		assert_permitted(&preflight);
+
+		for name in ["access-control-allow-methods", "access-control-allow-headers"] {
+			assert_eq!(headers.get_all(name).iter().count(), 1, "{url}: {name}");
+			assert_eq!(
+				header(headers, name),
+				header(supported.headers(), name),
+				"{url}: {name} differs from an ordinary answer's"
+			);
+		}
+
+		assert!(preflight.bytes().await?.is_empty(), "{url}: a preflight has a body");
+	}
+
+	assert_eq!(supported.status(), StatusCode::OK);
+	assert_cors(&supported);
+	assert_cors(&missing);
+	assert_cors(&wrong_method);
+	assert_eq!(refusal(missing).await?, (404, "M_UNRECOGNIZED".into()));
+	assert_eq!(refusal(wrong_method).await?, (405, "M_UNRECOGNIZED".into()));
+
+	Ok(())
+}
+
+/// A request past `http.request_timeout` is a 504 and not a 408.
+///
+/// Firefox sends a request answered 408 again by itself and hides the answer
+/// from the page.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn timed_out_requests(services: &Services, base: &str) -> Result {
+	let url = format!("{base}{GET_TOKEN}");
+	let started = Instant::now();
+	let (get, post, federation) = join3(
+		send(services, Method::GET, &url, Some(USER_TOKEN)),
+		send(services, Method::POST, &url, Some(USER_TOKEN)),
+		federation_post(services, base, FEDERATION_BODY, FEDERATION_BODY),
+	)
+	.await;
+
+	let elapsed = started.elapsed();
+	let expected = REQUEST_TIMEOUT..REQUEST_TIMEOUT.saturating_mul(10);
+
+	assert!(expected.contains(&elapsed), "the hanging requests ended after {elapsed:?}");
+
+	for response in [get?, post?, federation?] {
+		assert_unknown(response, 504).await?;
+	}
+
+	Ok(())
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn assert_unknown(response: Response, status: u16) -> Result {
+	assert_cors(&response);
+	assert_eq!(header(response.headers(), "content-type"), Some("application/json"));
+	assert_eq!(refusal(response).await?, (status, "M_UNKNOWN".into()));
+
+	Ok(())
+}
+
+/// Body read failures distinguish stalled, malformed and oversized requests.
+///
+/// Only a body over the size limit is too large. The Rust SDK gives up on an
+/// upload refused as too large, and that holds up the room's later messages.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn unreadable_bodies(services: &Services, base: &str) -> Result {
+	let stalled = raw_login(base, "Content-Length: 10\r\n\r\n{").await?;
+	let malformed = raw_login(base, "Transfer-Encoding: chunked\r\n\r\nno-size\r\n").await?;
+	let too_large = services
+		.client
+		.clients
+		.default
+		.post(format!("{base}{LOGIN}"))
+		.body(vec![b' '; MAX_REQUEST_SIZE.saturating_add(1)])
+		.send()
+		.await?;
+
+	assert_raw_unknown(&stalled, 504);
+	assert_raw_unknown(&malformed, 400);
+	assert_eq!(refusal(too_large).await?, (413, "M_TOO_LARGE".into()));
+
+	Ok(())
+}
+
+fn assert_raw_unknown((status, response): &(u16, String), expected: u16) {
+	assert_eq!(*status, expected, "{response}");
+	assert!(response.contains(r#"{"errcode":"M_UNKNOWN","error":""#), "{response}");
+}
+
+/// A request that comes while the server is stopping is a readable 503.
+///
+/// A preflight still succeeds then, or the browser would never send the
+/// request. The flag is set without the signal that stops the listener, and is
+/// put back before anything is judged, since the fixture claims it to shut
+/// down.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn requests_while_stopping(services: &Services, base: &str) -> Result {
+	let url = format!("{base}/_matrix/client/versions");
+	let stopping = &services.server.stopping;
+
+	stopping.store(true, Ordering::Release);
+
+	let (get, post, preflight) = join3(
+		send(services, Method::GET, &url, None),
+		send(services, Method::POST, &url, None),
+		preflight(services, &url),
+	)
+	.await;
+
+	stopping.store(false, Ordering::Release);
+
+	assert_permitted(&preflight?);
+
+	for response in [get?, post?] {
+		assert_unknown(response, 503).await?;
+	}
+
+	Ok(())
+}
+
+/// Asks what a browser asks before a request that carries a token.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn preflight(services: &Services, url: &str) -> Result<Response> {
+	let response = services
+		.client
+		.clients
+		.default
+		.request(Method::OPTIONS, url)
+		.header("origin", ORIGIN)
+		.header("access-control-request-method", "POST")
+		.header("access-control-request-headers", "authorization,content-type")
+		.send()
+		.await?;
+
+	Ok(response)
+}
+
+/// Asserts that a browser goes on to send the request it asked about.
+fn assert_permitted(preflight: &Response) {
+	let url = preflight.url();
+	let headers = preflight.headers();
+	let permits = |name: &str, item: &str| {
+		header(headers, name).is_some_and(|list| list.split(',').any(|listed| listed == item))
+	};
+
+	assert_eq!(preflight.status(), StatusCode::OK, "{url}");
+	assert!(permits("access-control-allow-origin", "*"), "{url}: {headers:?}");
+	assert!(permits("access-control-allow-methods", "POST"), "{url}: {headers:?}");
+	assert!(permits("access-control-allow-headers", "authorization"), "{url}: {headers:?}");
+	assert!(permits("access-control-allow-headers", "content-type"), "{url}: {headers:?}");
+}
+
+fn assert_cors(response: &Response) {
+	for name in CORS_HEADERS {
+		let sent = response.headers().get_all(name).iter().count();
+
+		assert_eq!(sent, 1, "{} sent {name} {sent} times", response.status());
+	}
 }
 
 /// Records the request and answers with [`STAND_IN_HEADERS`].
@@ -453,6 +693,7 @@ async fn send(
 		.clients
 		.default
 		.request(method, url)
+		.header("origin", ORIGIN)
 		.header("content-type", "application/json")
 		.body(CLIENT_BODY);
 
@@ -514,17 +755,36 @@ async fn federation_post(
 /// is appended to that header after `close`.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn raw_post(base: &str, path: &str, connection: &str) -> Result<(u16, String)> {
-	let address = base
-		.strip_prefix("http://")
-		.ok_or_else(|| err!("the base is not plain HTTP"))?;
-
+	let address = raw_address(base)?;
 	let request = format!(
 		"POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer \
 		 {USER_TOKEN}\r\nAccept-Language: en\r\nContent-Type: \
 		 application/json\r\nContent-Length: 2\r\nConnection: close{connection}\r\n\r\n{{}}"
 	);
 
-	let response = exchange(TcpStream::connect(address).await?, &request).await?;
+	raw_request(address, &request).await
+}
+
+fn raw_address(base: &str) -> Result<&str> {
+	base.strip_prefix("http://")
+		.ok_or_else(|| err!("the base is not plain HTTP"))
+}
+
+/// Post to [`LOGIN`] with a body no HTTP client would send.
+///
+/// `framing` is the rest of the request, from the header that frames the body.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn raw_login(base: &str, framing: &str) -> Result<(u16, String)> {
+	let address = raw_address(base)?;
+	let request =
+		format!("POST {LOGIN} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{framing}");
+
+	raw_request(address, &request).await
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn raw_request(address: &str, request: &str) -> Result<(u16, String)> {
+	let response = exchange(TcpStream::connect(address).await?, request).await?;
 	let status = response
 		.split(' ')
 		.nth(1)
@@ -548,6 +808,8 @@ async fn exchange(mut stream: TcpStream, request: &str) -> Result<String> {
 async fn refusal(response: Response) -> Result<(u16, String)> {
 	let status = response.status().as_u16();
 	let body: Value = response.json().await?;
+
+	field(&body, "error")?;
 
 	Ok((status, field(&body, "errcode")?.to_owned()))
 }

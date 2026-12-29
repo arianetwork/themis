@@ -4,20 +4,25 @@
 	reason = "this integration target requires one top-level test entry point"
 )]
 
-use std::{env::var, path::PathBuf, time::Duration};
+use std::{path::Path, time::Duration};
 
 use futures::future::join;
 use reqwest::Client;
 use serde_json::{Value, json};
+use tuwunel::Args;
 use tuwunel_core::{
 	Result, err,
-	ruma::{DeviceId, OwnedUserId, UserId, thirdparty::Medium},
+	ruma::{DeviceId, OwnedUserId, UserId, api::error::ErrorKind, thirdparty::Medium},
 };
 use tuwunel_service::{Services, threepid::UiaaKey, users::Register};
 
-use self::harness::{
-	CHILD_DB_ENV, CHILD_PHASE_ENV, ClaimState, DatabasePath, Registration, RegistrationConfig,
-	read_claim_state, run_child, run_server, write_claim_state,
+use self::{
+	fixture::DatabasePath,
+	harness::{
+		ClaimState, Registration, RegistrationConfig, read_claim_state, run_server,
+		write_claim_state,
+	},
+	phases::{child_phase, run_phases},
 };
 
 #[expect(dead_code)] // Only the readiness probe is used from the client harness.
@@ -26,6 +31,8 @@ mod client;
 mod fixture;
 #[path = "email_registration_claim/harness.rs"]
 mod harness;
+#[path = "fixture/phases.rs"]
+mod phases;
 
 const BURN_ATTEMPTS: usize = 5;
 const CLIENT_SECRET: &str = "email-registration-claim-secret";
@@ -59,49 +66,42 @@ struct ExternalFailure {
 /// database is reopened, then only the owner can register and bind the address.
 #[test]
 fn one_email_proof_has_one_registration_owner_across_restart() -> Result {
-	if let Ok(phase) = var(CHILD_PHASE_ENV) {
-		return email_registration_claim_child(&phase);
+	if let Some((phase, database)) = child_phase() {
+		return run_child(&phase, &database);
 	}
 
-	let claim_db = DatabasePath::new("restart");
-	let state_path = claim_db.0.with_extension("state.json");
-
-	run_child(&claim_db.0, "restart-first", Some(&state_path))?;
-	run_child(&claim_db.0, "restart-second", Some(&state_path))?;
-
-	let email_only_db = DatabasePath::new("email-only");
-
-	run_child(&email_only_db.0, "email-only", None)?;
-
-	let token_terms_db = DatabasePath::new("token-terms");
-
-	run_child(&token_terms_db.0, "token-terms", None)
+	run_case("restart", &["restart-first", "restart-second"])?;
+	run_case("email-only", &["email-only"])?;
+	run_case("token-terms", &["token-terms"])
 }
 
-fn email_registration_claim_child(phase: &str) -> Result {
-	let db_path = var(CHILD_DB_ENV)
-		.map(PathBuf::from)
-		.map_err(|e| err!("child database path is unavailable: {e}"))?;
-
+fn run_child(phase: &str, db_path: &Path) -> Result {
 	match phase {
-		| "email-only" => run_server(&db_path, &["fresh"], EMAIL_ONLY_CONFIG, email_only_phase),
+		| "email-only" => run_server(db_path, &["fresh"], EMAIL_ONLY_CONFIG, email_only_phase),
+		| "token-terms" =>
+			run_server(db_path, &["fresh"], EMAIL_TOKEN_TERMS_CONFIG, token_terms_phase),
 		| "restart-first" => {
-			let claim = run_server(&db_path, &["fresh"], EMAIL_TERMS_CONFIG, first_phase)?;
+			let claim = run_server(db_path, &["fresh"], EMAIL_TERMS_CONFIG, first_phase)?;
 
-			write_claim_state(&claim)
+			write_claim_state(db_path, &claim)
 		},
 		| "restart-second" => {
-			let claim = read_claim_state()?;
+			let claim = read_claim_state(db_path)?;
 			let exercise = async |services: &Services, client, base| {
 				second_phase(services, client, base, claim).await
 			};
 
-			run_server(&db_path, &[], EMAIL_TERMS_CONFIG, exercise)
+			run_server(db_path, &[], EMAIL_TERMS_CONFIG, exercise)
 		},
-		| "token-terms" =>
-			run_server(&db_path, &["fresh"], EMAIL_TOKEN_TERMS_CONFIG, token_terms_phase),
 		| phase => Err(err!("unknown email registration claim child phase: {phase}")),
 	}
+}
+
+fn run_case(label: &str, phases: &[&str]) -> Result {
+	let path = Args::test_database_path(format_args!("email-registration-claim-{label}"));
+	let database = DatabasePath(path);
+
+	run_phases(&database.0, phases).map(drop)
 }
 
 async fn first_phase(services: &Services, client: Client, base: String) -> Result<ClaimState> {
@@ -180,6 +180,8 @@ async fn second_phase(
 	);
 	let claimed_failure = external_failure(retry_status, &retry_response)?;
 
+	assert_eq!(claimed_failure.errcode, "M_UNAUTHORIZED", "{claimed_failure:?}");
+
 	assert_invalid_proof_liveness(services, &client, &base, &claimed_failure).await?;
 
 	let owner_user = registration_user_id(services, claim.owner.username)?;
@@ -201,8 +203,8 @@ async fn second_phase(
 
 	assert_eq!(loser_status, 401, "loser terms response: {loser_response}");
 	assert!(
-		completed(&loser_response, TERMS_STAGE),
-		"losing UIAA session must retain its terms stage: {loser_response}"
+		!completed(&loser_response, TERMS_STAGE),
+		"terms wait for the email stage: {loser_response}"
 	);
 	assert!(
 		!completed(&loser_response, EMAIL_STAGE),
@@ -244,7 +246,7 @@ async fn second_phase(
 		"verified email must bind to the claim owner"
 	);
 
-	assert_terms_first_registration(services, &client, &base).await?;
+	assert_terms_wait_for_email(services, &client, &base).await?;
 	assert_claim_boundary_failure(services, &client, &base).await?;
 
 	Ok(())
@@ -362,34 +364,44 @@ async fn invalid_proof_failure(
 	external_failure(status, &response)
 }
 
-async fn assert_terms_first_registration(
-	services: &Services,
-	client: &Client,
-	base: &str,
-) -> Result {
-	let username = "email_claim_terms_first";
-	let email = "terms-first@example.test";
+#[tracing::instrument(level = "debug", skip_all)]
+async fn assert_terms_wait_for_email(services: &Services, client: &Client, base: &str) -> Result {
+	let username = "email_claim_terms_early";
+	let email = "terms-early@example.test";
 	let sid = seed_validated(services, CLIENT_SECRET, email, 1).await?;
 	let session = begin_registration(client, base, username).await?;
 	let terms_request = registration_body(username, Some(terms_auth(&session)));
 	let (terms_status, terms_response) = post_registration(client, base, &terms_request).await?;
 
-	assert_eq!(terms_status, 401, "terms-first response: {terms_response}");
-	assert!(
-		completed(&terms_response, TERMS_STAGE),
-		"terms-first flow must retain the terms stage: {terms_response}"
-	);
-	assert!(
-		!completed(&terms_response, EMAIL_STAGE),
-		"terms-first flow must still require email: {terms_response}"
-	);
+	let refused = external_failure(terms_status, &terms_response)?;
+
+	assert_eq!(terms_status, 401, "early terms: {terms_response}");
+	assert_eq!(refused.errcode, "M_FORBIDDEN", "early terms: {terms_response}");
+	assert!(!completed(&terms_response, TERMS_STAGE), "early terms: {terms_response}");
 
 	let email_request =
 		registration_body(username, Some(email_auth(&sid, CLIENT_SECRET, Some(&session))));
 
-	let (status, response) = post_registration(client, base, &email_request).await?;
+	assert_stage_completes(client, base, EMAIL_STAGE, &email_request).await?;
+
+	let (status, response) = post_registration(client, base, &terms_request).await?;
 
 	assert_registered_and_bound(services, username, email, status, &response).await
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn assert_stage_completes(
+	client: &Client,
+	base: &str,
+	stage: &str,
+	request: &Value,
+) -> Result {
+	let (status, response) = post_registration(client, base, request).await?;
+
+	assert_eq!(status, 401, "{stage}: {response}");
+	assert!(completed(&response, stage), "{stage}: {response}");
+
+	Ok(())
 }
 
 async fn assert_claim_boundary_failure(
@@ -476,34 +488,18 @@ async fn token_terms_phase(services: &Services, client: Client, base: String) ->
 
 	let session = response_session(&initial_response)?;
 
-	let terms_request = registration_body(username, Some(terms_auth(&session)));
-	let (terms_status, terms_response) =
-		post_registration(&client, &base, &terms_request).await?;
-
-	assert_eq!(terms_status, 401, "token terms stage: {terms_response}");
-	assert!(
-		completed(&terms_response, TERMS_STAGE),
-		"token terms flow must retain the terms stage: {terms_response}"
-	);
-
 	let token_request = registration_body(username, Some(registration_token_auth(&session)));
-	let (token_status, token_response) =
-		post_registration(&client, &base, &token_request).await?;
-
-	assert_eq!(token_status, 401, "registration token stage: {token_response}");
-	assert!(
-		completed(&token_response, TERMS_STAGE),
-		"registration-token response must retain terms: {token_response}"
-	);
-	assert!(
-		completed(&token_response, REGISTRATION_TOKEN_STAGE),
-		"registration-token response must complete the token stage: {token_response}"
-	);
-
 	let email_request =
 		registration_body(username, Some(email_auth(&sid, CLIENT_SECRET, Some(&session))));
 
-	let (status, response) = post_registration(&client, &base, &email_request).await?;
+	for (stage, request) in
+		[(REGISTRATION_TOKEN_STAGE, &token_request), (EMAIL_STAGE, &email_request)]
+	{
+		assert_stage_completes(&client, &base, stage, request).await?;
+	}
+
+	let terms_request = registration_body(username, Some(terms_auth(&session)));
+	let (status, response) = post_registration(&client, &base, &terms_request).await?;
 
 	assert_registered_and_bound(services, username, email, status, &response).await
 }
@@ -547,7 +543,14 @@ async fn service_level_spent_claim_survives_full_register_failure(services: &Ser
 		})
 		.await;
 
-	register_result.expect_err("registration for a remote user must fail");
+	let error = register_result.expect_err("registration for a remote user must fail");
+
+	assert_eq!(
+		error.kind(),
+		ErrorKind::InvalidUsername,
+		"a remote user must be refused as an invalid username"
+	);
+
 	assert!(
 		!services.users.exists(&remote_user).await,
 		"failed registration must not create the remote user"
@@ -644,7 +647,7 @@ async fn seed_validated(
 		.await?;
 
 	let token = pending
-		.freshly_minted_token
+		.token_to_send
 		.as_deref()
 		.ok_or_else(|| err!("pending verification did not mint a token"))?;
 

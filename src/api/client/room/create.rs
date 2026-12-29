@@ -4,8 +4,8 @@ use axum::extract::State;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, EventEncryptionAlgorithm, Int, OwnedRoomAliasId,
-	OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, RoomVersionId, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, EventEncryptionAlgorithm, ID_MAX_BYTES, Int,
+	OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, RoomVersionId, UserId,
 	api::client::room::{
 		Visibility,
 		create_room::{
@@ -69,6 +69,10 @@ pub(crate) async fn create_room_route(
 	let initial_events = parse_initial_state(&body)?;
 
 	check_initial_member_content(&services, &initial_events)?;
+
+	if initial_events.iter().any(is_member_invite) {
+		invite_check(&services, body.sender_user(), None).await?;
+	}
 
 	// Figure out preset. We need it for preset specific events
 	let preset = body
@@ -168,7 +172,8 @@ pub(crate) async fn create_room_route(
 	if let Some(room_alias_id) = &alias {
 		apply_canonical_alias_pdu(&services, room_alias_id, sender_user, &room_id, &state_lock)
 			.boxed() // cold arm
-			.await?;
+			.await
+			.map_err(refused_state)?;
 	}
 
 	// 5. Events set by preset
@@ -181,7 +186,8 @@ pub(crate) async fn create_room_route(
 		&state_lock,
 	)
 	.boxed() // size firewall
-	.await?;
+	.await
+	.map_err(refused_state)?;
 
 	// 6. Events listed in initial_state
 	apply_initial_state_pdus(
@@ -193,12 +199,14 @@ pub(crate) async fn create_room_route(
 		&state_lock,
 	)
 	.boxed() // size firewall
-	.await?;
+	.await
+	.map_err(refused_state)?;
 
 	// 7. Events implied by name and topic
 	apply_name_and_topic_pdus(&services, &body, sender_user, &room_id, &state_lock)
 		.boxed() // size firewall
-		.await?;
+		.await
+		.map_err(refused_state)?;
 
 	drop(next_count);
 	drop(state_lock);
@@ -215,7 +223,7 @@ pub(crate) async fn create_room_route(
 
 	// if inviting anyone with room creation and invite check passes
 	if (!body.invite.is_empty() || !body.invite_3pid.is_empty())
-		&& invite_check(&services, sender_user, &room_id)
+		&& invite_check(&services, sender_user, Some(&room_id))
 			.await
 			.is_ok()
 	{
@@ -243,6 +251,18 @@ async fn reserve_alias(services: &Services, alias: &RoomAliasId) -> Result<Reser
 		.reserve_alias(alias)
 		.await?
 		.ok_or_else(|| err!(Request(RoomInUse("Room alias already exists."))))
+}
+
+/// Names a refusal by the new room's own rules as a mistake in the request.
+///
+/// The request asked for state its own power levels do not allow, so no other
+/// permission would help. The first power levels are refused only for what they
+/// say, which has a code of its own. Any other error is passed on.
+fn refused_state(error: Error) -> Error {
+	match error {
+		| Error::AuthCheck(_) => err!(Request(InvalidRoomState("{error}"))),
+		| error => error,
+	}
 }
 
 async fn apply_creator_join_pdu(
@@ -478,24 +498,7 @@ async fn apply_initial_state_pdus(
 			.await?;
 	}
 
-	if !services.config.encryption.allow || is_encrypted {
-		return Ok(());
-	}
-
-	let config = services
-		.config
-		.encryption
-		.enabled_by_default_for_room_type
-		.as_deref();
-
-	let should_encrypt = match config {
-		| Some("all") => true,
-		| Some("invite") =>
-			matches!(preset, RoomPreset::PrivateChat | RoomPreset::TrustedPrivateChat),
-		| _ => false,
-	};
-
-	if !should_encrypt {
+	if is_encrypted || !services.config.encryption.forces(preset) {
 		return Ok(());
 	}
 
@@ -578,7 +581,8 @@ async fn finalize_alias_and_directory(
 	if let Some(alias) = alias {
 		services
 			.alias
-			.set_alias_by(alias, room_id, sender_user)?;
+			.set_alias_by(alias, room_id, sender_user)
+			.await?;
 	}
 
 	// The alias is written, so its reservation ends before the publication ask.
@@ -999,6 +1003,10 @@ async fn room_alias_check(
 			))))
 		})?;
 
+	if full_room_alias.as_bytes().len().gt(&ID_MAX_BYTES) {
+		return Err!(Request(InvalidParam("Room alias is longer than {ID_MAX_BYTES} bytes.")));
+	}
+
 	if services
 		.alias
 		.resolve_local_alias(&full_room_alias)
@@ -1008,17 +1016,10 @@ async fn room_alias_check(
 		return Err!(Request(RoomInUse("Room alias already exists.")));
 	}
 
-	if let Some(info) = appservice_info {
-		if !info.aliases.is_match(full_room_alias.as_str()) {
-			return Err!(Request(Exclusive("Room alias is not in namespace.")));
-		}
-	} else if services
-		.appservice
-		.is_exclusive_alias(&full_room_alias)
-		.await
-	{
-		return Err!(Request(Exclusive("Room alias reserved by appservice.",)));
-	}
+	services
+		.alias
+		.appservice_checks(&full_room_alias, appservice_info)
+		.await?;
 
 	debug_info!("Full room alias: {full_room_alias}");
 
@@ -1102,8 +1103,14 @@ async fn can_publish_directory_check(
 fn parse_initial_state(body: &Ruma<create_room::v3::Request>) -> Result<Vec<InitialEvent>> {
 	body.initial_state
 		.iter()
-		.map(|state| Ok(state.deserialize_as_unchecked::<InitialEvent>()?))
-		.filter_ok(|event| body.name.is_none() || event.event_type != StateEventType::RoomName)
+		.map(|state| {
+			state
+				.deserialize_as_unchecked()
+				.map_err(|e| err!(Request(BadJson("Invalid initial state event: {e}"))))
+		})
+		.filter_ok(|event: &InitialEvent| {
+			body.name.is_none() || event.event_type != StateEventType::RoomName
+		})
 		.filter_ok(|event| body.topic.is_none() || event.event_type != StateEventType::RoomTopic)
 		.collect::<Result<Vec<_>>>()
 }
@@ -1116,13 +1123,16 @@ fn check_initial_member_content(services: &Services, initial_events: &[InitialEv
 		.filter(|event| event.event_type == StateEventType::RoomMember)
 		.filter(|event| !is_empty_content(event))
 		.try_for_each(|event| {
+			let invalid = |e| err!(Request(BadJson("Invalid initial member event: {e}")));
+
 			// Appending parses this too, but by then the room exists.
 			event
 				.content
 				.deserialize_as_unchecked::<RoomMemberEventContent>()
-				.map_err(|e| err!(Request(BadJson("Invalid initial member event: {e}"))))?;
+				.map_err(invalid)?;
 
-			let content = event.content.deserialize()?;
+			let content = event.content.deserialize().map_err(invalid)?;
+
 			let displayname = content
 				.get("displayname")
 				.and_then(CanonicalJsonValue::as_str);
@@ -1152,6 +1162,17 @@ async fn can_create_room_check(
 	}
 
 	Ok(())
+}
+
+fn is_member_invite(event: &InitialEvent) -> bool {
+	let membership = || {
+		event
+			.content
+			.get_field::<MembershipState>("membership")
+	};
+
+	event.event_type == StateEventType::RoomMember
+		&& matches!(membership(), Ok(Some(MembershipState::Invite)))
 }
 
 #[derive(Deserialize)]

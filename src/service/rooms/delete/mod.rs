@@ -1,9 +1,15 @@
 use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt};
-use ruma::{OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomId};
+use ruma::{OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde::{Deserialize, Serialize};
-use tuwunel_core::{Result, debug, result::LogErr, trace, utils::future::BoolExt, warn};
+use tuwunel_core::{
+	Result, debug,
+	result::LogErr,
+	trace,
+	utils::{ReadyExt, future::BoolExt},
+	warn,
+};
 
 use crate::rooms::timeline::RoomMutexGuard;
 
@@ -34,41 +40,94 @@ impl crate::Service for Service {
 }
 
 impl Service {
-	pub async fn delete_if_empty_local(&self, room_id: &RoomId, state_lock: RoomMutexGuard) {
+	/// Leaves a room for a local user, then deletes the room when no local user
+	/// is left joined or invited.
+	///
+	/// The caller has checked that `rooms.delete_after_leave` is set. Deleting
+	/// the room destroys a leave event still queued for its servers, so the last
+	/// member leaves through another server in the room, which sends the leave
+	/// on. When none takes it, the room is deleted without the others hearing
+	/// of the leave, as when the room is banned or disabled here and none is
+	/// asked. A leave too large to send, or refused by the room's policy
+	/// server, is an error, and the room stays.
+	#[tracing::instrument(
+		level = "debug",
+		skip_all,
+		fields(
+			%user_id,
+			%room_id,
+		),
+	)]
+	pub async fn leave_and_delete_if_last(
+		&self,
+		user_id: &UserId,
+		room_id: &RoomId,
+		reason: Option<String>,
+		state_lock: RoomMutexGuard,
+	) -> Result {
 		debug_assert!(
 			self.services.config.rooms.delete_after_leave,
 			"Caller must check whether rooms.delete_after_leave is configured."
 		);
 
-		let has_local_users = self
-			.services
-			.state_cache
+		// The state lock keeps out a new local member or invite until the end.
+		let state_cache = &self.services.state_cache;
+		let others_joined = state_cache
 			.local_users_in_room(room_id)
-			.boxed() // Unpin for into_future
-			.into_future()
-			.map(|(next, ..)| next.as_ref().is_some());
+			.ready_any(|other| other != user_id);
 
-		let has_local_invites = self
-			.services
-			.state_cache
+		let others_invited = state_cache
 			.local_users_invited_to_room(room_id)
-			.boxed() // Unpin for into_future
-			.into_future()
-			.map(|(next, ..)| next.as_ref().is_some());
+			.ready_any(|other| other != user_id);
 
-		if has_local_users.or(has_local_invites).await {
+		let last = !others_joined.or(others_invited).await;
+		let is_shared = || {
+			state_cache
+				.room_servers(room_id)
+				.ready_any(|server| !self.services.globals.server_is_ours(server))
+		};
+
+		// No other server is asked about a room that is banned or disabled here.
+		let metadata = &self.services.metadata;
+		let is_barred = || {
+			metadata
+				.is_banned(room_id)
+				.or(metadata.is_disabled(room_id))
+		};
+
+		let through_room = last
+			&& state_cache.is_joined(user_id, room_id).await
+			&& !is_barred().await
+			&& is_shared().await;
+
+		let membership = &self.services.membership;
+
+		if through_room {
+			membership
+				.leave_through_room(user_id, room_id, reason, &state_lock)
+				.await?;
+		} else {
+			let remote_leave_now = false;
+
+			membership
+				.leave(user_id, room_id, reason, remote_leave_now, &state_lock)
+				.await?;
+		}
+
+		if !last {
 			trace!(?room_id, "Not deleting with local joined or invited");
-			return;
+			return Ok(());
 		}
 
 		debug!(?room_id, "Preparing to delete room...");
 
-		self.services
-			.delete
-			.delete_room(room_id, false, state_lock)
+		let force = false;
+
+		self.delete_room(room_id, force, state_lock)
 			.boxed() // size firewall
-			.await
-			.expect("unhandled error during room deletion");
+			.await?;
+
+		Ok(())
 	}
 
 	pub async fn delete_room(

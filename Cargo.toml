@@ -380,7 +380,7 @@ features = [
 
 [workspace.dependencies.ruma]
 git = "https://github.com/matrix-construct/ruma"
-rev = "5bbeedc43014923c4815b1ea71d53a8f7cc29e43"
+rev = "95ea620182cbb5b2c704514c78c306d35a3178a0"
 features = [
     "__compat",
     "appservice-api-c",
@@ -423,6 +423,7 @@ features = [
     "unstable-msc4380",
     "unstable-msc4383",
     "unstable-msc4388",
+    "unstable-msc4406", # M_SENDER_IGNORED
     "unstable-msc4429", # profile updates for legacy sync
     "unstable-msc4437",
     "unstable-msc4439",
@@ -435,7 +436,7 @@ features = [
 
 [workspace.dependencies.synapse-admin-api]
 git = "https://github.com/matrix-construct/synapse-admin-api"
-rev = "84c1165014b312ec417b16acb361ef0ab60c08eb"
+rev = "c7a47c4d25b126aee0f3cb68904ce4d6627af8e4"
 features = ["server"]
 
 [workspace.dependencies.rustls]
@@ -469,9 +470,6 @@ features = [
 
 [workspace.dependencies.rustversion]
 version = "1.0"
-
-[workspace.dependencies.sanitize-filename]
-version = "0.6"
 
 [workspace.dependencies.sd-notify]
 version = "0.5"

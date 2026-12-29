@@ -6,6 +6,7 @@ mod tests;
 use std::{slice::from_ref, time::Duration};
 
 use serde::Deserialize;
+use serde_json::Value as JsonValue;
 use tuwunel_core::{jwt::dangerous::insecure_decode_claims, utils::BoolExt};
 
 use super::providers::trim_issuer;
@@ -13,8 +14,8 @@ use super::providers::trim_issuer;
 /// What an acceptable token says, from the provider's configuration and the
 /// session of the sign-in that asked for it.
 pub(super) struct Expected<'a> {
-	/// The provider's issuer, trimmed as [`trim_issuer`] does.
-	pub(super) issuer: Option<&'a str>,
+	/// The provider's issuer.
+	pub(super) issuer: Option<Issuer<'a>>,
 
 	/// Our client id at the provider.
 	pub(super) client_id: &'a str,
@@ -24,6 +25,21 @@ pub(super) struct Expected<'a> {
 
 	/// The current time since the Unix epoch.
 	pub(super) now: Duration,
+}
+
+/// The issuer a token has to name, by where its spelling comes from.
+///
+/// A discovery document gives the exact string. A configured URL does not, since
+/// parsing it adds a slash to an empty path, so there a trailing slash makes no
+/// difference.
+#[derive(Clone, Copy)]
+pub(super) enum Issuer<'a> {
+	/// The provider's discovery document publishes it, so a token spells it the
+	/// same way.
+	Published(&'a str),
+
+	/// Only the configuration names it, trimmed as [`trim_issuer`] does.
+	Configured(&'a str),
 }
 
 /// The claims of an ID token that are checked.
@@ -60,11 +76,10 @@ const EXPIRY_LEEWAY: Duration = Duration::from_mins(2);
 /// the first claim that failed, or `format` for a token that does not decode.
 pub(super) fn check_claims(token: &str, expected: &Expected<'_>) -> Result<(), &'static str> {
 	let claims = decode(token).ok_or("format")?;
-	let issued = claims
-		.iss
-		.as_deref()
-		.map(trim_issuer)
-		.is_some_and(|issuer| Some(issuer) == expected.issuer);
+	let issued = expected
+		.issuer
+		.zip(claims.iss.as_deref())
+		.is_some_and(|(issuer, iss)| issuer.is_named_by(iss));
 
 	let identified = claims.sub.is_some();
 	let audiences = claims
@@ -104,6 +119,15 @@ pub(super) fn check_claims(token: &str, expected: &Expected<'_>) -> Result<(), &
 	.map_or(Ok(()), Err)
 }
 
+impl Issuer<'_> {
+	fn is_named_by(self, iss: &str) -> bool {
+		match self {
+			| Self::Published(issuer) => iss == issuer,
+			| Self::Configured(issuer) => trim_issuer(iss) == issuer,
+		}
+	}
+}
+
 impl Audience {
 	fn as_slice(&self) -> &[String] {
 		match self {
@@ -115,6 +139,9 @@ impl Audience {
 
 /// Read the claims of a compact JWS, whose three segments are its header,
 /// claims and signature.
+///
+/// Only a JSON object holds claims. An array of their values in order would
+/// otherwise decode as well.
 fn decode(token: &str) -> Option<Claims> {
 	token
 		.split('.')
@@ -122,4 +149,8 @@ fn decode(token: &str) -> Option<Claims> {
 		.eq(&3)
 		.then(|| insecure_decode_claims(token).ok())
 		.flatten()
+		.and_then(|claims| match claims {
+			| JsonValue::Object(claims) => Claims::deserialize(claims).ok(),
+			| _ => None,
+		})
 }

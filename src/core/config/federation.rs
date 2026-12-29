@@ -139,18 +139,18 @@ pub struct Federation {
 
 	/// Enforces
 	/// [MSC4311](https://github.com/matrix-org/matrix-spec-proposals/pull/4311)
-	/// create-event validation in federated invite and knock stripped state.
+	/// validation of the state events sent with federated invites and knocks.
 	///
 	/// When enabled, an invite is rejected if its `m.room.create` event is
-	/// missing, not a full PDU, bound to a different room, or fails signature
-	/// checks, and such events are dropped from knock stripped state. When
-	/// disabled, as by default, failures are logged but tolerated for
+	/// missing, or if any of its state events is not a full PDU, belongs to a
+	/// different room, or fails signature checks, for which missing signing keys
+	/// are fetched. Such create events are dropped from knock stripped state.
+	/// When disabled, as by default, failures are logged but tolerated for
 	/// ecosystem interoperability, except that for room versions 12 and later
 	/// a create event that is missing or that clients cannot be served, or a
-	/// full PDU bound cryptographically to a different room, is always
-	/// rejected. A full PDU in knock stripped state that fails validation is
-	/// always omitted, so this setting governs only legacy stripped creates
-	/// for knocks.
+	/// full PDU of a different room, is always rejected. A full PDU in knock
+	/// stripped state that fails validation is always omitted, so this setting
+	/// governs only legacy stripped creates for knocks.
 	///
 	/// reloadable: yes
 	/// legacy: enforce_stripped_state_pdu_validation
@@ -407,7 +407,10 @@ pub struct Keys {
 	#[serde(default)]
 	pub only_query_trusted_servers: bool,
 
-	/// Limits keys requested in each trusted-server batch query.
+	/// Limits how many servers' keys are requested in each trusted-server batch
+	/// query.
+	///
+	/// A value of 0 is treated as 1.
 	///
 	/// reloadable: yes
 	/// default: 192
@@ -416,6 +419,8 @@ pub struct Keys {
 	pub trusted_server_batch_size: usize,
 
 	/// Limits simultaneous request batches when querying a trusted server.
+	///
+	/// A value of 0 is treated as 1.
 	///
 	/// reloadable: yes
 	/// default: 2
@@ -449,15 +454,14 @@ pub struct Transport {
 	#[serde(default = "default_timeout")]
 	pub timeout: u64,
 
-	/// Sets the timeout in seconds for client-initiated federation key
-	/// lookups.
+	/// Sets the longest time, in seconds, that a client's key lookup waits for
+	/// another server.
 	///
-	/// This covers `/keys/query` and `/keys/claim` against remote servers and
-	/// should be well below `federation.transport.timeout`, so an unresponsive
-	/// server does not outlast the requesting client's send deadline.
-	/// Exceeding this bound records a transient federation failure for the
-	/// remote server, making subsequent lookups back off instead of blocking
-	/// again.
+	/// This covers `/keys/query` and `/keys/claim`. A client may ask for a
+	/// shorter wait. Keep it well below `federation.transport.timeout`, so an
+	/// unresponsive server does not outlast the requesting client's send
+	/// deadline. A server that exceeds it is reported to the client as
+	/// unreachable, and nothing is recorded against it.
 	///
 	/// default: 8
 	/// legacy: federation_keys_timeout

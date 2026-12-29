@@ -1,9 +1,14 @@
+use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+
+use tuwunel_core::{Error, Result, config::Figment, result::NotFound};
 use url::Url;
 
 use super::{
 	ReturnPage::{self, Account, Complete, Device},
 	narrow_scope,
+	signing_key::{SIGNING_KEY_DB_KEY, adopt_signing_key, init_signing_key},
 };
+use crate::test_utils::fixture;
 
 const ISSUER: &str = "https://matrix.example/";
 
@@ -19,13 +24,17 @@ fn narrow_scope_keeps_known_drops_unknown() {
 
 #[test]
 fn narrow_scope_strict_rejects_unknown() {
-	narrow_scope("openid custom:x", true).unwrap_err();
-	narrow_scope("openid custom:x", false).unwrap();
+	let scope = "openid urn:matrix:client:api:* custom:x";
+
+	narrow_scope(scope, true).unwrap_err();
+	narrow_scope(scope, false).unwrap();
 }
 
 #[test]
 fn narrow_scope_accepts_unstable_device_spelling() {
-	let scope = "urn:matrix:org.matrix.msc2967.client:device:DEV0123456";
+	let scope = "urn:matrix:org.matrix.msc2967.client:api:* \
+	             urn:matrix:org.matrix.msc2967.client:device:DEV0123456";
+
 	let (_granted, device) = narrow_scope(scope, false).expect("narrows");
 
 	assert_eq!(device.as_deref(), Some("DEV0123456"));
@@ -33,14 +42,17 @@ fn narrow_scope_accepts_unstable_device_spelling() {
 
 #[test]
 fn narrow_scope_rejects_two_device_scopes() {
-	let two = "urn:matrix:client:device:AAAAAAAAAA urn:matrix:client:device:BBBBBBBBBB";
+	let two = "urn:matrix:client:api:* urn:matrix:client:device:AAAAAAAAAA \
+	           urn:matrix:client:device:BBBBBBBBBB";
 
 	narrow_scope(two, false).unwrap_err();
 }
 
 #[test]
 fn narrow_scope_accepts_base64_device_id() {
-	let scope = "urn:matrix:client:device:wjLpTLRqbqBzLs63aYaEv2Boi6cFEbbM/V+afGmU5+0";
+	let scope = "urn:matrix:client:api:* \
+	             urn:matrix:client:device:wjLpTLRqbqBzLs63aYaEv2Boi6cFEbbM/V+afGmU5+0";
+
 	let (_granted, device) = narrow_scope(scope, false).expect("narrows");
 
 	assert_eq!(device.as_deref(), Some("wjLpTLRqbqBzLs63aYaEv2Boi6cFEbbM/V+afGmU5+0"));
@@ -48,8 +60,39 @@ fn narrow_scope_accepts_base64_device_id() {
 
 #[test]
 fn narrow_scope_rejects_invalid_device_id() {
-	narrow_scope("urn:matrix:client:device:bad\"id", false).unwrap_err();
-	narrow_scope("urn:matrix:client:device:bad\\id", false).unwrap_err();
+	for id in ["", "bad\"id", "bad\\id"] {
+		let scope = format!("urn:matrix:client:api:* urn:matrix:client:device:{id}");
+
+		narrow_scope(&scope, false).unwrap_err();
+	}
+}
+
+#[test]
+fn narrow_scope_requires_the_whole_client_api() {
+	for scope in [
+		"",
+		"openid",
+		"urn:matrix:client:device:ABCDEFGHIJ",
+		"urn:matrix:client:api:",
+		"urn:matrix:client:api:read:*",
+	] {
+		narrow_scope(scope, false).unwrap_err();
+	}
+
+	for scope in ["urn:matrix:client:api:*", "urn:matrix:org.matrix.msc2967.client:api:*"] {
+		let (granted, _) = narrow_scope(scope, true).expect("one spelling is enough");
+
+		assert_eq!(granted, scope);
+	}
+}
+
+#[test]
+fn narrow_scope_drops_a_partial_api_scope() {
+	let scope = "urn:matrix:client:api:read:* urn:matrix:client:api:*";
+	let (granted, _) = narrow_scope(scope, false).expect("narrows");
+
+	assert_eq!(granted, "urn:matrix:client:api:*");
+	narrow_scope(scope, true).unwrap_err();
 }
 
 #[test]
@@ -168,6 +211,40 @@ fn return_page_url_appends_its_path_and_query() {
 		url.as_str(),
 		"https://matrix.example/base/_tuwunel/oidc/account_callback?action=a+b&device_id=D"
 	);
+}
+
+/// Only an absent OIDC signing key is generated.
+///
+/// A stored key is loaded as it is; a failed read or an undecodable row fails
+/// the load and keeps the row, so a fault never replaces the key.
+#[tokio::test]
+async fn only_an_absent_signing_key_is_generated() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let signingkey = &fixture.services.db["oidc_signingkey"];
+	let read = || signingkey.get_blocking(SIGNING_KEY_DB_KEY);
+
+	assert!(read().is_missing(), "no key is stored yet");
+
+	let generated = init_signing_key(signingkey)?;
+	let stored = read()?.to_vec();
+
+	assert_eq!(init_signing_key(signingkey)?.key_id, generated.key_id, "the stored key loads");
+
+	let fault = Error::Io(IoError::from(IoErrorKind::NotFound));
+	let adopted = adopt_signing_key(signingkey, Err::<&[u8], _>(fault));
+
+	assert!(adopted.is_err(), "a fault propagates");
+	assert_eq!(*read()?, stored, "and keeps the key");
+
+	signingkey.insert(SIGNING_KEY_DB_KEY, [0xFF_u8]);
+
+	assert!(init_signing_key(signingkey).is_err(), "an undecodable key fails the load");
+	assert_eq!(*read()?, [0xFF_u8], "and is kept");
+
+	Ok(())
 }
 
 fn matched(issuer: &str, url: &str) -> Option<ReturnPage> {

@@ -1,4 +1,4 @@
-use std::{fmt::Write, net::IpAddr};
+use std::net::IpAddr;
 
 use axum::{
 	extract::{Form, Request, State},
@@ -11,17 +11,13 @@ use itertools::Either::{Left, Right};
 use ruma::{OwnedUserId, UserId};
 use serde::Deserialize;
 use serde_json::json;
-use tuwunel_api::router::ACCOUNT_HEAD;
+use tuwunel_api::router::{ACCOUNT_HEAD, TOKEN_FIELD, error_block, provider_links, terms_block};
 use tuwunel_core::{
 	Err, Error, Result,
 	config::IdentityProvider,
 	err,
 	smallstr::SmallString,
-	utils::{
-		BoolExt,
-		hash::verify_password,
-		html::{escape as html_escape, escape_template_value},
-	},
+	utils::{hash::verify_password, html::escape as html_escape},
 	warn,
 };
 use tuwunel_service::{Services, oauth::server::ReturnPage, users::Register};
@@ -29,7 +25,7 @@ use tuwunel_service::{Services, oauth::server::ReturnPage, users::Register};
 use super::{
 	account::{
 		account_error_response, account_html_response, account_redirect_response,
-		account_sso_redirect, validate_account_action,
+		account_refusal, account_sso_redirect, validate_account_action,
 	},
 	authorization_sso_url,
 	browser_session::{session_cookie, session_token},
@@ -289,7 +285,7 @@ async fn render_submit_error(
 
 	render_page(services, view, context, Some(&msg))
 		.await
-		.map(|html| account_html_response(error.status_code(), html))
+		.map(|html| account_refusal(error, html))
 		.unwrap_or_else(|e| account_error_response(&e))
 }
 
@@ -392,24 +388,14 @@ async fn do_register(
 	// This page cannot collect a 3PID, so refuse rather than silently bypass a
 	// mandatory-email policy.
 	let token_required = services.registration_tokens.is_enabled().await;
-	let smtp = &services.config.smtp;
-	let email_required = smtp.connection_uri.is_some()
-		&& (smtp.require_email_for_registration
-			|| (token_required && smtp.require_email_for_token_registration));
-
-	if email_required {
-		return Err!(Request(Forbidden(
-			"This server requires an email to register, which this page cannot collect."
-		)));
-	}
 
 	if services
 		.config
-		.registration
-		.forbidden_usernames
-		.is_match(&username)
+		.registration_requires_email(token_required)
 	{
-		return Err!(Request(Forbidden("That username is not allowed.")));
+		return Err!(Request(Forbidden(
+			"This server requires an email to register, which this page cannot collect."
+		)));
 	}
 
 	let user_id = UserId::parse_with_server_name(&username, &services.config.server_name)
@@ -418,6 +404,17 @@ async fn do_register(
 	user_id.validate_strict().map_err(|_| {
 		err!(Request(InvalidUsername("That username contains disallowed characters.")))
 	})?;
+
+	services.users.require_local(&user_id)?;
+
+	if services
+		.config
+		.registration
+		.forbidden_usernames
+		.is_match(user_id.localpart())
+	{
+		return Err!(Request(Forbidden("That username is not allowed.")));
+	}
 
 	if services
 		.appservice
@@ -549,7 +546,7 @@ async fn render_page(
 	context: Flow<'_>,
 	error: Option<&str>,
 ) -> Result<String> {
-	let password_auth = configured_password_auth(services);
+	let password_auth = configured_password_auth(services).await;
 	let Flow::Authorization(req_id) = context else {
 		let sso_options = match context {
 			| Flow::Account { .. } | Flow::Device(_) =>
@@ -588,14 +585,27 @@ async fn render_page(
 	Ok(page)
 }
 
-fn configured_password_auth(services: &Services) -> PasswordAuth {
+async fn configured_password_auth(services: &Services) -> PasswordAuth {
+	match services.config.authentication.login.with_password {
+		| false => PasswordAuth::Disabled,
+		| true if offers_registration(services).await => PasswordAuth::Register,
+		| true => PasswordAuth::Login,
+	}
+}
+
+/// Whether this page can take a registration to its end.
+///
+/// It cannot collect an email address, so a server that requires one offers no
+/// sign-up here. The registration tokens are read only when the email requirement
+/// depends on them.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(super) async fn offers_registration(services: &Services) -> bool {
 	let config = &services.config;
 
-	match (config.authentication.login.with_password, config.allows_password_registration()) {
-		| (false, _) => PasswordAuth::Disabled,
-		| (true, false) => PasswordAuth::Login,
-		| (true, true) => PasswordAuth::Register,
-	}
+	config.allows_password_registration()
+		&& !config.registration_requires_email(false)
+		&& (!config.registration_requires_email(true)
+			|| !services.registration_tokens.is_enabled().await)
 }
 
 fn render_login(
@@ -669,7 +679,7 @@ async fn render_register(services: &Services, req_id: &str, error: Option<&str>)
 	REGISTER_HTML
 		.replace("{token_field}", token_field)
 		.replace("{req_id_enc}", &url_encode(req_id))
-		.replace("{terms}", &terms_block(services))
+		.replace("{terms}", &terms_block(services.config.registration_terms.values()))
 		.replace("{error}", &error_block(error))
 		// Fill the caller-supplied {req_id} last so it cannot smuggle a placeholder.
 		.replace("{req_id}", &html_escape(req_id))
@@ -716,10 +726,6 @@ fn sso_choices(services: &Services) -> impl Iterator<Item = ProviderChoice<'_>> 
 	}
 }
 
-/// List each provider as a link that preserves the authentication flow.
-///
-/// Names are HTML-escaped with braces encoded too, since the result is filled in
-/// before the error and context placeholders.
 fn render_sso_options<'a, I>(heading: &str, context: Flow<'_>, providers: I) -> String
 where
 	I: IntoIterator<Item = ProviderChoice<'a>>,
@@ -727,73 +733,17 @@ where
 	let query = match context {
 		| Flow::Authorization(req_id) => format!("oidc_req_id={}", url_encode(req_id)),
 		| Flow::Account { action, device_id } =>
-			format!("action={}&amp;device_id={}", url_encode(action), url_encode(device_id)),
+			format!("action={}&device_id={}", url_encode(action), url_encode(device_id)),
 		| Flow::Device(user_code) => format!("user_code={}", url_encode(user_code)),
 	};
 
-	let options = providers
-		.into_iter()
-		.map(|(id, name)| {
-			let name = escape_template_value(name);
+	let links = providers.into_iter().map(|(id, name)| {
+		let address = format!("/_tuwunel/oidc/native?{query}&idp_id={}", url_encode(id));
 
-			(url_encode(id), name)
-		})
-		.fold(String::new(), |mut out, (id, name)| {
-			write!(
-				out,
-				r#"<li><a href="/_tuwunel/oidc/native?{query}&amp;idp_id={id}">{name}</a></li>"#,
-			)
-			.ok();
+		(address, name)
+	});
 
-			out
-		});
-
-	options
-		.is_empty()
-		.is_false()
-		.then(|| {
-			format!(
-				r#"<section class="sso-options"><h2>{heading}</h2><ul>{options}</ul></section>"#
-			)
-		})
-		.unwrap_or_default()
-}
-
-fn error_block(error: Option<&str>) -> String {
-	error
-		.map(|msg| format!(r#"<p class="err">{}</p>"#, html_escape(msg)))
-		.unwrap_or_default()
-}
-
-fn terms_block(services: &Services) -> String {
-	let policies = &services.config.registration_terms;
-	if policies.is_empty() {
-		return String::new();
-	}
-
-	let links = policies
-		.values()
-		.filter_map(|policy| {
-			policy
-				.translations
-				.get("en")
-				.or_else(|| policy.translations.values().next())
-		})
-		.fold(String::new(), |mut links, translation| {
-			write!(
-				links,
-				r#"<li><a href="{}" target="_blank" rel="noopener noreferrer">{}</a></li>"#,
-				html_escape(translation.url.as_str()),
-				html_escape(&translation.name),
-			)
-			.ok();
-
-			links
-		});
-
-	format!(
-		r#"<fieldset class="terms"><legend>Terms</legend><ul>{links}</ul><label><input type="checkbox" name="accept_terms" value="on" required> I accept the terms above.</label></fieldset>"#
-	)
+	provider_links(heading, links)
 }
 
 static LOGIN_HTML: &str = const_format!(
@@ -875,9 +825,6 @@ static PASSWORD_FORM: &str = r#"<form class="auth-form" method="POST" action="/_
 				<input id="auth-password" type="password" name="password" autocomplete="current-password" required>
 				<button type="submit">Sign in</button>
 			</form>"#;
-
-static TOKEN_FIELD: &str = r#"<label for="auth-token">Registration token</label>
-				<input id="auth-token" type="text" name="registration_token" autocomplete="off" placeholder="Enter your token" required>"#;
 
 #[cfg(test)]
 mod tests {

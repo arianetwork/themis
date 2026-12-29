@@ -9,7 +9,11 @@ mod room_tags;
 #[cfg(test)]
 mod tests;
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+	borrow::Cow,
+	ops::ControlFlow::{self, Break, Continue},
+	sync::Arc,
+};
 
 use futures::{Stream, StreamExt, TryFutureExt, pin_mut};
 use ruma::{
@@ -29,12 +33,16 @@ use tuwunel_core::{
 		MutexMap, MutexMapGuard, ReadyExt, TryFutureExtExt, TryReadyExt,
 		json::is_empty_object,
 		result::{LogErr, NotFound},
-		stream::TryIgnore,
+		stream::{BroadbandExt, TryIgnore},
 	},
 };
 use tuwunel_database::{
-	Deserialized, Handle, Ignore, Interfix, Json, Map, Txn, keyval::KeyBuf, serialize_key,
+	Deserialized, Handle, Ignore, Interfix, Json, Map, Txn, deserialize_from_slice,
+	keyval::KeyBuf, serialize_key,
 };
+
+pub(crate) use self::push_rules::judged_rules;
+pub use self::room_tags::check_tag_names;
 
 /// Maximum number of push rules one account may hold.
 ///
@@ -124,6 +132,9 @@ type Pointer<'a> = (Option<&'a RoomId>, &'a UserId, &'a RoomAccountDataEventType
 ///
 /// Only the [`Pointer`] naming it marks the revision current.
 type Blob<'a> = (Option<&'a RoomId>, &'a UserId, u64, &'a RoomAccountDataEventType);
+
+/// One step of a lookup: the event found, or the event key its pointer moved to.
+type LookupStep<'a> = ControlFlow<Handle<'a>, Handle<'a>>;
 
 /// A revision's encoded [`Pointer`] and [`Blob`] keys.
 struct RevisionKeys<'a> {
@@ -488,7 +499,9 @@ where
 /// Loads a stored account data event without deserializing it.
 ///
 /// The optional room ID selects room-scoped or global account data. The lookup resolves the
-/// current secondary index entry before borrowing the raw event from storage.
+/// current secondary index entry before borrowing the raw event from storage. An update landing
+/// between those two reads deletes the event the first one named, so the lookup follows the entry
+/// to the event that replaced it. An entry naming an event that storage lacks reads as missing.
 #[implement(Service)]
 pub async fn get_raw(
 	&self,
@@ -496,16 +509,64 @@ pub async fn get_raw(
 	user_id: &UserId,
 	kind: &str,
 ) -> Result<Handle<'_>> {
-	let key = (room_id, user_id, kind.to_owned());
-	self.db
+	let pointer = serialize_key((room_id, user_id, kind))?;
+	let event_key = self
+		.db
 		.roomusertype_roomuserdataid
-		.qry(&key)
-		.and_then(|roomuserdataid| {
-			self.db
-				.roomuserdataid_accountdata
-				.get(&roomuserdataid)
-		})
-		.await
+		.get(&pointer)
+		.await?;
+
+	self.follow(&pointer, event_key).await
+}
+
+/// Reads the event a pointer named, or the one it names by now.
+///
+/// An update moves the pointer and deletes the superseded event in one
+/// transaction, so a missing event under a moved pointer was replaced, and each
+/// further step takes another update.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn follow<'a>(&'a self, pointer: &[u8], mut event_key: Handle<'a>) -> Result<Handle<'a>> {
+	loop {
+		match self.event_or_moved(pointer, event_key).await? {
+			| Break(event) => return Ok(event),
+			| Continue(moved) => event_key = moved,
+		}
+	}
+}
+
+/// Reads the event under a key, or the key its pointer has moved to since.
+///
+/// A missing event whose pointer has not moved is returned as the error, since
+/// no update accounts for it.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn event_or_moved<'a>(
+	&'a self,
+	pointer: &[u8],
+	event_key: Handle<'a>,
+) -> Result<LookupStep<'a>> {
+	let event = self
+		.db
+		.roomuserdataid_accountdata
+		.get(&event_key)
+		.await;
+
+	if !event.is_missing() {
+		return event.map(Break);
+	}
+
+	let current = self
+		.db
+		.roomusertype_roomuserdataid
+		.get(pointer)
+		.await?;
+
+	if *current == *event_key {
+		return event.map(Break);
+	}
+
+	Ok(Continue(current))
 }
 
 /// Streams account data changes after a counter value.
@@ -558,6 +619,64 @@ pub fn changes_since_fallible<'a>(
 			}
 			.map_err(|e| err!(Database("Database contains invalid account data: {e}")))
 		})
+}
+
+/// Streams a user's current account data on a room, one event of each type.
+///
+/// The pointers name what is current, so a revision an old write race left
+/// behind never shows. One replaced during the read is left out, and the next
+/// sync delivers its replacement. A deletion is given only after `since`, when
+/// the client may still hold the value from before it. A failed scan is logged
+/// and ends the stream.
+#[implement(Service)]
+pub fn current_in_room<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+	user_id: &'a UserId,
+	since: u64,
+) -> impl Stream<Item = Raw<AnyRoomAccountDataEvent>> + Send + 'a {
+	self.db
+		.roomusertype_roomuserdataid
+		.stream_prefix(&(Some(room_id), user_id, Interfix))
+		.map(LogErr::log_err)
+		.ready_take_while(Result::is_ok) // a failed cursor repeats its error without end
+		.ready_filter_map(|row| {
+			let (_, key): (Ignore, &[u8]) = row.ok()?;
+			let (_, _, count, _): (Ignore, Ignore, u64, Ignore) =
+				deserialize_from_slice(key).log_err().ok()?;
+
+			Some((count, KeyBuf::from_slice(key)))
+		})
+		.broad_filter_map(async |(count, key)| {
+			let event = self.room_event(&key).await?;
+
+			Some((count, event))
+		})
+		.ready_filter(move |(count, event)| {
+			*count > since || !is_tombstone(event.json().get().as_bytes())
+		})
+		.map(at!(1))
+}
+
+/// Reads one revision of a room's account data.
+///
+/// A missing revision is skipped silently, and any other read error is logged.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn room_event(&self, key: &[u8]) -> Option<Raw<AnyRoomAccountDataEvent>> {
+	let event = self
+		.db
+		.roomuserdataid_accountdata
+		.get(key)
+		.await
+		.optional()
+		.log_err()
+		.ok()??;
+
+	serde_json::from_slice(&event)
+		.map_err(|e| err!(Database("Database contains invalid account data: {e}")))
+		.log_err()
+		.ok()
 }
 
 /// Erases a user's account data within one MSC4025 namespace.

@@ -10,7 +10,10 @@ use ruma::{
 	api::appservice::event::push_events::v1::{
 		AnyAppserviceToDeviceEvent, DeviceLists, EphemeralData, Request as PushEventsRequest,
 	},
-	events::AnyTimelineEvent,
+	events::{
+		AnyTimelineEvent,
+		receipt::{ReceiptEvent, ReceiptType},
+	},
 	serde::Raw,
 };
 use serde::Deserialize;
@@ -25,10 +28,10 @@ use tuwunel_core::{
 };
 use tuwunel_matrix::Event;
 
-use super::SendingResult;
+use super::{SendingResult, edu_keys};
 use crate::{
 	appservice::RegistrationInfo,
-	sending::{Destination, SendingEvent, Service, TAG_PREFIX_LEN},
+	sending::{Destination, SendingEvent, Service, TAG_PREFIX_LEN, data::Key},
 };
 
 /// The appservice-injected recipient fields of a queued to-device event
@@ -92,11 +95,18 @@ type FallbackTypes = BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Vec<OneTimeKe
 /// Sorted and deduplicated before the per-device key lookups fan out.
 type Devices = SmallVec<[UserDevice; 1]>;
 
+/// Sends one appservice transaction, built from the queued `events`.
+///
+/// `keys` are the queue keys of `events`, in the same order. The transaction's
+/// ID covers every room event, EDU, to-device message and device-list change
+/// queued, rendered or not, and the keys of the EDUs. A room event enters it by
+/// its timeline ID alone, so one queued again repeats the ID an appservice may
+/// have seen.
 #[implement(Service)]
 #[tracing::instrument(
 	name = "appservice",
 	level = "debug",
-	skip(self, events),
+	skip(self, keys, events),
 	fields(
 		events = %events.len(),
 	),
@@ -104,6 +114,7 @@ type Devices = SmallVec<[UserDevice; 1]>;
 pub(super) async fn send_events_dest_appservice(
 	&self,
 	id: String,
+	keys: &[Key],
 	events: Vec<SendingEvent>,
 ) -> SendingResult {
 	let Some(info) = self
@@ -142,13 +153,15 @@ pub(super) async fn send_events_dest_appservice(
 		.ready_fold(parts, Parts::merge)
 		.await;
 
-	let txn_hash = calculate_hash(events.iter().filter_map(|e| match e {
+	let contents = events.iter().filter_map(|e| match e {
 		| SendingEvent::Edu(b)
 		| SendingEvent::ToDevice(b)
 		| SendingEvent::DeviceListChanged(b) => Some(b.as_ref()),
 		| SendingEvent::Pdu(b) => Some(b.as_ref()),
 		| SendingEvent::BadgeRefresh | SendingEvent::Flush => None,
-	}));
+	});
+
+	let txn_hash = calculate_hash(contents.chain(edu_keys(keys, &events)));
 
 	let (device_lists, device_one_time_keys_count, device_unused_fallback_key_types) = if msc3202
 	{
@@ -211,8 +224,23 @@ async fn txn_part(&self, info: &RegistrationInfo, msc3202: bool, event: &Sending
 				return Part::None;
 			};
 
-			let own_user = info.is_user_match(pdu.sender());
-			let sender = (msc3202 && own_user).then(|| pdu.sender().to_owned());
+			let sender = pdu.sender();
+
+			// A user's own membership shows the appservice already acts as them.
+			let target = pdu
+				.member_target()
+				.filter(|&target| target != sender && info.is_user_match(target));
+
+			if let Some(target) = target {
+				self.services
+					.appservice
+					.query_user(&info.registration, target)
+					.await;
+			}
+
+			let own_user = info.is_user_match(sender);
+			let counts_keys = msc3202 && own_user;
+			let sender = counts_keys.then(|| sender.to_owned());
 
 			// The appservice is the client that sent its own users' events.
 			let pdu = if own_user {
@@ -229,7 +257,9 @@ async fn txn_part(&self, info: &RegistrationInfo, msc3202: bool, event: &Sending
 			}
 
 			serde_json::from_slice::<EphemeralData>(edu)
-				.and_then(|edu| Raw::new(&edu))
+				.ok()
+				.filter(|edu| claims_readers(info, edu))
+				.and_then(|edu| Raw::new(&edu).ok())
 				.map_or(Part::None, Part::Edu)
 		},
 		| SendingEvent::ToDevice(buf) => {
@@ -263,6 +293,24 @@ async fn txn_part(&self, info: &RegistrationInfo, msc3202: bool, event: &Sending
 		},
 		| SendingEvent::BadgeRefresh | SendingEvent::Flush => Part::None,
 	}
+}
+
+/// Whether an appservice holds the reader of every private receipt in its users
+/// namespace.
+///
+/// They were checked when the receipt was queued, but the registration may have
+/// changed since.
+fn claims_readers(info: &RegistrationInfo, edu: &EphemeralData) -> bool {
+	let EphemeralData::Receipt(ReceiptEvent { content, .. }) = edu else {
+		return true;
+	};
+
+	content
+		.0
+		.values()
+		.filter_map(|receipts| receipts.get(&ReceiptType::ReadPrivate))
+		.flat_map(BTreeMap::keys)
+		.all(|reader| info.is_user_match(reader))
 }
 
 impl Parts {

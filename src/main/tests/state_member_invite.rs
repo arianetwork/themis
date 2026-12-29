@@ -4,7 +4,7 @@ use std::{net::TcpListener, pin::pin, sync::atomic::Ordering, time::Duration};
 
 use axum::http::StatusCode;
 use futures::{
-	TryStreamExt,
+	StreamExt, TryStreamExt,
 	future::{Either, ready, select, try_join},
 };
 use reqwest::{Method, Response};
@@ -71,6 +71,7 @@ const STALLED: &str = "@stalled:";
 const RETRIED: &str = "@retried:";
 const POLICY: &str = "@policy:";
 const NO_ANSWER: &str = "did not answer the invite";
+const ALIAS_NAME: &str = "initial-invite";
 const ALICE_TOKEN: &str = "state-member-invite-alice-access-token";
 const BOB_TOKEN: &str = "state-member-invite-bob-access-token";
 const BRIDGE_TOKEN: &str = "state-member-invite-bridge-access-token";
@@ -133,7 +134,8 @@ fn member_invites_sent_as_state() -> Result {
 
 /// Member invites sent as state to users on the stub reach it as invites.
 ///
-/// The state route asks the invitee's server before storing such an invite,
+/// The first case must run before the stub's key is cached. The state route
+/// asks the invitee's server before storing such an invite,
 /// since that server drops a copy it gets in a transaction while it is not in
 /// the room. An accepted invite is stored as this server built it with the
 /// stub's signature added, and a refusal reaches the client with nothing
@@ -144,6 +146,7 @@ async fn remote_invites(services: &Services, base: &str, listener: TcpListener) 
 	let alice = register(services, "alice", ALICE_TOKEN).await?;
 	let client = Client { services, base, token: ALICE_TOKEN };
 
+	listed_keys(services, &peer).await?;
 	unverified_invite(&client, &peer, UNSIGNED, "lacks the invitee server's signature").await?;
 	unverified_invite(&client, &peer, FORGED, "countersignature failed verification").await?;
 	ordinary_invite(&client, &alice, &peer).await?;
@@ -151,6 +154,7 @@ async fn remote_invites(services: &Services, base: &str, listener: TcpListener) 
 	appservice_invite(services, base, &peer).await?;
 	disabled_room_invite(&client, &peer).await?;
 	parked_invite(&client, &peer).await?;
+	initial_invite_allowed(&client).await?;
 	delayed_invite(&client, &alice, &peer).await?;
 	delayed_refusal(&client, &peer).await?;
 	stalled_invite(&client, &alice, &peer).await?;
@@ -186,6 +190,37 @@ async fn notarized_invite(services: &Services, base: &str, listener: TcpListener
 
 	assert!(unlisted_key.is_err(), "{UNLISTED} got the decoy's key");
 	assert!(!decoy_cached, "the decoy's document was cached");
+
+	Ok(())
+}
+
+/// A server's key document is fetched once for a set of key IDs, and only when
+/// none of them is held.
+///
+/// The set holds the keys of the document that are listed, whichever ID is
+/// first. A set naming no held key fetches again, though another key of the
+/// server is held.
+async fn listed_keys(services: &Services, peer: &Peer) -> Result {
+	let key_id = <&ServerSigningKeyId>::try_from;
+	let (policy, unpublished) = (key_id(POLICY_KEY_ID)?, key_id(UNPUBLISHED_KEY_ID)?);
+	let published = key_id(KEY_ID)?;
+	let cases = [
+		(&[policy, unpublished, published][..], &[KEY_ID][..], 1),
+		(&[policy, published], &[KEY_ID], 1),
+		(&[policy, unpublished], &[], 2),
+	];
+
+	for (listed, expected, fetches) in cases {
+		let keys = services
+			.server_keys
+			.get_pubkeys_for(&peer.name, listed.iter().copied())
+			.await;
+
+		let fetched = peer.key_fetches.load(Ordering::Relaxed);
+
+		assert!(keys.keys().eq(expected), "{listed:?} gave {keys:?}");
+		assert_eq!(fetched, fetches, "fetches after {listed:?}");
+	}
 
 	Ok(())
 }
@@ -469,6 +504,27 @@ async fn parked_invite(client: &Client<'_>, peer: &Peer) -> Result {
 	received(peer).map(drop)
 }
 
+/// A non-admin's room may start with an invite while invites are not blocked.
+///
+/// The invitee is local, since an initial invite does not federate.
+async fn initial_invite_allowed(client: &Client<'_>) -> Result {
+	let bob = register(client.services, "bob", BOB_TOKEN).await?;
+	let body = json!({ "initial_state": [initial_member(bob.as_str(), "invite")] });
+	let room_id = client.create_room(&body).await?;
+
+	assert_invited(client.services, &room_id, &bob).await;
+
+	Ok(())
+}
+
+fn initial_member(user_id: &str, membership: &str) -> Value {
+	json!({
+		"type": "m.room.member",
+		"state_key": user_id,
+		"content": { "membership": membership },
+	})
+}
+
 /// A delayed member invite to a user on the stub reaches it when sent.
 ///
 /// The delayed send goes through the invite handshake, since an invite only
@@ -597,16 +653,65 @@ async fn delayed_stalled_invite(client: &Client<'_>, peer: &Peer) -> Result {
 /// The block covers the state route as it covers `/invite` and `createRoom`,
 /// since that route would otherwise let a non-admin invite anyone.
 async fn non_admin_invite_refused(services: &Services, base: &str) -> Result {
-	register(services, "alice", ALICE_TOKEN).await?;
-
-	let bob = register(services, "bob", BOB_TOKEN).await?;
-	let bob = bob.as_str();
+	let alice = register(services, "alice", ALICE_TOKEN).await?;
+	let bob_id = register(services, "bob", BOB_TOKEN).await?;
+	let bob = bob_id.as_str();
 	let client = Client { services, base, token: ALICE_TOKEN };
 	let room_id = client.create_room(&json!({})).await?;
 	let body = json!({ "membership": "invite" });
 	let response = put_invite(&client, &room_id, bob, "", &body).await?;
 
-	refused(response, services, &room_id, bob).await
+	refused(response, services, &room_id, bob).await?;
+	initial_invite_refused(&client, &alice, &bob_id).await
+}
+
+/// A non-admin's room cannot start with an invite while invites are blocked.
+///
+/// The refusal comes before anything is stored, so no room is left behind and
+/// the alias stays free. The server accepts the creator's own join and ignores
+/// the `invite` list. An admin can send the same initial invite.
+async fn initial_invite_refused(client: &Client<'_>, alice: &UserId, bob: &UserId) -> Result {
+	let services = client.services;
+	let rooms = async || services.metadata.iter_ids().count().await;
+	let inviting = json!({
+		"room_alias_name": ALIAS_NAME,
+		"initial_state": [initial_member(bob.as_str(), "invite")],
+	});
+
+	let before = rooms().await;
+	let response = client
+		.post_url(&client.url("createRoom"), &inviting)
+		.await?;
+
+	let refusal = answered(response, StatusCode::FORBIDDEN).await?;
+
+	assert_eq!(refusal["errcode"], "M_FORBIDDEN", "{refusal}");
+	assert_eq!(rooms().await, before, "a room was stored");
+
+	let joining = json!({ "initial_state": [initial_member(alice.as_str(), "join")] });
+
+	client
+		.create_room(&joining)
+		.await
+		.expect("the creator's own join is accepted");
+
+	let room_id = client
+		.create_room(&json!({ "invite": [bob] }))
+		.await
+		.expect("an invite list is accepted");
+
+	assert!(absent(services, &room_id, bob.as_str()).await, "the listed invite was stored");
+
+	services.admin.make_user_admin(alice).await?;
+
+	let room_id = client
+		.create_room(&inviting)
+		.await
+		.expect("an admin's initial invite is accepted");
+
+	assert_invited(services, &room_id, bob).await;
+
+	Ok(())
 }
 
 /// Sends a member invite as state through the client API.
@@ -650,6 +755,20 @@ async fn absent(services: &Services, room_id: &RoomId, user_id: &str) -> bool {
 		.room_state_get(room_id, &StateEventType::RoomMember, user_id)
 		.await
 		.is_missing()
+}
+
+/// Asserts the user's membership in the room is an invite.
+///
+/// A failed read or any other membership fails the assertion.
+async fn assert_invited(services: &Services, room_id: &RoomId, user_id: &UserId) {
+	let membership = services
+		.state_accessor
+		.get_member(room_id, user_id)
+		.await
+		.map(|content| content.membership)
+		.ok();
+
+	assert_eq!(membership, Some(MembershipState::Invite), "{user_id} in {room_id}");
 }
 
 /// Takes the latest invite the stub was sent.

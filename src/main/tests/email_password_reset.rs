@@ -8,8 +8,11 @@ use tuwunel_core::{
 	ruma::exports::serde::{Deserialize, Serialize},
 };
 
-#[expect(dead_code)] // Only the readiness probe is used from the client harness.
+#[expect(dead_code)]
+// Only registration and the readiness probe are used from the client harness.
 mod client;
+#[path = "fixture/config.rs"]
+mod config;
 #[expect(dead_code)] // Only `boot_with` is used from the boot fixture.
 mod fixture;
 #[path = "email_password_reset/harness.rs"]
@@ -17,6 +20,10 @@ mod harness;
 #[path = "email_password_reset/http.rs"]
 mod http;
 mod jwt;
+#[path = "fixture/phases.rs"]
+mod phases;
+#[path = "email_password_reset/requests.rs"]
+mod requests;
 #[path = "email_password_reset/scenarios.rs"]
 mod scenarios;
 mod smtp;

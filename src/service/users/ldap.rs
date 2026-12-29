@@ -1,6 +1,6 @@
 #![cfg(feature = "ldap")]
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use ldap3::{
 	Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchOptions, dn_escape,
@@ -8,7 +8,9 @@ use ldap3::{
 };
 use ruma::UserId;
 use tokio::{fs::read as read_file, task::JoinHandle};
-use tuwunel_core::{Result, debug, defer, err, error, implement, result::LogErr, trace};
+use tuwunel_core::{
+	Err, Result, debug, defer, err, error, implement, itertools::Itertools, result::LogErr, trace,
+};
 
 /// Cap LDAP connection setup so a hung directory cannot pin a login attempt.
 const CONN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -17,15 +19,44 @@ const CONN_TIMEOUT: Duration = Duration::from_secs(10);
 /// scan the whole subtree unbounded.
 const SEARCH_TIMELIMIT: i32 = 10;
 
+/// Finds the DN a user binds as, and whether the directory calls the user an
+/// admin.
+///
+/// A `{username}` template in `bind_dn` gives the DN without a search, and the
+/// admin flag is then always false. Otherwise the directory is searched: nobody
+/// by the name is `None`, and more than one match is an error.
+#[implement(super::Service)]
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(
+		%user_id,
+	)
+)]
+pub async fn find_ldap_user(&self, user_id: &UserId) -> Result<Option<(String, bool)>> {
+	if let Some(user_dn) = self.ldap_bind_dn(user_id.localpart()) {
+		return Ok(Some((user_dn, false)));
+	}
+
+	debug!("Searching user in LDAP");
+
+	let dns = self.search_ldap(user_id).await?;
+
+	if dns.len() >= 2 {
+		return Err!(Ldap("LDAP search returned two or more results"));
+	}
+
+	let entry = dns.into_iter().next();
+
+	Ok(entry)
+}
+
 /// Performs a LDAP search for the given user.
 ///
 /// Returns the list of matching users, with a boolean for each result set
 /// to true if the user is an admin.
 #[implement(super::Service)]
 pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>> {
-	let localpart = user_id.localpart().to_owned();
-	let lowercased_localpart = localpart.to_lowercase();
-
 	let config = &self.services.config.ldap;
 
 	let (driver, mut ldap) = self.ldap_connect(user_id.as_str()).await?;
@@ -47,76 +78,22 @@ pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>>
 		| (..) => {},
 	}
 
-	let attr = [&config.uid_attribute];
+	let users = self
+		.search_entries(&mut ldap, &config.base_dn, &config.filter, user_id)
+		.await?;
 
-	let escaped_localpart = ldap_escape(&lowercased_localpart);
+	let admin_base_dn = if config.admin_base_dn.is_empty() {
+		&config.base_dn
+	} else {
+		&config.admin_base_dn
+	};
 
-	let user_filter = &config
-		.filter
-		.replace("{username}", &escaped_localpart);
-
-	ldap.with_search_options(SearchOptions::new().timelimit(SEARCH_TIMELIMIT));
-
-	let (entries, _result) = ldap
-		.search(&config.base_dn, Scope::Subtree, user_filter, &attr)
-		.await
-		.and_then(ldap3::SearchResult::success)
-		.inspect(|(entries, result)| trace!(?entries, ?result, "LDAP Search"))
-		.map_err(|e| {
-			error!(?attr, ?user_filter, %e, "LDAP search error");
-			err!(Ldap("LDAP search failed"))
-		})?;
-
-	let mut dns: HashMap<String, bool> = entries
-		.into_iter()
-		.filter_map(|entry| {
-			let search_entry = SearchEntry::construct(entry);
-			debug!(?search_entry, "LDAP search entry");
-			search_entry
-				.attrs
-				.get(&config.uid_attribute)
-				.is_some_and(|ids| {
-					ids.contains(&localpart) || ids.contains(&lowercased_localpart)
-				})
-				.then_some((search_entry.dn, false))
-		})
-		.collect();
-
-	if !config.admin_filter.is_empty() {
-		let admin_base_dn = if config.admin_base_dn.is_empty() {
-			&config.base_dn
-		} else {
-			&config.admin_base_dn
-		};
-
-		let admin_filter = &config
-			.admin_filter
-			.replace("{username}", &escaped_localpart);
-
-		ldap.with_search_options(SearchOptions::new().timelimit(SEARCH_TIMELIMIT));
-
-		let (admin_entries, _result) = ldap
-			.search(admin_base_dn, Scope::Subtree, admin_filter, &attr)
-			.await
-			.and_then(ldap3::SearchResult::success)
-			.inspect(|(entries, result)| trace!(?entries, ?result, "LDAP Admin Search"))
-			.map_err(|e| {
-				error!(?attr, ?admin_filter, %e, "LDAP admin search error");
-				err!(Ldap("LDAP admin search failed"))
-			})?;
-
-		dns.extend(admin_entries.into_iter().filter_map(|entry| {
-			let search_entry = SearchEntry::construct(entry);
-			debug!(?search_entry, "LDAP search entry");
-			search_entry
-				.attrs
-				.get(&config.uid_attribute)
-				.is_some_and(|ids| {
-					ids.contains(&localpart) || ids.contains(&lowercased_localpart)
-				})
-				.then_some((search_entry.dn, true))
-		}));
-	}
+	let admins = if config.admin_filter.is_empty() {
+		Vec::new()
+	} else {
+		self.search_entries(&mut ldap, admin_base_dn, &config.admin_filter, user_id)
+			.await?
+	};
 
 	ldap.unbind().await.map_err(|e| {
 		error!(%e, "LDAP unbind error");
@@ -125,7 +102,88 @@ pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>>
 
 	driver.await.log_err().ok();
 
-	Ok(dns.drain().collect())
+	// An entry both searches find is an admin's, so the admins come first.
+	let dns = admins
+		.into_iter()
+		.map(|dn| (dn, true))
+		.chain(users.into_iter().map(|dn| (dn, false)))
+		.unique_by(|(dn, _)| dn.clone())
+		.collect();
+
+	Ok(dns)
+}
+
+/// Lists the entries under a base that match a filter and name the user.
+///
+/// Directories commonly ignore case where this server does not, so the entries
+/// they return are checked again here.
+#[implement(super::Service)]
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(
+		%base_dn,
+		%user_id,
+	)
+)]
+async fn search_entries(
+	&self,
+	ldap: &mut Ldap,
+	base_dn: &str,
+	filter: &str,
+	user_id: &UserId,
+) -> Result<Vec<String>> {
+	let uid_attribute = &self.services.config.ldap.uid_attribute;
+	let localpart = user_id.localpart();
+	let lowercased = localpart.to_lowercase();
+	let filter = named_filter(filter, uid_attribute, localpart, &lowercased);
+	let is_named = |id: &String| id == localpart || *id == lowercased;
+
+	ldap.with_search_options(SearchOptions::new().timelimit(SEARCH_TIMELIMIT));
+
+	let (entries, _result) = ldap
+		.search(base_dn, Scope::Subtree, &filter, [uid_attribute])
+		.await
+		.and_then(ldap3::SearchResult::success)
+		.inspect(|(entries, result)| trace!(?entries, ?result, "LDAP Search"))
+		.map_err(|e| {
+			error!(%base_dn, %filter, %e, "LDAP search error");
+			err!(Ldap("LDAP search failed"))
+		})?;
+
+	let dns = entries
+		.into_iter()
+		.map(SearchEntry::construct)
+		.inspect(|entry| debug!(?entry, "LDAP search entry"))
+		.filter(|entry| {
+			entry
+				.attrs
+				.get(uid_attribute)
+				.is_some_and(|ids| ids.iter().any(is_named))
+		})
+		.map(|entry| entry.dn)
+		.collect();
+
+	Ok(dns)
+}
+
+/// Narrows a configured filter to the entries holding a user's name.
+///
+/// Without this a broad filter returns the whole subtree, which directories
+/// refuse past a size limit. A filter may be configured without its outer
+/// parentheses, but not nested without them.
+fn named_filter(filter: &str, uid_attribute: &str, localpart: &str, lowercased: &str) -> String {
+	let localpart = ldap_escape(localpart);
+	let lowercased = ldap_escape(lowercased);
+	let filter = filter.replace("{username}", &lowercased);
+	let (open, close) = match filter.starts_with('(') {
+		| true => ("", ""),
+		| false => ("(", ")"),
+	};
+
+	format!(
+		"(&{open}{filter}{close}(|({uid_attribute}={localpart})({uid_attribute}={lowercased})))"
+	)
 }
 
 #[implement(super::Service)]
@@ -201,12 +259,12 @@ async fn ldap_connect(&self, principal: &str) -> Result<(JoinHandle<()>, Ldap)> 
 	Ok((driver, ldap))
 }
 
-/// Builds the user bind DN by substituting the escaped localpart into the
-/// configured `bind_dn` template, or `None` when no `{username}` template is
-/// set.
+/// Builds a user's bind DN from the configured `bind_dn` template.
+///
+/// The localpart is lowercased, escaped and put in place of `{username}`. It
+/// is `None` when `bind_dn` lacks the variable.
 #[implement(super::Service)]
-#[must_use]
-pub fn ldap_bind_dn(&self, localpart: &str) -> Option<String> {
+fn ldap_bind_dn(&self, localpart: &str) -> Option<String> {
 	self.services
 		.server
 		.config
@@ -214,5 +272,8 @@ pub fn ldap_bind_dn(&self, localpart: &str) -> Option<String> {
 		.bind_dn
 		.as_ref()
 		.filter(|template| template.contains("{username}"))
-		.map(|template| template.replace("{username}", &dn_escape(localpart)))
+		.map(|template| template.replace("{username}", &dn_escape(localpart.to_lowercase())))
 }
+
+#[cfg(test)]
+mod tests;

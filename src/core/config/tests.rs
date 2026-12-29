@@ -1,14 +1,22 @@
 mod antispam;
 mod baseline;
+mod encryption;
 mod hierarchy;
+mod identity_provider;
 mod livekit;
+mod refresh_token;
+mod registration_terms;
 mod sso_callback;
+mod support_contact;
 
 use std::{
 	cell::RefCell,
+	env::temp_dir,
 	fmt::Debug,
+	fs::{remove_file, write},
 	io::{Result as IoResult, Write},
 	net::IpAddr,
+	process::id,
 	sync::{Arc, Mutex, Once},
 };
 
@@ -36,6 +44,14 @@ use crate::{
 	matrix::MAX_PREV_EVENTS,
 	utils::hash::{password, verify_password},
 };
+
+const INVALID_LIVEKIT_URLS: [&str; 5] = [
+	"livekit.example.org",
+	"https:livekit.example.org",
+	"http://livekit.example.org",
+	"https://",
+	"",
+];
 
 thread_local! {
 	static CAPTURE: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
@@ -130,6 +146,57 @@ fn smtp_password_over_bare_smtp_is_warned() {
 		result.expect("a warning rather than a refusal");
 		assert_eq!(logs.contains("tls=required"), warned, "{uri}: {logs}");
 		assert!(!logs.contains(SECRET), "{uri} leaked the password: {logs}");
+	}
+}
+
+/// A reload may not add, change or remove the SMTP relay, nor change its sender.
+///
+/// The mail transport is built once at startup. The section's other settings
+/// are read live, so they reload, and the refusal never repeats the password.
+#[test]
+fn smtp_relay_change_needs_a_restart() {
+	const SECRET: &str = "smtp-secret-sentinel";
+
+	let config = |smtp: &str| {
+		let well_known = "[global.well_known]\nclient = \"https://matrix.example.com\"\n";
+		let toml = format!("{well_known}[global.smtp]\n{smtp}");
+
+		config_from_toml(&toml).expect("the config should parse")
+	};
+
+	let relay = |host: &str, sender: &str| {
+		format!(
+			"connection_uri = \"smtps://user:{SECRET}@{host}\"\nsender = \
+			 \"{sender}@example.com\"\n"
+		)
+	};
+
+	let none = config("");
+	let relayed = config(&relay("mail.example.com", "noreply"));
+	let moved = config(&relay("other.example.com", "noreply"));
+	let renamed = config(&relay("mail.example.com", "matrix"));
+	let filtered = config(&format!(
+		"{}forbidden_email_domains = [\"^example[.]org$\"]\nrequire_email_for_registration = \
+		 true\n",
+		relay("mail.example.com", "noreply")
+	));
+
+	for (row, old, new, valid) in [
+		("added", &none, &relayed, false),
+		("removed", &relayed, &none, false),
+		("another relay", &relayed, &moved, false),
+		("another sender", &relayed, &renamed, false),
+		("unchanged", &relayed, &relayed, true),
+		("never set", &none, &none, true),
+		("live settings", &relayed, &filtered, true),
+	] {
+		let result = reload(old, new);
+
+		if let Err(error) = &result {
+			assert!(!error.to_string().contains(SECRET), "{row} leaked the password");
+		}
+
+		assert_verdict(row, result, valid, "smtp");
 	}
 }
 
@@ -508,6 +575,72 @@ fn assert_warns(toml: &str, needle: &str) {
 
 	result.expect("a warning rather than a refusal");
 	assert!(logs.contains(needle), "{logs}");
+}
+
+#[test]
+fn an_emergency_password_that_is_no_password_is_refused() {
+	for value in ["", "*"] {
+		let toml = format!("[global.authentication]\nemergency_password = \"{value}\"\n");
+
+		assert_refused(&toml, "authentication.emergency_password");
+	}
+
+	let toml = "[global.authentication]\nemergency_password = \"**\"\n";
+	let config = config_from_toml(toml).expect("the config should parse");
+
+	check(&config).expect("any other password should pass");
+}
+
+/// A configured token outside the specification's grammar works.
+///
+/// The warning names its setting and never the token, which is a secret.
+#[test]
+fn a_registration_token_outside_the_grammar_is_warned() {
+	const WARNING: &str = "some clients may not accept";
+
+	let path = temp_dir().join(format!("tuwunel-registration-token-grammar.{}", id()));
+	let long = "a".repeat(65);
+	let toml = format!("[global.registration]\ntoken_file = '{}'\n", path.display());
+
+	for (token, warned) in [("a.b_c~d-9", false), ("hunter&2", true), (&long, true)] {
+		let inline = format!("[global.registration]\ntoken = '{token}'\n");
+		let (result, logs) = check_toml(&inline);
+
+		result.expect("any token but an empty one passes");
+		assert_eq!(logs.contains(WARNING), warned, "{token}: {logs}");
+		assert_eq!(logs.contains("`registration.token`"), warned, "{token}: {logs}");
+		assert!(!logs.contains(token), "{logs}");
+
+		write(&path, format!("fine {token}\n")).expect("token file written");
+
+		let (result, logs) = check_toml(&toml);
+
+		result.expect("a token file with any text passes");
+		assert_eq!(logs.contains("holds tokens that work"), warned, "{token}: {logs}");
+		assert!(!warned || logs.contains("irregular=1"), "{token}: {logs}");
+		assert!(!logs.contains(token), "{logs}");
+	}
+
+	remove_file(&path).expect("token file removed");
+}
+
+#[test]
+fn a_blank_registration_token_file_is_warned() {
+	let path = temp_dir().join(format!("tuwunel-registration-token-file.{}", id()));
+	let toml = format!("[global.registration]\ntoken_file = '{}'\n", path.display());
+
+	for (text, warned) in [("\n", true), (" \t\r\n", true), ("token\n", false)] {
+		write(&path, text).expect("token file written");
+
+		let (result, logs) = check_toml(&toml);
+
+		result.expect("a token file with any text passes");
+		assert_eq!(logs.contains("holds only whitespace"), warned, "{text:?}: {logs}");
+	}
+
+	write(&path, "").expect("token file written");
+	assert_refused(&toml, "registration.token_file");
+	remove_file(&path).expect("token file removed");
 }
 
 // A pattern of bare dots is the any-character idiom, not a name typed by mistake.
@@ -1302,15 +1435,8 @@ fn livekit_url_accepts_https_or_an_unset_option() {
 #[test]
 fn livekit_url_rejects_invalid_addresses_on_startup_and_reload() {
 	let unset = default_config();
-	let values = [
-		"livekit.example.org",
-		"https:livekit.example.org",
-		"http://livekit.example.org",
-		"https://",
-		"",
-	];
 
-	for value in values {
+	for value in INVALID_LIVEKIT_URLS {
 		let toml = format!("[global.well_known]\nlivekit_url = \"{value}\"\n");
 		let config = config_from_toml(&toml).expect("LiveKit URL config should parse");
 
@@ -1332,10 +1458,104 @@ fn rtc_transports_accept_a_livekit_entry() {
 	.expect("a livekit transport should be accepted");
 }
 
-fn check_rtc_transport(entry: &str) -> Result {
-	let toml = format!("[global.well_known]\nrtc_transports = [{entry}]\n");
+fn check_rtc_transport(entry: &str) -> Result { check_rtc_transports(entry).0 }
 
-	check_toml(&toml).0
+fn check_rtc_transports(entries: &str) -> (Result, String) {
+	let toml = format!("[global.well_known]\nrtc_transports = [{entries}]\n");
+
+	check_toml(&toml)
+}
+
+/// A LiveKit entry's keys that clients are never sent are warned about by
+/// name, without their values, which may be secrets.
+///
+/// A custom type keeps every key, so none of its keys is named.
+#[test]
+fn rtc_transports_warn_about_keys_clients_are_not_sent() {
+	const WARNING: &str = "keys that clients are never sent";
+
+	let logs = rtc_transport_logs(
+		r#"
+		{ type = "org.example.sfu", server_name = "custom.example.org", region = "eu" },
+		{ type = "livekit", livekit_service_uri = "https://misspelled.example.org" },
+		{ type = "m.livekit", url = "wss://lk.example.org", server_name = "sfu.example.org" }
+		"#,
+	);
+
+	assert_eq!(logs.matches(WARNING).count(), 2, "one warning per LiveKit entry: {logs}");
+	assert!(logs.contains("keys=livekit_service_uri"), "the misspelled key: {logs}");
+	assert!(logs.contains("keys=server_name"), "the key LiveKit entries lack: {logs}");
+
+	for value in ["misspelled.example.org", "sfu.example.org", "custom.example.org"] {
+		assert!(!logs.contains(value), "{value} is not logged: {logs}");
+	}
+
+	assert_documented_entries_lack(WARNING);
+}
+
+fn rtc_transport_logs(entries: &str) -> String {
+	let (result, logs) = check_rtc_transports(entries);
+
+	result.expect("the transports should be accepted");
+	logs
+}
+
+/// Asserts that no `rtc_transports` entry the documentation gives draws a
+/// warning.
+///
+/// Each is checked alone, so a failure names the entry that drew it.
+#[track_caller]
+fn assert_documented_entries_lack(warning: &str) {
+	let entries = [
+		r#"{ type = "livekit", url = "wss://lk.example.org" }"#,
+		r#"{ type = "m.livekit", url = "wss://lk.example.org" }"#,
+		r#"{ type = "livekit", livekit_service_url = "https://lk.example.org" }"#,
+	];
+
+	for entry in entries {
+		let logs = rtc_transport_logs(entry);
+
+		assert!(!logs.contains(warning), "{entry} is as documented: {logs}");
+	}
+}
+
+/// A LiveKit entry's token service URL that is not an absolute `https://` one
+/// with a host is warned about.
+///
+/// Both LiveKit types are checked, since each holds the URL in its own struct.
+#[test]
+fn rtc_transports_warn_about_a_service_url_that_is_not_https() {
+	const WARNING: &str = "livekit_service_url is not an absolute https:// URL";
+
+	let entries = |value: &str| {
+		let service = format!(r#"livekit_service_url = "{value}""#);
+		let legacy = format!(r#"{{ type = "livekit", {service} }}"#);
+		let current =
+			format!(r#"{{ type = "m.livekit", url = "wss://lk.example.org", {service} }}"#);
+
+		[legacy, current]
+	};
+
+	for value in INVALID_LIVEKIT_URLS {
+		let field = format!("livekit_service_url=\"{value}\"");
+
+		for entry in entries(value) {
+			let logs = rtc_transport_logs(&entry);
+
+			assert!(logs.contains(WARNING), "{entry} is warned about: {logs}");
+			assert!(logs.contains(&field), "{entry} is warned about by its URL: {logs}");
+		}
+	}
+
+	for value in ["https://lk.example.org", "Https://lk.example.org/jwt"] {
+		for entry in entries(value) {
+			let logs = rtc_transport_logs(&entry);
+
+			assert!(!logs.contains(WARNING), "{entry} is usable: {logs}");
+		}
+	}
+
+	assert_documented_entries_lack(WARNING);
 }
 
 #[test]

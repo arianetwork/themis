@@ -6,6 +6,7 @@
 use std::{
 	borrow::Cow,
 	fmt::{self, Display, Write},
+	net::Ipv4Addr,
 };
 
 use http::Uri;
@@ -29,6 +30,19 @@ pub fn url_encode(s: &str) -> String {
 
 			out
 		})
+}
+
+/// Whether a URL is an absolute `https://` one with a host, as written.
+///
+/// Parsing alone also accepts a slashless `https:host`, which a browser
+/// resolves against the page it is on.
+#[must_use]
+pub fn is_https_url(value: &str) -> bool {
+	let has_https_prefix = value
+		.split_once("://")
+		.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+
+	has_https_prefix && Url::parse(value).is_ok_and(|url| url.has_host())
 }
 
 /// Whether a redirect URI is named by an entry in `allowed`.
@@ -107,11 +121,17 @@ pub fn hostname_matches_domain(hostname: &str, domain: &str) -> bool {
 /// Whether a URL's host names the loopback interface.
 ///
 /// That is any IPv4 or IPv6 loopback address (RFC 8252 §7.3) or the domain
-/// `localhost` (§8.3), compared without regard to case.
+/// `localhost` (§8.3), compared without regard to case. A scheme the URL
+/// standard does not name special leaves an IPv4 host as a domain, so a domain
+/// that is a dotted-decimal address is read as one.
 #[must_use]
 pub fn is_loopback(url: &Url) -> bool {
 	match url.host() {
-		| Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+		| Some(Host::Domain(domain)) =>
+			domain.eq_ignore_ascii_case("localhost")
+				|| domain
+					.parse()
+					.is_ok_and(|ip: Ipv4Addr| ip.is_loopback()),
 		| Some(Host::Ipv4(ip)) => ip.is_loopback(),
 		| Some(Host::Ipv6(ip)) => ip.is_loopback(),
 		| None => false,

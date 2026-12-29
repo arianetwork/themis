@@ -18,7 +18,8 @@ use ruma::{
 use serde_json::value::RawValue as RawJsonValue;
 use tokio::time::{Instant, timeout_at};
 use tuwunel_core::{
-	debug, debug_error, debug_warn, error, implement, info, result::FlatOk, trace, warn,
+	debug, debug_error, debug_warn, error, implement, info, result::FlatOk, trace,
+	utils::IterStream, warn,
 };
 
 use super::key_exists;
@@ -204,12 +205,18 @@ where
 async fn acquire_origin(
 	&self,
 	origin: OwnedServerName,
-	mut key_ids: Vec<OwnedServerSigningKeyId>,
+	key_ids: Vec<OwnedServerSigningKeyId>,
 	timeout: Instant,
 ) -> (OwnedServerName, Vec<OwnedServerSigningKeyId>) {
-	match timeout_at(timeout, self.server_request(&origin)).await {
-		| Err(e) => debug_warn!(?origin, "timed out: {e}"),
-		| Ok(Err(e)) => debug_error!(?origin, "{e}"),
+	let key_ids = match timeout_at(timeout, self.server_request(&origin)).await {
+		| Err(e) => {
+			debug_warn!(?origin, error = %e, "Request for server keys timed out");
+			key_ids
+		},
+		| Ok(Err(e)) => {
+			debug_error!(?origin, error = %e, "Request for server keys failed");
+			key_ids
+		},
 		| Ok(Ok(server_keys)) => {
 			trace!(
 				%origin,
@@ -218,16 +225,25 @@ async fn acquire_origin(
 				"received server_keys"
 			);
 
-			self.add_signing_keys(server_keys.clone()).await;
-			key_ids.retain(|key_id| !key_exists(&server_keys, key_id));
+			let key_ids = key_ids
+				.into_iter()
+				.filter(|key_id| !key_exists(&server_keys, key_id))
+				.collect();
+
+			self.cache_signing_keys(server_keys).await;
+			key_ids
 		},
-	}
+	};
 
 	(origin, key_ids)
 }
 
+/// Asks trusted servers in turn for the keys in `batch` and returns any keys
+/// still missing.
+///
+/// The servers after one that answers for the last missing key are not asked.
 #[implement(super::Service)]
-async fn acquire_notary<I>(&self, batch: I) -> Batch
+pub(super) async fn acquire_notary<I>(&self, batch: I) -> Batch
 where
 	I: Iterator<Item = (OwnedServerName, Vec<OwnedServerSigningKeyId>)> + Send,
 {
@@ -240,6 +256,10 @@ where
 		.keys
 		.trusted_servers
 	{
+		if missing.is_empty() {
+			break;
+		}
+
 		let missing_keys = keys_count(&missing);
 		let missing_servers = missing.len();
 		debug!(
@@ -253,28 +273,58 @@ where
 
 		match self.batch_notary_request(notary, batch).await {
 			| Err(e) => error!("Failed to contact notary {notary:?}: {e}"),
-			| Ok(results) =>
-				for server_keys in results {
-					self.acquire_notary_result(&mut missing, server_keys)
-						.await;
-				},
+			| Ok(results) => missing = self.acquire_notary_result(missing, results).await,
 		}
 	}
 
 	missing
 }
 
+/// Caches the key documents of a notary's answer and returns the batch without
+/// the keys they hold.
+///
+/// A notary may answer with documents for servers it was not asked about; only
+/// those naming a server in `missing` are cached, as `server_request` requires
+/// of the origin's own answer. A server leaves the batch only after the whole
+/// answer is read, so each of its documents is cached.
 #[implement(super::Service)]
-async fn acquire_notary_result(&self, missing: &mut Batch, server_keys: ServerSigningKeys) {
-	let server = &server_keys.server_name;
-	self.add_signing_keys(server_keys.clone()).await;
+pub(super) async fn acquire_notary_result<Answer>(&self, missing: Batch, answer: Answer) -> Batch
+where
+	Answer: IntoIterator<Item = ServerSigningKeys, IntoIter: Send> + Send,
+{
+	let missing = answer
+		.stream()
+		.fold(missing, async |missing, server_keys| {
+			let (missing, asked) = without_held(missing, &server_keys);
 
-	if let Some(key_ids) = missing.get_mut(server) {
-		key_ids.retain(|key_id| !key_exists(&server_keys, key_id));
-		if key_ids.is_empty() {
-			missing.remove(server);
-		}
-	}
+			if asked {
+				self.cache_signing_keys(server_keys).await;
+			}
+
+			missing
+		})
+		.await;
+
+	without_satisfied(missing)
+}
+
+/// The batch without the keys a document holds, and whether the batch names the
+/// document's server at all.
+///
+/// A server with no key left stays, so that a further document for it still
+/// counts as asked for.
+fn without_held(mut missing: Batch, server_keys: &ServerSigningKeys) -> (Batch, bool) {
+	let asked = missing
+		.get_mut(&server_keys.server_name)
+		.map(|key_ids| key_ids.retain(|key_id| !key_exists(server_keys, key_id)))
+		.is_some();
+
+	(missing, asked)
+}
+
+fn without_satisfied(mut missing: Batch) -> Batch {
+	missing.retain(|_, key_ids| !key_ids.is_empty());
+	missing
 }
 
 fn keys_count(batch: &Batch) -> usize {

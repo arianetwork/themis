@@ -10,11 +10,14 @@ mod tests;
 use ruma::{
 	RoomId, UserId,
 	events::{GlobalAccountDataEventType, RoomAccountDataEventType},
-	serde::Raw,
+	serde::{JsonObject, Raw},
 };
-use serde_json::{json, value::RawValue as RawJsonValue};
+use serde_json::{Value as JsonValue, value::RawValue as RawJsonValue};
 use tuwunel_core::{Err, Result, err, utils::json::is_empty_object};
-use tuwunel_service::{Services, account_data::is_tombstone, appservice::RegistrationInfo};
+use tuwunel_service::{
+	Services,
+	account_data::{check_tag_names, is_tombstone},
+};
 
 pub(crate) use self::{
 	delete_global_account_data::delete_global_account_data_route,
@@ -24,21 +27,7 @@ pub(crate) use self::{
 	set_global_account_data::set_global_account_data_route,
 	set_room_account_data::set_room_account_data_route,
 };
-
-fn assert_account_data_owner(
-	sender_user: &UserId,
-	user_id: &UserId,
-	appservice_info: Option<&RegistrationInfo>,
-	message: &str,
-) -> Result {
-	if sender_user != user_id
-		&& !appservice_info.is_some_and(|registration| registration.is_user_match(user_id))
-	{
-		return Err!(Request(Forbidden("{message}")));
-	}
-
-	Ok(())
-}
+use crate::utils::assert_account_data_owner;
 
 async fn set_account_data(
 	services: &Services,
@@ -49,35 +38,39 @@ async fn set_account_data(
 ) -> Result {
 	validate_event_type(event_type_s)?;
 
-	let data: serde_json::Value = serde_json::from_str(data.get())
-		.map_err(|e| err!(Request(BadJson(warn!("Invalid JSON provided: {e}")))))?;
+	let content: JsonObject = serde_json::from_str(data.get())
+		.map_err(|e| err!(Request(BadJson(debug_warn!(%e, "Invalid JSON object provided")))))?;
+
+	if event_type_s == RoomAccountDataEventType::Tag.to_cow_str() {
+		check_tag_names(&content)?;
+	}
+
+	let event: JsonValue = [("type", JsonValue::from(event_type_s)), ("content", content.into())]
+		.into_iter()
+		.collect();
 
 	services
 		.account_data
-		.update(
-			room_id,
-			sender_user,
-			event_type_s.into(),
-			&json!({
-				"type": event_type_s,
-				"content": data,
-			}),
-		)
+		.update(room_id, sender_user, event_type_s.into(), &event)
 		.await
 }
 
+/// Refuses a type the server manages, as MSC4010 asks.
+///
+/// The 405 tells a client that no content would be taken here, where a 400
+/// would blame the content it sent.
 fn validate_event_type(event_type: &str) -> Result {
+	let managed = |message: &str| Err!(RequestStatus(METHOD_NOT_ALLOWED, BadJson("{message}")));
+
 	if event_type == RoomAccountDataEventType::FullyRead.to_cow_str() {
-		return Err!(Request(BadJson(
+		return managed(
 			"This endpoint cannot be used for marking a room as fully read (setting \
-			 m.fully_read)"
-		)));
+			 m.fully_read)",
+		);
 	}
 
 	if event_type == GlobalAccountDataEventType::PushRules.to_cow_str() {
-		return Err!(Request(BadJson(
-			"This endpoint cannot be used for setting/configuring push rules."
-		)));
+		return managed("This endpoint cannot be used for setting/configuring push rules.");
 	}
 
 	Ok(())

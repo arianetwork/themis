@@ -18,7 +18,6 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, Response as AxumResponse},
 };
-use axum_server::from_tcp;
 use futures::future::join;
 use reqwest::{Method, Response};
 use serde_json::{Map, Value, from_slice, json};
@@ -27,7 +26,6 @@ use tokio::{
 		mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 		watch::{Receiver, Sender, channel},
 	},
-	task::JoinSet,
 	time::{sleep, timeout},
 };
 use tuwunel_core::{
@@ -41,8 +39,9 @@ use tuwunel_service::{Services, delayed_events::Event};
 
 use self::{
 	client::{Client, accepted, field, register},
-	common::{API_KEY, FOLDED_SLOT, SECRET, SLOT, claims, derive, refusal, with},
+	common::{API_KEY, FOLDED_SLOT, SECRET, SLOT, claims, derive, refusal, with, ws_loopback},
 	fixture::boot,
+	plain_stub::serve,
 };
 
 mod client;
@@ -50,6 +49,9 @@ mod fixture;
 
 #[path = "livekit/common.rs"]
 mod common;
+
+#[path = "fixture/plain_stub.rs"]
+mod plain_stub;
 
 const CALLER_TOKEN: &str = "livekit-delegation-caller-token-01";
 const OTHER_TOKEN: &str = "livekit-delegation-other-token-001";
@@ -63,6 +65,9 @@ const MIN_DELAY_MS: u64 = 60_000;
 
 // Ample for one poll that asks LiveKit nothing, and short of a held answer.
 const POLL_DEADLINE: Duration = Duration::from_secs(5);
+
+// A restart in the millisecond a due time was set would leave it unchanged.
+const CLOCK_GAP: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Answer {
@@ -102,8 +107,7 @@ struct Seen {
 
 #[test]
 fn follows_delegated_leaves() -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let url = format!("ws://{}", listener.local_addr()?);
+	let (listener, url) = ws_loopback()?;
 	let options = [
 		format!(r#"livekit.url="{url}""#),
 		format!(r#"livekit.api_key="{API_KEY}""#),
@@ -119,18 +123,13 @@ fn follows_delegated_leaves() -> Result {
 
 #[tracing::instrument(level = "debug", skip_all)]
 async fn exercise(services: &Services, base: &str, listener: TcpListener, url: &str) -> Result {
-	listener.set_nonblocking(true)?;
-
 	let (tx, mut seen) = unbounded_channel();
 	let (answer, answers) = channel(Answer::Unknown);
 	let app = Router::new()
 		.fallback(stand_in)
 		.with_state(StandIn { seen: tx, answer: answers });
 
-	let serving = from_tcp(listener)?.serve(app.into_make_service());
-	let mut tasks = JoinSet::new(); // The set aborts the stand-in when the exercise exits.
-
-	tasks.spawn_on(serving, services.server.runtime());
+	let _stand_in = serve(services, listener, app)?;
 
 	let user_id = register(services, "lkcaller", CALLER_TOKEN).await?;
 
@@ -232,6 +231,7 @@ async fn follows_the_participant(case: &Case<'_>, seen: &mut UnboundedReceiver<S
 
 	let due = case.event(&delay_id).await?.due_ms;
 
+	sleep(CLOCK_GAP).await;
 	drain(seen);
 	case.answer.send_replace(Answer::State("ACTIVE"));
 	case.poll(now_millis()).await;
@@ -272,8 +272,7 @@ async fn restarts_near_due(case: &Case<'_>) -> Result {
 
 	let due = case.event(&delay_id).await?.due_ms;
 
-	// A restart in the schedule's millisecond would leave its due time unchanged.
-	sleep(Duration::from_millis(20)).await;
+	sleep(CLOCK_GAP).await;
 	case.answer.send_replace(Answer::State("ACTIVE"));
 	case.poll(now_millis()).await;
 
@@ -287,6 +286,7 @@ async fn restarts_near_due(case: &Case<'_>) -> Result {
 
 	assert!(restarted > due, "an event near due was not restarted");
 
+	sleep(CLOCK_GAP).await;
 	case.poll(now_millis()).await;
 
 	assert_eq!(case.event(&delay_id).await?.due_ms, restarted, "a fresh restart restarted");
@@ -504,6 +504,7 @@ async fn another_sfus_delegation_is_let_go(
 
 	let legacy = without(&moved, "url");
 
+	sleep(CLOCK_GAP).await;
 	drain(seen);
 	case.answer.send_replace(Answer::Unknown);
 

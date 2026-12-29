@@ -172,7 +172,7 @@ pub(super) fn account_sso_redirect(
 		.url(base, [("action", action), ("device_id", device_id)])
 		.map_err(|_| err!(error!("Failed to build account callback URL")))?;
 
-	let sso_url = sso_redirect_url(base, idp_id, &callback_url)?;
+	let sso_url = sso_redirect_url(base, idp_id, &callback_url, None)?;
 
 	Ok(account_redirect_response(Redirect::temporary(sso_url.as_str())))
 }
@@ -384,9 +384,17 @@ pub(super) fn account_html_response(status: StatusCode, html: String) -> Respons
 
 pub(super) fn account_error_response(error: &Error) -> Response {
 	let msg = error.sanitized_message();
-	let code = error.status_code();
 
-	account_html_response(code, account_error_page(&msg))
+	account_refusal(error, account_error_page(&msg))
+}
+
+/// Answers a failed request with a page, under the error's status.
+///
+/// A rate limit's page carries `Retry-After` too, as its API answer would.
+pub(super) fn account_refusal(error: &Error, html: String) -> Response {
+	let page = account_html_response(error.status_code(), html);
+
+	(error.retry_after_header(), page).into_response()
 }
 
 fn account_error_page(message: &str) -> String {

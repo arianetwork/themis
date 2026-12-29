@@ -24,23 +24,20 @@ use tuwunel_core::{
 	ruma::{OwnedDeviceId, OwnedUserId, UserId},
 	utils::random_string,
 };
-use tuwunel_service::{
-	Services,
-	oauth::server::AuthRequest,
-	users::{LoginTokenPurpose, Register},
-};
+use tuwunel_service::{Services, oauth::server::AuthRequest, users::LoginTokenPurpose};
 
 use self::{
 	answered::answered,
 	appservice::{Bridge, register_appservice},
-	client::field,
+	client::{PASSWORD, field, register_account},
 	fixture::boot,
-	receiver::{Answer, Receivers, serve},
+	receiver::{Answer, Receivers, loopback, serve},
 	refused::refused,
 };
 
 mod appservice;
-#[expect(dead_code)] // The receiver stub polls through the harness; nothing else is used.
+#[expect(dead_code)]
+// Only registration, polling and field reads are used from the client harness.
 mod client;
 mod fixture;
 
@@ -55,8 +52,6 @@ mod refused;
 const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
 
 const DENIED: &str = "No logins";
-
-const PASSWORD: &str = "antispam-login-password";
 
 const REDIRECT: &str = "https://client.example/callback";
 
@@ -86,8 +81,7 @@ struct Device<'a> {
 
 #[test]
 fn receivers_are_asked_before_a_login_issues_a_token() -> Result {
-	let listener = TcpListener::bind(("127.0.0.1", 0))?;
-	let stub = format!("http://{}", listener.local_addr()?);
+	let (listener, stub) = loopback()?;
 	let options = [
 		format!("antispam.l.base_url=\"{stub}/l\""),
 		"antispam.l.authorization=\"l-secret\"".to_owned(),
@@ -110,10 +104,10 @@ fn receivers_are_asked_before_a_login_issues_a_token() -> Result {
 }
 
 async fn exercise(services: &Services, base: &str, listener: TcpListener) -> Result {
-	let (receivers, _stub) = serve(services, listener).await?;
-	let bob_id = account(services, "bob").await?;
-	let carol_id = account(services, "carol").await?;
-	let admin_id = account(services, "admin").await?;
+	let (receivers, _stub) = serve(services, listener)?;
+	let bob_id = register_account(services, "bob", PASSWORD).await?;
+	let carol_id = register_account(services, "carol", PASSWORD).await?;
+	let admin_id = register_account(services, "admin", PASSWORD).await?;
 
 	// The grant builds the admin room directly, so nothing is asked.
 	services.admin.make_user_admin(&admin_id).await?;
@@ -418,7 +412,7 @@ async fn grant(&self, client_id: &str, device: &str, provider: Option<&str>) -> 
 	let request = AuthRequest {
 		client_id: client_id.to_owned(),
 		redirect_uri: REDIRECT.to_owned(),
-		scope: format!("openid urn:matrix:client:device:{device}"),
+		scope: format!("openid urn:matrix:client:api:* urn:matrix:client:device:{device}"),
 		state: None,
 		nonce: None,
 		code_challenge: None,
@@ -532,21 +526,6 @@ async fn has_device(&self, user_id: &UserId, device: &str) -> Result<bool> {
 		.users
 		.try_device_exists(user_id, device.into())
 		.await
-}
-
-async fn account(services: &Services, localpart: &str) -> Result<OwnedUserId> {
-	let user_id = UserId::parse_with_server_name(localpart, services.globals.server_name())?;
-
-	services
-		.users
-		.full_register(Register {
-			user_id: Some(&user_id),
-			password: Some(PASSWORD),
-			..Default::default()
-		})
-		.await?;
-
-	Ok(user_id)
 }
 
 /// A password login's body, with the device's id and name.

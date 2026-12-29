@@ -36,6 +36,89 @@ use crate::{
 
 type RawRequest = HttpRequest<Vec<u8>>;
 
+/// Sends a federation request as [`super::Service::execute`] does, within a
+/// limit that covers resolution too.
+///
+/// Running out of time drops the destination's cached route, so the next request
+/// resolves it anew, and records a transient failure, as a timed-out send does.
+#[implement(super::Service)]
+#[tracing::instrument(skip_all, name = "within", level = "debug")]
+pub async fn execute_within<T>(
+	&self,
+	dest: &ServerName,
+	request: T,
+	limit: Duration,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Debug + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	match timeout(limit, self.execute(dest, request)).await {
+		| Ok(result) => result,
+		| Err(_elapsed) => {
+			let error = self.give_up(dest, limit).await;
+
+			self.record_error(dest, &error);
+
+			Err(error)
+		},
+	}
+}
+
+/// Sends a federation request for a client that looks something up, recording
+/// no failure.
+///
+/// Such a lookup is sent whatever the peer's backoff, so its failure must not
+/// add to it: a few of them during a short outage would hold back all traffic
+/// to the server for a day, and a name still being typed would be recorded as a
+/// peer. An answer clears the peer's failures, as after
+/// [`super::Service::execute`].
+///
+/// A `limit` covers resolution too, and running out of it drops the
+/// destination's cached route.
+#[implement(super::Service)]
+#[tracing::instrument(skip_all, name = "lookup", level = "debug")]
+pub async fn execute_lookup<T>(
+	&self,
+	dest: &ServerName,
+	request: T,
+	limit: Option<Duration>,
+) -> Result<T::IncomingResponse>
+where
+	T: OutgoingRequest + Debug + Send,
+	T::Authentication: FedAuth,
+	T::PathBuilder: FedPath,
+{
+	let client = &self.services.client.federation;
+	let limit = limit.unwrap_or(Duration::MAX);
+	let lookup = async {
+		let response = self
+			.execute_uncounted(client, dest, request)
+			.await?;
+
+		self.record_success(dest).await;
+
+		Ok(response)
+	};
+
+	match timeout(limit, lookup).await {
+		| Ok(result) => result,
+		| Err(_elapsed) => Err(self.give_up(dest, limit).await),
+	}
+}
+
+/// Drops the cached route of a destination that ran out of time, and returns
+/// the error to answer with.
+///
+/// The server may have moved, so the next request has to resolve it anew.
+#[implement(super::Service)]
+async fn give_up(&self, dest: &ServerName, limit: Duration) -> Error {
+	self.evict_cached(dest).await;
+
+	err!("{dest} did not answer within {limit:?}")
+}
+
 /// Sends a federation request with the standard federation client.
 ///
 /// The destination is validated and resolved before the request is signed and
@@ -260,6 +343,17 @@ pub(super) fn record_error(&self, dest: &ServerName, error: &Error) {
 #[must_use]
 pub fn is_local_refusal(error: &Error) -> bool {
 	matches!(error, Error::Request(ErrorKind::Forbidden, ..))
+}
+
+/// Whether a peer answered a request with `403 M_FORBIDDEN`.
+///
+/// A refusal of this server's own is none; see [`is_local_refusal`].
+#[must_use]
+pub fn is_peer_refusal(error: &Error) -> bool {
+	matches!(
+		error,
+		Error::Federation(_, refusal) if refusal.status_code == StatusCode::FORBIDDEN
+	) && matches!(error.kind(), ErrorKind::Forbidden)
 }
 
 /// Sends through a supplied client without changing peer status.
@@ -630,6 +724,21 @@ fn evict_misrouted(&self, dest: &ServerName, actual: &ActualDest, error: &Error)
 	}
 }
 
+#[implement(super::Service)]
+#[tracing::instrument(skip_all, level = "debug")]
+async fn evict_cached(&self, dest: &ServerName) {
+	let cached = self
+		.services
+		.resolver
+		.cache
+		.get_destination(dest)
+		.await;
+
+	if let Ok(cached) = cached {
+		self.evict_route(dest, &cached.into());
+	}
+}
+
 // Only an SRV route resolves through an override, keyed by the hostname it was
 // written under (`actual.dest.hostname()`), not the origin name.
 #[implement(super::Service)]
@@ -669,5 +778,5 @@ where
 
 	request
 		.try_into_http_request::<Vec<u8>>(actual.to_string().as_str(), auth, path)
-		.map_err(|e| err!(BadServerResponse("Invalid destination: {e:?}")))
+		.map_err(|e| err!(BadServerResponse("Failed to build or sign the request: {e:?}")))
 }

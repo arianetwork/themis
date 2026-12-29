@@ -1,8 +1,15 @@
-use ruma::{CanonicalJsonObject, RoomVersionId, api::error::ErrorKind, server_name};
-use serde_json::{Value, from_value, json, to_value, to_vec};
-use tuwunel_core::Result;
+use std::borrow::Cow;
 
-use super::{check_local_size, into_outgoing_federation, with_server_signatures};
+use ruma::{
+	CanonicalJsonObject, CanonicalJsonValue, RoomVersionId, api::error::ErrorKind, server_name,
+};
+use serde_json::{Value, from_slice, from_value, json, to_value, to_vec};
+use tuwunel_core::{Result, utils::BoolExt};
+
+use super::{
+	check_local_nesting, check_local_size, into_outgoing_federation, nests_to_sign, storable,
+	with_server_signatures,
+};
 
 #[test]
 fn added_signatures_join_the_held_ones() {
@@ -103,4 +110,110 @@ fn check_boundary(version: &RoomVersionId, kind: &str) -> Result {
 	}
 
 	Ok(())
+}
+
+/// The nesting check agrees with the parser that signing a transaction runs.
+///
+/// Its own limit falls at 124 containers of content, whichever containers they
+/// are, and deep unsigned data does not count.
+#[test]
+fn nesting_matches_the_signing_parser() -> Result {
+	for version in [RoomVersionId::V1, RoomVersionId::V11] {
+		for levels in 123..=126 {
+			check_nesting(&version, levels, objects(levels))?;
+			check_nesting(&version, levels, arrays(levels))?;
+		}
+	}
+
+	Ok(())
+}
+
+fn check_nesting(version: &RoomVersionId, levels: usize, content: CanonicalJsonValue) -> Result {
+	let event = object(json!({
+		"event_id": "$id:example.org", "room_id": "!room:example.org",
+		"type": "m.test", "content": {}, "depth": 1,
+		"prev_events": ["$prev:example.org"], "auth_events": ["$auth:example.org"],
+		"signatures": {"example.org": {"ed25519:a": "sig"}},
+	}));
+
+	let event = with_field(event, "content", content);
+	let unsigned = with_field(event.clone(), "unsigned", objects(200));
+	let body = to_vec(&[[into_outgoing_federation(event.clone(), version)]])?;
+	let signs = from_slice::<CanonicalJsonValue>(&body).is_ok();
+	let refusal = check_local_nesting(&event)
+		.err()
+		.map(|error| error.kind());
+
+	assert_eq!(signs, levels <= 124, "the parser's own limit at {levels}");
+	assert_eq!(nests_to_sign(&event), signs, "{version} at {levels}");
+	assert_eq!(nests_to_sign(&unsigned), signs, "unsigned data counted");
+	assert_eq!(refusal, signs.is_false().then_some(ErrorKind::BadJson));
+
+	Ok(())
+}
+
+/// A stored row reads back however deep its unsigned data nests.
+///
+/// Only the containers past the parser's limit become `null`; content is never
+/// cut, and a row within the limit is borrowed.
+#[test]
+fn a_stored_row_reads_back() -> Result {
+	let row = |unsigned: CanonicalJsonValue| {
+		let row = object(json!({ "type": "m.test", "content": {}, "depth": 1 }));
+		let unsigned =
+			CanonicalJsonObject::from([("kept".into(), "beside".into()), ("n".into(), unsigned)]);
+
+		with_field(with_field(row, "content", objects(126)), "unsigned", unsigned.into())
+	};
+
+	let null = || CanonicalJsonValue::Null;
+	let cases = [
+		(row(objects(125)), row(objects(125))),
+		(row(arrays(125)), row(arrays(125))),
+		(row(objects(126)), row(in_objects(null(), 125))),
+		(row(arrays(127)), row(in_arrays(null(), 125))),
+	];
+
+	for (row, expected) in &cases {
+		let stored = storable(row);
+		let read: CanonicalJsonObject = from_slice(&to_vec(&stored)?)?;
+
+		assert_eq!(&read, expected);
+		assert_eq!(
+			matches!(stored, Cow::Borrowed(_)),
+			row == expected,
+			"cut rows alone are copied"
+		);
+	}
+
+	Ok(())
+}
+
+pub(in crate::pdu) fn objects(levels: usize) -> CanonicalJsonValue {
+	in_objects(CanonicalJsonObject::new().into(), levels.saturating_sub(1))
+}
+
+fn in_objects(value: CanonicalJsonValue, levels: usize) -> CanonicalJsonValue {
+	let wrapped = 0..levels;
+
+	wrapped.fold(value, |inner, _| CanonicalJsonObject::from([("n".into(), inner)]).into())
+}
+
+fn arrays(levels: usize) -> CanonicalJsonValue {
+	in_arrays(Vec::new().into(), levels.saturating_sub(1))
+}
+
+fn in_arrays(value: CanonicalJsonValue, levels: usize) -> CanonicalJsonValue {
+	let wrapped = 0..levels;
+
+	wrapped.fold(value, |inner, _| vec![inner].into())
+}
+
+fn with_field(
+	mut event: CanonicalJsonObject,
+	key: &str,
+	value: CanonicalJsonValue,
+) -> CanonicalJsonObject {
+	event.insert(key.into(), value);
+	event
 }

@@ -1,15 +1,9 @@
 #![cfg(test)]
 
-use std::{
-	env::{current_exe, var},
-	fs::remove_dir_all,
-	future::ready,
-	path::{Path, PathBuf},
-	process::Command,
-};
+use std::{future::ready, path::Path};
 
 use rust_rocksdb::{DB, Error as EngineError, Options};
-use tuwunel::{Args, Runtime, Server, async_exec};
+use tuwunel::Args;
 use tuwunel_core::{
 	Error, Result, err,
 	result::NotFound,
@@ -18,16 +12,20 @@ use tuwunel_core::{
 use tuwunel_database::Deserialized;
 use tuwunel_service::{Services, users::PASSWORD_SENTINEL};
 
-use self::{fixture::boot_at, markers::stamped};
+use self::{
+	fixture::{DatabasePath, boot_at},
+	markers::stamped,
+	phases::{child_phase, run_phases},
+};
 
 #[expect(dead_code)] // Only the readiness probe is used from the client harness.
 mod client;
 #[expect(dead_code)] // Every phase reopens one database, so only `boot_at` is used.
 mod fixture;
 mod markers;
+#[path = "fixture/phases.rs"]
+mod phases;
 
-const CHILD_DATABASE_ENV: &str = "STATE_LOCAL_MIGRATION_TEST_DATABASE";
-const CHILD_PHASE_ENV: &str = "STATE_LOCAL_MIGRATION_TEST_PHASE";
 const MARKER: &str = "clear_state_local_error_memos";
 const UNKNOWN_MARKER: &str = "newer_incompatible";
 const OLD_MEMO: &[u8] = b"$old-state-local-memo";
@@ -36,19 +34,9 @@ const SENTINEL: &[u8] = b"state_local_authoritative_sentinel";
 const AUTHORITATIVE_ROOM: &str = "!state-local-migration:tuwunel.invalid";
 const AUTHORITATIVE_STATE_HASH: u64 = 0x5A7E_10CA1;
 
-struct DatabasePath(PathBuf);
-
-impl Drop for DatabasePath {
-	fn drop(&mut self) { remove_dir_all(&self.0).ok(); }
-}
-
 #[test]
 fn migration_gates_hold_across_boots() -> Result {
-	if let Ok(phase) = var(CHILD_PHASE_ENV) {
-		let database = PathBuf::from(
-			var(CHILD_DATABASE_ENV).expect("migration child database is configured"),
-		);
-
+	if let Some((phase, database)) = child_phase() {
 		return match phase.as_str() {
 			| "seed" => seed_phase(&database),
 			| "migrate" => migrate_phase(&database),
@@ -64,37 +52,13 @@ fn migration_gates_hold_across_boots() -> Result {
 
 	let database = DatabasePath(Args::test_database_path("state-local-migration"));
 
-	for phase in ["seed", "migrate", "restart", "reject", "restore"] {
-		run_child(&database.0, phase)?;
-	}
+	run_phases(&database.0, &["seed", "migrate", "restart", "reject", "restore"])?;
 
 	let marked = DatabasePath(Args::test_database_path("marker-check"));
 
-	run_child(&marked.0, "marker-seed")?;
+	run_phases(&marked.0, &["marker-seed"])?;
 	plant_unknown_marker(&marked.0)?;
-
-	for phase in ["marker-writable", "marker-off"] {
-		run_child(&marked.0, phase)?;
-	}
-
-	Ok(())
-}
-
-fn run_child(database: &Path, phase: &str) -> Result {
-	let output = Command::new(current_exe()?)
-		.env(CHILD_DATABASE_ENV, database)
-		.env(CHILD_PHASE_ENV, phase)
-		.output()?;
-
-	assert!(
-		output.status.success(),
-		"state-local migration {phase} child failed with {}\nstdout:\n{}\nstderr:\n{}",
-		output.status,
-		String::from_utf8_lossy(&output.stdout),
-		String::from_utf8_lossy(&output.stderr),
-	);
-
-	Ok(())
+	run_phases(&marked.0, &["marker-writable", "marker-off"]).map(drop)
 }
 
 fn seed_phase(database: &Path) -> Result {
@@ -153,22 +117,25 @@ fn restart_phase(database: &Path) -> Result {
 }
 
 fn reject_phase(database: &Path) -> Result {
-	let args = Args::default_test(&[])
-		.with_database_path(database)
-		.with_option("database_migrations=false");
-
-	let runtime = Runtime::new(Some(&args))?;
-	let server = Server::new(Some(&args), Some(&runtime))?;
-	let result = runtime.block_on(async_exec(&server));
-
-	drop(runtime);
+	let migrations = false;
+	let started = start(database, migrations);
 
 	assert!(
-		matches!(result, Err(Error::Config(key, ..)) if key == "database_migrations"),
-		"missing memo-migration marker did not refuse startup: {result:?}",
+		matches!(&started, Err(Error::Config(key, ..)) if *key == "database_migrations"),
+		"missing memo-migration marker did not refuse startup: {started:?}",
 	);
 
 	Ok(())
+}
+
+/// Boots with migrations on or off.
+///
+/// A server that starts is stopped at once, so a missing refusal fails the test
+/// instead of hanging it.
+fn start(database: &Path, migrations: bool) -> Result {
+	let option = format!("database_migrations={migrations}");
+
+	boot_at(database, &[], [option.as_str()], |_: &Services, _: &str| ready(Ok(())))
 }
 
 fn restore_phase(database: &Path) -> Result {
@@ -198,9 +165,7 @@ fn marker_seed_phase(database: &Path) -> Result {
 }
 
 fn marker_refusal_phase(database: &Path, migrations: bool) -> Result {
-	let option = format!("database_migrations={migrations}");
-	let started =
-		boot_at(database, &[], [option.as_str()], |_: &Services, _: &str| ready(Ok(())));
+	let started = start(database, migrations);
 
 	assert!(
 		matches!(&started, Err(Error::Database(message)) if message.contains(UNKNOWN_MARKER)),
