@@ -194,7 +194,7 @@
   "media_video_thumbnail_timeout": "30",
   "mediaid_lazycontent_cache_capacity": "128",
   "msc3664_related_event_match": "false",
-  "new_user_displayname_suffix": "\"\ud83d\udc95\"",
+  "new_user_displayname_suffix": "\"\ud83d\udca0\"",
   "notification_push_path": "\"/_matrix/push/v1/notify\"",
   "oidc_aware_preferred": "false",
   "oidc_native_auth": "false",
