@@ -2830,6 +2830,32 @@
 #
 #forward_action_prompt = false
 
+# Whether account deactivation and reactivation on this server should be
+# synchronized to Keycloak via its Admin REST API.
+#
+# When enabled, `admin_client_id` and either `admin_client_secret` or
+# `admin_client_secret_file` must be configured for a service account with
+# the `manage-users` role in Keycloak's `realm-management` client.
+#
+#sync_user_status = false
+
+# Client ID of the Keycloak service account used to synchronize user status
+# when `sync_user_status` is enabled.
+#
+#admin_client_id =
+
+# Client secret for `admin_client_id`.
+#
+#admin_client_secret =
+
+# File path containing the client secret for `admin_client_id`.
+#
+# Alternative to `admin_client_secret`. Trimmed on read.
+#
+# example: "/etc/tuwunel/.admin_client_secret"
+#
+#admin_client_secret_file =
+
 
 ################################################################################
 # JSON Web Token login
