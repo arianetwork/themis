@@ -2140,6 +2140,34 @@ pub struct IdentityProvider {
 	/// default: false
 	#[serde(default)]
 	pub forward_action_prompt: bool,
+
+	/// Whether account deactivation and reactivation on this server should be
+	/// synchronized to Keycloak via its Admin REST API.
+	///
+	/// When enabled, `admin_client_id` and either `admin_client_secret` or
+	/// `admin_client_secret_file` must be configured for a service account with
+	/// the `manage-users` role in Keycloak's `realm-management` client.
+	///
+	/// default: false
+	#[serde(default)]
+	pub sync_user_status: bool,
+
+	/// Client ID of the Keycloak service account used to synchronize user status
+	/// when `sync_user_status` is enabled.
+	pub admin_client_id: Option<String>,
+
+	/// Client secret for `admin_client_id`.
+	///
+	/// display: sensitive
+	#[debug("{}", redacted_debug!(admin_client_secret))]
+	pub admin_client_secret: Option<String>,
+
+	/// File path containing the client secret for `admin_client_id`.
+	///
+	/// Alternative to `admin_client_secret`. Trimmed on read.
+	///
+	/// example: "/etc/tuwunel/.admin_client_secret"
+	pub admin_client_secret_file: Option<PathBuf>,
 }
 
 impl IdentityProvider {
@@ -2167,6 +2195,21 @@ impl IdentityProvider {
 		let client_secret = tokio::fs::read_to_string(client_secret_file).await?;
 
 		Ok(client_secret.trim().to_owned())
+	}
+
+	/// Loads the effective admin service-account client secret for user status sync.
+	pub async fn get_admin_client_secret(&self) -> Result<String> {
+		if let Some(secret) = &self.admin_client_secret {
+			return Ok(secret.clone());
+		}
+
+		let Some(secret_file) = &self.admin_client_secret_file else {
+			return Err!("No admin_client_secret or admin_client_secret_file configured");
+		};
+
+		let secret = tokio::fs::read_to_string(secret_file).await?;
+
+		Ok(secret.trim().to_owned())
 	}
 }
 

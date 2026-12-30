@@ -1017,6 +1017,7 @@ fn check_identity_providers(config: &Config) -> Result {
 
 	for (i, provider) in &config.identity_provider {
 		check_identity_provider_secret(i, provider)?;
+		check_identity_provider_user_sync(i, provider)?;
 	}
 
 	if !config
@@ -1185,6 +1186,60 @@ fn check_identity_provider_secret(i: &str, provider: &IdentityProvider) -> Resul
 		return Err!(Config(
 			"client_secret_file",
 			"Client secret file {secret_path:?} is empty on identity provider №{i}"
+		));
+	}
+
+	Ok(())
+}
+
+fn check_identity_provider_user_sync(i: &str, provider: &IdentityProvider) -> Result {
+	if !provider.sync_user_status {
+		return Ok(());
+	}
+
+	if provider.brand != "keycloak" {
+		return Err!(Config(
+			"sync_user_status",
+			"sync_user_status is only supported for brand = \"keycloak\" (provider №{i})."
+		));
+	}
+
+	if provider
+		.admin_client_id
+		.as_deref()
+		.is_none_or(str::is_empty)
+	{
+		return Err!(Config(
+			"admin_client_id",
+			"admin_client_id must be set when sync_user_status is enabled on identity provider \
+			 №{i}."
+		));
+	}
+
+	if provider.admin_client_secret.is_some() {
+		return Ok(());
+	}
+
+	let Some(secret_path) = &provider.admin_client_secret_file else {
+		return Err!(Config(
+			"admin_client_secret",
+			"Either admin_client_secret or admin_client_secret_file must be set when \
+			 sync_user_status is enabled on identity provider №{i}."
+		));
+	};
+
+	let secret = read_to_string(secret_path).map_err(|e| {
+		err!(Config(
+			"admin_client_secret_file",
+			"Failed to read admin client secret file {secret_path:?} on identity provider №{i}: \
+			 {e}"
+		))
+	})?;
+
+	if secret.trim().is_empty() {
+		return Err!(Config(
+			"admin_client_secret_file",
+			"Admin client secret file {secret_path:?} is empty on identity provider №{i}"
 		));
 	}
 

@@ -24,6 +24,12 @@ pub async fn reactivate_account(&self, user_id: &UserId) -> Result<bool> {
 	self.set_password_locked(user_id, Some(PASSWORD_SENTINEL))
 		.await?;
 
+	// Synchronize reactivation to Keycloak if configured on the linked IdP.
+	self.services
+		.oauth
+		.sync_user_enabled(user_id, true)
+		.await;
+
 	Ok(true)
 }
 

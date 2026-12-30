@@ -350,6 +350,12 @@ impl Service {
 			.revoke_user_tokens(user_id)
 			.await;
 
+		// Synchronize deactivation to Keycloak if configured on the linked IdP.
+		self.services
+			.oauth
+			.sync_user_enabled(user_id, false)
+			.await;
+
 		// TODO: Unhook 3PID
 		Ok(())
 	}

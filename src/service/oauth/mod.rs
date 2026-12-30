@@ -278,6 +278,131 @@ pub async fn revoke_user_tokens(&self, user_id: &UserId) {
 		.await;
 }
 
+/// Synchronize account enabled/disabled status to Keycloak when configured on
+/// any identity provider linked to `user_id`.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip(self))]
+pub async fn sync_user_enabled(&self, user_id: &UserId, enabled: bool) {
+	self.user_sessions(user_id)
+		.ready_filter_map(Result::ok)
+		.filter(|(provider, session)| {
+			std::future::ready(
+				provider.sync_user_status
+					&& provider.brand == "keycloak"
+					&& session.user_info.is_some(),
+			)
+		})
+		.for_each(async |(provider, session)| {
+			let Some(user_info) = session.user_info.as_ref() else {
+				return;
+			};
+
+			if let Err(error) = self
+				.sync_keycloak_user_enabled(&provider, &user_info.sub, enabled)
+				.await
+			{
+				warn!(
+					%user_id,
+					provider = provider.id(),
+					sub = %user_info.sub,
+					enabled,
+					%error,
+					"Failed to synchronize user status with Keycloak"
+				);
+			}
+		})
+		.await;
+}
+
+#[implement(Service)]
+async fn sync_keycloak_user_enabled(
+	&self,
+	provider: &Provider,
+	keycloak_user_id: &str,
+	enabled: bool,
+) -> Result {
+	#[derive(Serialize)]
+	struct ClientCredentialsQuery<'a> {
+		grant_type: &'a str,
+		client_id: &'a str,
+		client_secret: &'a str,
+	}
+
+	#[derive(Serialize)]
+	struct KeycloakUserUpdate {
+		enabled: bool,
+	}
+
+	let admin_client_id = provider
+		.admin_client_id
+		.as_deref()
+		.filter(|id| !id.is_empty())
+		.ok_or_else(|| err!(Config("admin_client_id", "Missing admin_client_id in config")))?;
+
+	let admin_client_secret = provider.get_admin_client_secret().await?;
+
+	let token_url = provider
+		.token_url
+		.clone()
+		.ok_or_else(|| err!(Config("token_url", "Missing token_url for Keycloak provider")))?;
+
+	let token_response: TokenResponse = self
+		.request(
+			(Some(provider), None),
+			Method::POST,
+			token_url,
+			Some(ClientCredentialsQuery {
+				grant_type: "client_credentials",
+				client_id: admin_client_id,
+				client_secret: &admin_client_secret,
+			}),
+		)
+		.await
+		.and_then(|value| serde_json::from_value(value).map_err(Into::into))?;
+
+	let access_token = token_response
+		.access_token
+		.ok_or_else(|| err!(Request(Forbidden("Keycloak did not return an admin access_token"))))?;
+
+	let admin_user_url = keycloak_admin_user_url(provider, keycloak_user_id)?;
+
+	self.services
+		.client
+		.oauth
+		.put(admin_user_url)
+		.bearer_auth(access_token)
+		.json(&KeycloakUserUpdate { enabled })
+		.send()
+		.await?
+		.error_for_status()?;
+
+	Ok(())
+}
+
+/// Builds `https://<host>/admin/realms/<realm>/users/<sub_id>` from `issuer_url`
+/// (`https://<host>/realms/<realm>`).
+fn keycloak_admin_user_url(provider: &Provider, keycloak_user_id: &str) -> Result<Url> {
+	let issuer = provider
+		.issuer_url
+		.as_ref()
+		.ok_or_else(|| err!(Config("issuer_url", "Missing issuer_url for Keycloak provider")))?;
+
+	let mut admin_url = issuer.clone();
+	let path = admin_url.path().trim_end_matches('/');
+
+	let admin_path = if let Some((prefix, realm)) = path.rsplit_once("/realms/") {
+		format!("{prefix}/admin/realms/{realm}/users/{keycloak_user_id}")
+	} else {
+		return Err!(Config(
+			"issuer_url",
+			"Keycloak issuer_url {issuer} does not contain '/realms/'"
+		));
+	};
+
+	admin_url.set_path(&admin_path);
+	Ok(admin_url)
+}
+
 /// Get user's authorizations. Lists pairs of `(Provider, Session)` for a user.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip(self))]
