@@ -10,11 +10,12 @@ use futures::{StreamExt, TryStreamExt};
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId,
 	UserId,
-	events::{TimelineEventType, room::create::RoomCreateEventContent},
-	room_version_rules::RoomIdFormatVersion,
+	events::TimelineEventType,
+	room_version_rules::{RoomIdFormatVersion, RoomVersionRules},
+	serde::Raw,
 	uint,
 };
-use serde_json::value::to_raw_value;
+use serde_json::{from_str, value::to_raw_value};
 use tuwunel_core::{
 	Error, Result, boxed, err, implement,
 	utils::{
@@ -25,11 +26,11 @@ use tuwunel_core::{
 use tuwunel_matrix::{
 	event::Event,
 	pdu::{
-		EventHash, PduBuilder, PduEvent, PrevEvents, check_fields, check_local_nesting,
+		Content, EventHash, PduBuilder, PduEvent, PrevEvents, check_fields, check_local_nesting,
 		check_local_size,
 	},
-	room::state::resolution::auth_check,
-	room_version,
+	room::state::resolution::{auth_check, events::power_levels::integer_levels},
+	room_version::{self, CreateContent},
 };
 
 use super::RoomMutexGuard;
@@ -39,8 +40,8 @@ use super::RoomMutexGuard;
 /// Up to twenty current forward extremities become predecessors; a failed read
 /// of one returns its error, and a non-create event is rejected when no
 /// predecessor is available. The event is authorization-checked and formatted
-/// under the room version, including the version-specific room-ID rules, but
-/// is not persisted here.
+/// under the room version, including the version-specific room-ID rules and
+/// content forms, but is not persisted here.
 #[implement(super::Service)]
 // cross-crate codegen firewall, query-depth firewall
 #[boxed]
@@ -74,8 +75,9 @@ pub async fn create_hash_and_sign_event<'a>(
 		.await
 		.or_else(|_| {
 			if event_type == TimelineEventType::RoomCreate {
-				let content: RoomCreateEventContent = serde_json::from_str(content.json().get())?;
-				Ok(content.room_version)
+				let CreateContent { room_version } = from_str(content.json().get())?;
+
+				Ok(room_version)
 			} else {
 				Err(Error::InconsistentRoomState(
 					"non-create event for room of unknown version",
@@ -86,6 +88,8 @@ pub async fn create_hash_and_sign_event<'a>(
 		.and_then(|room_version| {
 			Ok((room_version.clone(), room_version::rules(&room_version)?))
 		})?;
+
+	let content = versioned(content, &event_type, redacts.is_some(), &version_rules)?;
 
 	let auth_events = self
 		.services
@@ -153,6 +157,7 @@ pub async fn create_hash_and_sign_event<'a>(
 		redacts,
 		unsigned,
 		sticky,
+		sticky_unstable: sticky,
 		hashes: EventHash::default(),
 		prev_events,
 		auth_events: auth_events
@@ -167,14 +172,14 @@ pub async fn create_hash_and_sign_event<'a>(
 			.collect(),
 	};
 
-	auth_check(&version_rules, &pdu, self, &auth_events)
-		.await?
-		.into_result()?;
-
-	// Hash and sign
+	// Converted first: the rules would refuse a decimal level with their own code.
 	let mut pdu_json = to_canonical_object(&pdu).map_err(|e| {
 		err!(Request(BadJson(warn!("Failed to convert PDU to canonical JSON: {e}"))))
 	})?;
+
+	auth_check(&version_rules, &pdu, self, &auth_events)
+		.await?
+		.into_result()?;
 
 	// room v12 and above removed the placeholder "room_id" field from m.room.create
 	if !version_rules
@@ -203,6 +208,39 @@ pub async fn create_hash_and_sign_event<'a>(
 	check_fields(&pdu_json, &version_rules.event_format)?;
 
 	Ok((pdu, pdu_json))
+}
+
+/// Puts the content of a local event in the form its room's version calls for.
+///
+/// Before version 10 the rules read a power level written as text, which no
+/// server may send, so it becomes the integer it stands for. Before version 11
+/// a redaction names its target at the top level alone, so a target `lifted`
+/// there leaves the content. Content that is not canonical JSON stays as it is,
+/// for the event's own check to refuse.
+fn versioned(
+	content: Content,
+	event_type: &TimelineEventType,
+	lifted: bool,
+	rules: &RoomVersionRules,
+) -> Result<Content> {
+	let rewrite: fn(CanonicalJsonObject) -> CanonicalJsonObject = match event_type {
+		| TimelineEventType::RoomPowerLevels if !rules.authorization.integer_power_levels =>
+			integer_levels,
+		| TimelineEventType::RoomRedaction if lifted && !rules.redaction.content_field_redacts =>
+			without_target,
+		| _ => return Ok(content),
+	};
+
+	let Ok(object) = content.deserialize() else {
+		return Ok(content);
+	};
+
+	Raw::new(&rewrite(object)).map_err(Into::into)
+}
+
+fn without_target(mut content: CanonicalJsonObject) -> CanonicalJsonObject {
+	content.remove("redacts");
+	content
 }
 
 #[implement(super::Service)]

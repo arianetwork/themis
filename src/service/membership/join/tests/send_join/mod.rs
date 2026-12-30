@@ -8,6 +8,7 @@ use serde_json::{
 	Value, from_value, json, to_vec,
 	value::{RawValue as RawJsonValue, to_raw_value},
 };
+use tokio::time::Instant;
 use tracing::Level;
 use tuwunel_core::{Error, Result, config::Figment};
 use tuwunel_matrix::{
@@ -18,7 +19,7 @@ use tuwunel_matrix::{
 
 use super::super::admission::SendJoinEvents;
 use crate::{
-	Services,
+	Service as _, Services,
 	rooms::state::IdMapState,
 	test_utils::{
 		Logs, StateEvent, creator_join, fixture, key_pair, member_event, other_create, pdu_id,
@@ -28,6 +29,7 @@ use crate::{
 };
 
 mod completion;
+mod knocked;
 mod omitted;
 
 type RawEvents = Vec<Box<RawJsonValue>>;
@@ -176,11 +178,12 @@ async fn a_send_join_event_needs_its_auth_chain() -> Result {
 	assert!(!services.timeline.pdu_exists(&name_id).await);
 	assert_eq!(logs.logged(Level::WARN, &left_waiting), 1);
 
+	let warned = logs.logged(Level::WARN, &[]);
 	let state = ingest_response(services, room_id, &[], &[name, join, create]).await?;
 
 	assert!(state.values().any(|id| id == &name_id));
 	assert!(services.timeline.pdu_exists(&name_id).await);
-	assert_eq!(logs.logged(Level::WARN, &[]), 1, "the complete response warns of nothing");
+	assert_eq!(logs.logged(Level::WARN, &[]), warned, "the complete response warns of nothing");
 	assert_eq!(logs.logged(Level::INFO, &[("received", "3")]), 0, "nor counts anything");
 
 	Ok(())
@@ -700,6 +703,9 @@ async fn complete_creator_join(
 /// A send_join response for a room this server holds drops another create
 /// event from either list, and the events naming it, and admits the rest.
 ///
+/// That holds too once storage has lost the known create event, which the
+/// response then stores again.
+///
 /// Once the room's state pointer cannot be read, the response fails rather than
 /// being checked against no create.
 #[tokio::test]
@@ -729,17 +735,31 @@ async fn a_send_join_event_must_name_the_known_create() -> Result {
 		auth_events: &[&create_id, &join_id],
 	})?;
 
-	let state = [create.clone(), join.clone(), renamed, topic];
-	let admitted = ingest_response(services, room_id, from_ref(&other), &state).await?;
+	let ingest_without_other = async |auth_chain: &[Value], state: &[Value], case: &str| {
+		let admitted = ingest_response(services, room_id, auth_chain, state).await;
 
-	assert!(!services.timeline.pdu_exists(&other_id).await, "from auth_chain");
+		assert!(!services.timeline.pdu_exists(&other_id).await, "{case}");
+		admitted
+	};
+
+	let state = [create.clone(), join.clone(), renamed, topic];
+	let admitted = ingest_without_other(from_ref(&other), &state, "from auth_chain").await?;
+
 	assert!(!services.timeline.pdu_exists(&renamed_id).await, "an event naming it");
 	assert!(admitted.values().any(|id| id == &topic_id));
 
-	let admitted = ingest_response(services, room_id, &[], &[create, join, other]).await?;
+	let admitted =
+		ingest_without_other(&[], &[create, join, other.clone()], "from state").await?;
 
-	assert!(!services.timeline.pdu_exists(&other_id).await, "from state");
 	assert!(admitted.values().any(|id| id == &create_id));
+
+	services.db["eventid_outlierpdu"].remove(&create_id);
+
+	let admitted =
+		ingest_without_other(from_ref(&other), &state, "with the known create lost").await?;
+
+	assert!(admitted.values().any(|id| id == &create_id));
+	assert!(services.timeline.pdu_exists(&create_id).await, "the known create stored again");
 
 	services.db["roomid_shortstatehash"].insert(room_id.as_bytes(), b"bad");
 
@@ -904,17 +924,30 @@ async fn ingest_as(
 ) -> Result<HashMap<u64, OwnedEventId>> {
 	let auth_chain = raw_events(auth_chain)?;
 	let state = raw_events(state)?;
-	let events = SendJoinEvents { auth_chain: &auth_chain, state: &state };
 
-	ingest_events(services, room_id, version, events).await
+	ingest_events(services, room_id, version, &auth_chain, &state).await
 }
 
+/// Ingests a response whose sender serves nothing more.
+///
+/// The fetcher is closed, so an event asked for beyond the response fails at
+/// once.
 async fn ingest_events(
 	services: &Services,
 	room_id: &RoomId,
 	version: &RoomVersionId,
-	events: SendJoinEvents<'_>,
+	auth_chain: &[Box<RawJsonValue>],
+	state: &[Box<RawJsonValue>],
 ) -> Result<HashMap<u64, OwnedEventId>> {
+	services.fetcher.interrupt().await;
+
+	let events = SendJoinEvents {
+		auth_chain,
+		state,
+		resident: server_name!("resident.example"),
+		began: Instant::now(),
+	};
+
 	services
 		.membership
 		.ingest_send_join_events(room_id, version, &room_version_rules(version)?, events)

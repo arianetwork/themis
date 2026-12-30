@@ -15,11 +15,13 @@ use tuwunel_core::{
 		BoolExt, IterStream,
 		future::TryExtExt,
 		math::usize_from_ruma_bounded,
+		option::OptionExt,
 		stream::{BroadbandExt, ReadyExt, TryIgnore, WidebandExt},
 	},
 };
 use tuwunel_matrix::{
 	Event,
+	event::Matches,
 	pdu::{PduEvent, RawPduId, Requester},
 };
 use tuwunel_service::{
@@ -208,8 +210,9 @@ pub async fn event_context(
 
 	let state_at = events_after
 		.last()
-		.map(ref_at!(1))
-		.map_or(event_id, Event::event_id);
+		.or(base_event.as_ref())
+		.or_else(|| events_before.first())
+		.map(ref_at!(1));
 
 	let state = select_state(services, room_id, state_at, sender_user, bypass_visibility);
 
@@ -354,24 +357,28 @@ where
 		.await
 }
 
-/// Selects the room state at the event that anchors the response's state.
+/// Selects the room state after the last event the response serves.
 ///
-/// An anchor without recorded state, such as a room's create event or a
-/// backfilled event, falls back to the state `fallback_state` selects for the
-/// requester, which may be none.
+/// A state event is part of the state after it. An event without recorded
+/// state, such as a room's create event or a backfilled event, falls back to
+/// the state `fallback_state` selects for the requester, which may be none.
 async fn select_state(
 	services: &Services,
 	room_id: &RoomId,
-	state_at: &EventId,
+	state_at: Option<&PduEvent>,
 	sender_user: &UserId,
 	bypass_visibility: bool,
 ) -> Result<Option<StateView>> {
-	services
-		.state
-		.pdu_shortstatehash(state_at)
-		.map_ok(StateView::from)
-		.map_ok(Some)
-		.or_else(|_| fallback_state(services, room_id, sender_user, bypass_visibility))
+	let recorded = state_at
+		.map_async(|event| services.state_accessor.state_after_event(event))
+		.map(|recorded| recorded.and_then(Result::ok))
+		.await;
+
+	if recorded.is_some() {
+		return Ok(recorded);
+	}
+
+	fallback_state(services, room_id, sender_user, bypass_visibility)
 		.map_err(|e| err!(Database("State not found: {e}")))
 		.await
 }
@@ -414,10 +421,11 @@ async fn fallback_state(
 	}
 }
 
-/// Builds the response's state after applying the lazy-loading filter.
+/// Builds the response's state after applying the request's filter.
 ///
 /// Keys are logical, since a departed member's state can hold a key with no
-/// short ID, and the filter applies to that key like any other.
+/// short ID, and the filter applies to that key like any other. The type and
+/// the lazy-loading options are judged on the key, before the event is loaded.
 async fn build_state_response(
 	services: &Services,
 	state: Option<StateView>,
@@ -432,6 +440,7 @@ async fn build_state_response(
 		.into_iter()
 		.stream()
 		.flat_map(keyed_ids)
+		.ready_filter(|((event_type, _), _)| filter.matches(&*event_type.to_cow_str()))
 		.ready_filter_map(|((event_type, state_key), event_id)| {
 			if filter.lazy_load_options.is_enabled()
 				&& event_type == StateEventType::RoomMember
@@ -448,6 +457,7 @@ async fn build_state_response(
 		.broad_filter_map(async |event_id: OwnedEventId| {
 			services.timeline.get_pdu(&event_id).ok().await
 		})
+		.ready_filter(|pdu| filter.matches(pdu))
 		.map(|pdu| pdu.served_unfolded_to(Some(requester)))
 		.broad_then(|pdu| with_membership(services, pdu, requester.user_id, encrypted))
 		.map(Event::into_format)

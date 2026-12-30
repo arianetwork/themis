@@ -19,21 +19,21 @@ use ruma::{
 		StateEventType,
 		space::child::{HierarchySpaceChildEvent as ChildEvent, SpaceChildEventContent},
 	},
-	room::{JoinRuleSummary, RestrictedSummary},
+	room::{JoinRuleSummary, RestrictedSummary, RoomType},
 	serde::Raw,
 };
 use tuwunel_core::{
 	Err, Result, implement,
 	utils::{
 		future::{BoolExt, TryExtExt},
-		stream::{BroadbandExt, IterStream, ReadyExt, TryReadyExt},
+		stream::{BroadbandExt, IterStream, ReadyExt},
 	},
 };
 use tuwunel_database::Map;
 use tuwunel_matrix::Event;
 
-use self::cache::Cached;
 pub use self::pagination_token::PaginationToken;
+use self::{Accessibility::Accessible, cache::Cached};
 
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
@@ -75,8 +75,10 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
-/// Gets the summary of a space using either local or remote (federation)
-/// sources
+/// Gets the summary of a space from local or remote (federation) sources.
+///
+/// Only a space comes with children. Any other room's child events are left
+/// out here, whether the summary was built, stored or sent by another server.
 #[implement(Service)]
 #[tracing::instrument(
 	name = "summary",
@@ -111,20 +113,37 @@ pub async fn get_summary_and_children(
 				self.get_summary_and_children_federation(room_id, sender, via)
 					.await,
 		})
+		.map_ok(without_stray_children)
 		.await
 }
 
-/// Simply returns the stripped m.space.child events of a room
+fn without_stray_children(accessibility: Accessibility) -> Accessibility {
+	match accessibility {
+		| Accessible(ParentSummary { summary, .. })
+			if summary.room_type != Some(RoomType::Space) =>
+			Accessible(ParentSummary { summary, children_state: Vec::new() }),
+
+		| accessibility => accessibility,
+	}
+}
+
+/// Tests whether a room is a child of a space.
+///
+/// The parent has to be a space, and its child event has to name a server to
+/// reach the room by. A failed read counts as no child.
 #[implement(Service)]
-pub fn get_space_children<'a>(
-	&'a self,
-	room_id: &'a RoomId,
-) -> impl Stream<Item = OwnedRoomId> + Send + 'a {
-	self.services
-		.state_accessor
-		.room_state_keys(room_id, &StateEventType::SpaceChild)
-		.ready_and_then(|state_key| OwnedRoomId::parse(state_key.as_str()).map_err(Into::into))
-		.ready_filter_map(Result::ok)
+#[tracing::instrument(level = "trace", skip(self))]
+pub async fn is_space_child(&self, space_id: &RoomId, room_id: &RoomId) -> bool {
+	let state = &self.services.state_accessor;
+	let is_linked = state
+		.room_state_get_content(space_id, &StateEventType::SpaceChild, room_id.as_str())
+		.map_ok_or(false, |content: SpaceChildEventContent| !content.via.is_empty());
+
+	is_linked.await
+		&& state
+			.get_room_type(space_id)
+			.map_ok_or(false, |room_type| room_type == RoomType::Space)
+			.await
 }
 
 /// Simply returns the stripped m.space.child events of a room
@@ -164,8 +183,11 @@ fn get_space_child_events<'a>(
 
 /// Checks whether the sender can access the child room.
 ///
-/// A restricted room whose rule names no room admits nobody uninvited, so it is
-/// hidden as an invite-only room is.
+/// Anyone may see a room they can join or knock on, or whose history is world
+/// readable. Any other room shows to its joined and invited users and to their
+/// servers. A restricted room also shows to members of a room its rule names; a
+/// rule that names none admits nobody uninvited, so it hides the room as an
+/// invite-only one is hidden. A server the room's ACL denies sees nothing.
 #[implement(Service)]
 #[tracing::instrument(
 	level = "debug",
@@ -174,6 +196,7 @@ fn get_space_child_events<'a>(
 	fields(
 		%current_room,
 		?join_rule,
+		world_readable,
 		?sender,
 	),
 )]
@@ -181,6 +204,7 @@ async fn is_accessible_child(
 	&self,
 	current_room: &RoomId,
 	join_rule: &JoinRuleSummary,
+	world_readable: bool,
 	sender: &Identifier<'_>,
 ) -> bool {
 	if let Identifier::ServerName(server_name) = sender {
@@ -196,27 +220,42 @@ async fn is_accessible_child(
 		}
 	}
 
-	if let Identifier::UserId(user_id) = sender {
-		let is_joined = self
-			.services
-			.state_cache
-			.is_joined(user_id, current_room);
+	let open = matches!(
+		join_rule,
+		JoinRuleSummary::Public | JoinRuleSummary::Knock | JoinRuleSummary::KnockRestricted(_)
+	);
 
-		let is_invited = self
-			.services
-			.state_cache
-			.is_invited(user_id, current_room);
+	if open || world_readable {
+		return true;
+	}
 
-		if is_joined.or(is_invited).await {
-			return true;
-		}
+	let joined_or_invited = match sender {
+		| Identifier::ServerName(server_name) =>
+			self.services
+				.state_cache
+				.server_joined_or_invited(server_name, current_room)
+				.await,
+
+		| Identifier::UserId(user_id) => {
+			let is_joined = self
+				.services
+				.state_cache
+				.is_joined(user_id, current_room);
+
+			let is_invited = self
+				.services
+				.state_cache
+				.is_invited(user_id, current_room);
+
+			is_joined.or(is_invited).await
+		},
+	};
+
+	if joined_or_invited {
+		return true;
 	}
 
 	match join_rule {
-		| JoinRuleSummary::Public
-		| JoinRuleSummary::Knock
-		| JoinRuleSummary::KnockRestricted(_) => true,
-
 		| JoinRuleSummary::Restricted(RestrictedSummary { allowed_room_ids }) =>
 			allowed_room_ids
 				.iter()
@@ -240,20 +279,44 @@ async fn is_accessible_child(
 	}
 }
 
-/// Returns the children of a SpaceHierarchyParentSummary, making use of the
-/// children_state field
+/// Returns the children a summary names, each with its `via` servers.
+///
+/// Every child counts, in the order of `children_state`. A caller that wants the
+/// suggested ones alone narrows the summary first, by [`suggested_children`].
 pub fn get_parent_children_via(
 	parent: &ParentSummary,
-	suggested_only: bool,
 ) -> impl DoubleEndedIterator<Item = (OwnedRoomId, impl Iterator<Item = OwnedServerName>)> + '_ {
 	parent
 		.children_state
 		.iter()
 		.map(Raw::deserialize)
 		.filter_map(Result::ok)
-		.filter_map(move |ChildEvent { state_key, content, .. }: _| {
-			(content.suggested || !suggested_only).then_some((state_key, content.via.into_iter()))
-		})
+		.map(|ChildEvent { state_key, content, .. }: _| (state_key, content.via.into_iter()))
+}
+
+/// Leaves a summary only the children its space suggests.
+///
+/// It is for a summary about to be sent. A stored one keeps every child, since
+/// it answers both kinds of request.
+#[must_use]
+pub fn suggested_children(mut parent: ParentSummary) -> ParentSummary {
+	parent.children_state.retain(is_suggested);
+	parent
+}
+
+/// Tests whether a child event links a room to its space.
+///
+/// One that gives no valid ID, or no server to reach the room by, links none.
+fn links_a_room(child: &Raw<ChildEvent>) -> bool {
+	child
+		.deserialize()
+		.is_ok_and(|child| !child.content.via.is_empty())
+}
+
+fn is_suggested(child: &Raw<ChildEvent>) -> bool {
+	child
+		.deserialize()
+		.is_ok_and(|child| child.content.suggested)
 }
 
 /// Here because cannot implement `From` across ruma-federation-api and

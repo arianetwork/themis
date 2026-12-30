@@ -1,25 +1,58 @@
-use futures::{Stream, StreamExt, TryFutureExt, pin_mut};
-use ruma::{UserId, events::ignored_user_list::IgnoredUserListEventContent};
+use std::convert::identity;
+
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
+use ruma::{
+	OwnedEventId, UserId,
+	events::{
+		TimelineEventType, ignored_user_list::IgnoredUserListEventContent, relation::RelationType,
+	},
+};
+use serde::Deserialize;
+use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
 	Result,
 	arrayvec::ArrayVec,
 	boxed, implement,
 	result::LogErr,
 	utils::{
-		BoolExt,
+		BoolExt, FutureBoolExt,
+		json::object_from_str,
 		stream::{ReadyExt, TryIgnore},
 		u64_from_u8,
 	},
 };
-use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId, Requester};
+use tuwunel_matrix::{Event, Pdu, PduId, RawPduId, Requester};
 
 use super::{
-	Service, is_ignored_event,
-	typed_relations::{CHILD_COUNT_OFFSET, KEY_LEN, Tag, prefix},
+	Service, declared, is_ignored_event,
+	typed_relations::{CHILD_COUNT_OFFSET, KEY_LEN, PREFIX_LEN, Tag, key_child, prefix},
 };
 use crate::users::is_ignored;
 
 type Seek = ArrayVec<u8, KEY_LEN>;
+
+/// The newest edit of an event and the IDs of its references.
+type Children = (Option<Pdu>, Vec<OwnedEventId>);
+
+/// How much of a room's timeline a sync response holds.
+///
+/// Its variants follow the `limited` flag the response reports to the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Section {
+	/// Every event since the client's position, an event's later edits and
+	/// references among them.
+	Complete,
+
+	/// The timeline is reported as limited: events before it were left out, or the
+	/// client has just joined the room.
+	Limited,
+}
+
+#[derive(Deserialize)]
+struct EditContent<'a> {
+	#[serde(rename = "m.new_content", borrow)]
+	new_content: Option<&'a RawJsonValue>,
+}
 
 /// Fold read-time bundled aggregations into a served event's `unsigned`,
 /// per-requester.
@@ -28,16 +61,38 @@ type Seek = ArrayVec<u8, KEY_LEN>;
 /// requester who ignores a participant or may not see its latest reply.
 /// MSC3816: the bundle's shared `current_user_participated` is recomputed for
 /// the requester. MSC3925:
-/// when `bundle_edit_relations` is enabled, the newest `m.replace` edit is
-/// folded in as the full replacement event, and the bundled thread
+/// when `bundle_edits` is enabled, the newest `m.replace` edit the requester may
+/// see is folded in as the full replacement event, and the bundled thread
 /// `latest_event` carries its own newest edit (MSC3856). MSC3267: when
-/// `bundle_reference_relations` is enabled, the `m.reference` children are
-/// folded in as a `{ chunk: [{ event_id }] }` summary. The thread presence gate
+/// `bundle_references` is enabled, the `m.reference` children the requester may
+/// see are folded in as a `{ chunk: [{ event_id }] }` summary, on the event and
+/// on the bundled thread `latest_event`; a state event, or an event with more
+/// children than `reference_search_limit`, gets none. The thread presence gate
 /// keeps the common no-bundle case to a substring scan; the edit and reference
 /// folds are skipped unless enabled.
 #[implement(Service)]
+pub fn bundle_aggregations(
+	&self,
+	requester: Requester<'_>,
+	pdu: Pdu,
+) -> impl Future<Output = Pdu> + Send {
+	self.bundle_section(requester, pdu, Section::Limited)
+}
+
+/// [`Service::bundle_aggregations`] for an event in a sync's timeline.
+///
+/// A complete section leaves out the edit and reference folds, on the event and
+/// on its bundled thread `latest_event`. The client has those children as
+/// events of the same section, and `/sync` bundles for a limited section alone
+/// (MSC2675, MSC4186). The thread summary is folded in either way.
+#[implement(Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-pub async fn bundle_aggregations(&self, requester: Requester<'_>, mut pdu: Pdu) -> Pdu {
+pub async fn bundle_section(
+	&self,
+	requester: Requester<'_>,
+	mut pdu: Pdu,
+	section: Section,
+) -> Pdu {
 	// MSC4025: an erased sender's event serves as the pruned clone, and a
 	// pruned event carries no aggregations.
 	if let Some(pruned) = self
@@ -49,49 +104,16 @@ pub async fn bundle_aggregations(&self, requester: Requester<'_>, mut pdu: Pdu) 
 		return pruned;
 	}
 
-	self.bundle_thread_for(requester, &mut pdu).await;
+	self.bundle_thread_for(requester, &mut pdu, section)
+		.await;
 
-	let replacement = self
-		.services
-		.server
-		.config
-		.rooms
-		.relations
-		.bundle_edits
-		.then_async(|| self.newest_replacement(&pdu))
-		.await
-		.flatten();
-
-	if let Some(replacement) = replacement
-		&& !self
-			.services
-			.state_accessor
-			.erased_for(requester.user_id, &replacement)
-			.await
-	{
-		let replacement = replacement.without_private_unless_sender(Some(requester));
-
-		pdu.set_replacement_bundle(&replacement.into_format())
-			.log_err()
-			.ok();
-	}
-
-	let references = self
-		.services
-		.server
-		.config
-		.rooms
-		.relations
-		.bundle_references
-		.then_async(|| self.references(&pdu))
+	let children = section
+		.eq(&Section::Limited)
+		.then_async(|| self.children(requester, &pdu))
 		.await
 		.unwrap_or_default();
 
-	if !references.is_empty() {
-		pdu.set_reference_bundle(&references)
-			.log_err()
-			.ok();
-	}
+	apply_children(&mut pdu, children);
 
 	pdu
 }
@@ -112,9 +134,24 @@ pub async fn unbundled(&self, requester: Requester<'_>, pdu: Pdu) -> Result<Pdu>
 		.map(|pruned| pruned.unwrap_or_else(|| pdu.served_unfolded_to(Some(requester))))
 }
 
+impl Section {
+	/// The section whose `limited` flag a sync response reports as given.
+	///
+	/// Pass the flag as reported: a room just joined is limited even when all of
+	/// its events fit.
+	#[inline]
+	#[must_use]
+	pub const fn reported(limited: bool) -> Self {
+		match limited {
+			| true => Self::Limited,
+			| false => Self::Complete,
+		}
+	}
+}
+
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-async fn bundle_thread_for(&self, requester: Requester<'_>, pdu: &mut Pdu) {
+async fn bundle_thread_for(&self, requester: Requester<'_>, pdu: &mut Pdu, section: Section) {
 	if pdu
 		.has_thread_bundle()
 		.log_err()
@@ -168,15 +205,15 @@ async fn bundle_thread_for(&self, requester: Requester<'_>, pdu: &mut Pdu) {
 	self.erase_thread_latest(requester.user_id, pdu)
 		.await;
 
-	let _: Option<()> = self
-		.services
-		.server
-		.config
-		.rooms
-		.relations
-		.bundle_edits
-		.then_async(|| self.bundle_thread_latest_edit(requester, pdu))
-		.await;
+	if section == Section::Complete {
+		return;
+	}
+
+	let relations = self.services.server.config.rooms.relations;
+
+	if relations.bundle_edits || relations.bundle_references {
+		self.bundle_thread_latest(requester, pdu).await;
+	}
 }
 
 /// The requester's view of the stored thread summary (MSC3440, MSC2675).
@@ -326,18 +363,18 @@ fn replace_thread_latest(pdu: &mut Pdu, latest: Pdu) -> Option<()> {
 
 /// Whether one requester may be shown `pdu` inside an aggregation.
 ///
-/// An event the requester's ignore list hides never is (MSC2675); otherwise
-/// the room's history visibility decides. The ignore test runs first because
-/// it reads nothing.
+/// An event whose sender the requester ignores never is, not even a state
+/// event, which other paths still serve (MSC2675); otherwise the room's history
+/// visibility decides. The ignore test runs first because it reads nothing.
 #[implement(Service)]
 // Unspanned: span frames on this path overflow the debug-build worker stack.
-async fn shown_to(
+pub(super) async fn shown_to(
 	&self,
 	sender_user: &UserId,
 	ignored: Option<&IgnoredUserListEventContent>,
 	pdu: &Pdu,
 ) -> bool {
-	!is_ignored_event(ignored, pdu)
+	!is_ignored(ignored, pdu.sender())
 		&& self
 			.services
 			.state_accessor
@@ -447,13 +484,14 @@ fn thread_result_or_drop<T, E>(pdu: &mut Pdu, result: Result<T, E>) -> Option<T>
 
 fn drop_thread_bundle(pdu: &mut Pdu) { pdu.remove_thread_bundle().log_err().ok(); }
 
-/// The thread module's aggregated `latest_event` (MSC3856): when the edit
-/// fold is enabled, the bundled latest reply carries its own newest
-/// `m.replace` edit, so thread previews track edits. Erased-sender bundles
-/// stay in their pruned form.
+/// Folds the latest reply's own edit and references into the thread summary.
+///
+/// The thread module aggregates its `latest_event` like any event (MSC3856), so
+/// thread previews track edits. A latest reply with neither is served as it
+/// stands, and one from an erased sender stays in its pruned form.
 #[implement(Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-async fn bundle_thread_latest_edit(&self, requester: Requester<'_>, pdu: &mut Pdu) {
+async fn bundle_thread_latest(&self, requester: Requester<'_>, pdu: &mut Pdu) {
 	let identity = pdu.thread_latest_event().log_err();
 
 	let Some((event_id, _)) = thread_result_or_drop(pdu, identity).flatten() else {
@@ -481,92 +519,221 @@ async fn bundle_thread_latest_edit(&self, requester: Requester<'_>, pdu: &mut Pd
 		return;
 	}
 
-	let Some(replacement_event) = self.newest_replacement(&latest_event).await else {
-		return;
-	};
+	let children = self.children(requester, &latest_event).await;
 
-	if self
-		.services
-		.state_accessor
-		.erased_for(requester.user_id, &replacement_event)
-		.await
-	{
-		return;
+	if apply_children(&mut latest_event, children) {
+		replace_thread_latest(pdu, latest_event);
 	}
-
-	let replacement_event = replacement_event.without_private_unless_sender(Some(requester));
-	let replacement = latest_event
-		.set_replacement_bundle(&replacement_event.into_format())
-		.log_err();
-
-	if thread_result_or_drop(pdu, replacement).is_none() {
-		return;
-	}
-
-	replace_thread_latest(pdu, latest_event);
 }
 
-/// MSC3925: the newest `m.replace` edit of `parent` as a full event, or `None`
-/// when `parent` is redacted or has no valid edit. An edit counts only when it
-/// shares the parent's sender and type and is not itself redacted; newest is by
-/// `origin_server_ts`, which the typed index sorts on.
+/// The newest edit and the references to fold into an event, each when enabled.
+///
+/// The edit is readied for the requester like any event served to them.
 #[implement(Service)]
-#[tracing::instrument(skip_all, level = "trace")]
-async fn newest_replacement(&self, parent: &Pdu) -> Option<Pdu> {
-	if parent.is_redacted() {
+// Unspanned: span frames on this path overflow the debug-build worker stack.
+async fn children(&self, requester: Requester<'_>, pdu: &Pdu) -> Children {
+	let relations = self.services.server.config.rooms.relations;
+	let replacement = relations
+		.bundle_edits
+		.then_async(|| self.newest_replacement(requester, pdu))
+		.await
+		.flatten()
+		.map(|replacement| replacement.served_unfolded_to(Some(requester)));
+
+	let references = relations
+		.bundle_references
+		.then_async(|| self.references(requester, pdu))
+		.await
+		.unwrap_or_default();
+
+	(replacement, references)
+}
+
+/// Folds an event's children into its `unsigned`.
+///
+/// Returns whether any was folded in. A bundle that cannot be written is logged
+/// and left out, which leaves the other in place.
+fn apply_children(pdu: &mut Pdu, (replacement, references): Children) -> bool {
+	let edited = replacement.is_some_and(|replacement| {
+		pdu.set_replacement_bundle(&replacement.into_format())
+			.log_err()
+			.is_ok()
+	});
+
+	let referenced = !references.is_empty()
+		&& pdu
+			.set_reference_bundle(&references)
+			.log_err()
+			.is_ok();
+
+	edited || referenced
+}
+
+/// MSC3925: the newest edit of `original` a requester may see, as a full event.
+///
+/// Only a valid edit counts: it shares the original's room, sender and type,
+/// neither has a `state_key`, the original is not an edit itself, and an
+/// unencrypted edit has an `m.new_content` object. Newest is by `origin_server_ts`, then by
+/// the lexicographically largest `event_id`. An edit the room's history
+/// visibility hides from the requester is passed over for the one before it.
+///
+/// `None` when nothing counts within the search limit, or when the requester
+/// ignores the sender or must not see the edit after the sender's erasure. The
+/// scan is sequential because callers already serve events concurrently.
+#[implement(Service)]
+// Unspanned: span frames on this path overflow the debug-build worker stack.
+// size firewall
+#[boxed(debug)]
+async fn newest_replacement<'a>(
+	&'a self,
+	requester: Requester<'a>,
+	original: &'a Pdu,
+) -> Option<Pdu> {
+	if !is_editable(original) {
 		return None;
 	}
 
-	let parent_id: PduId = self
+	let original_id: PduId = self
 		.services
 		.timeline
-		.get_pdu_id(parent.event_id())
+		.get_pdu_id(original.event_id())
 		.map_ok(Into::into)
 		.await
 		.ok()?;
 
-	let replacements = self.replacement_children(parent, parent_id);
+	let limit = self
+		.services
+		.server
+		.config
+		.rooms
+		.relations
+		.edit_search_limit;
 
-	pin_mut!(replacements);
-	replacements.next().await
+	let (_, edit) = self
+		.replacement_rows(original_id, limit)
+		.map(Ok)
+		.try_fold(None, async |newest: Option<(u64, Pdu)>, (ts, edit_id)| {
+			if newest
+				.as_ref()
+				.is_some_and(|(newest_ts, _)| ts != *newest_ts)
+			{
+				return Err(newest);
+			}
+
+			let edit = self
+				.shown_edit(requester.user_id, original, edit_id)
+				.await
+				.map(|edit| (ts, edit));
+
+			Ok(largest_id(newest, edit))
+		})
+		.await
+		.unwrap_or_else(identity)?;
+
+	let hidden = self
+		.services
+		.state_accessor
+		.erased_for(requester.user_id, &edit)
+		.or(self
+			.services
+			.users
+			.user_is_ignored(edit.sender(), requester.user_id))
+		.await;
+
+	hidden.is_false().then_some(edit)
 }
 
-/// Stream `parent`'s valid `m.replace` children, newest `origin_server_ts`
-/// first, from the typed index. A child counts only when it shares the parent's
-/// sender and type and is not itself redacted.
+/// Whether edits of an event are bundled at all.
+///
+/// A redacted event, a state event and an event that is itself an edit take
+/// none.
+pub(super) fn is_editable(original: &Pdu) -> bool {
+	!original.is_redacted()
+		&& original.state_key().is_none()
+		&& declared(original)
+			.is_none_or(|relation| relation.rel_type != RelationType::Replacement)
+}
+
+/// Stream the timestamp and position of an event's stored edits, newest
+/// timestamp first, from the typed index.
+///
+/// Rows of one timestamp are neighbours in order of arrival, so a caller settles
+/// their tie itself. The limit counts rows read, whatever becomes of them.
 #[implement(Service)]
-fn replacement_children<'a>(
-	&'a self,
-	parent: &'a Pdu,
-	parent_id: PduId,
-) -> impl Stream<Item = Pdu> + Send + 'a {
-	let shortroomid = parent_id.shortroomid;
-	let prefix = prefix(shortroomid, parent_id.count, Tag::Replace);
-
-	let mut seek = Seek::new();
-
-	seek.extend(prefix.iter().copied());
-	seek.extend([u8::MAX; size_of::<u64>() * 2]);
+fn replacement_rows(
+	&self,
+	original_id: PduId,
+	limit: usize,
+) -> impl Stream<Item = (u64, PduId)> + Send + '_ {
+	let prefix = prefix(original_id.shortroomid, original_id.count, Tag::Replace);
+	let seek: Seek = prefix
+		.iter()
+		.copied()
+		.chain([u8::MAX; size_of::<u64>() * 2])
+		.collect();
 
 	self.db
 		.relatesto_typed
 		.rev_raw_keys_from(seek.as_slice())
 		.ignore_err()
 		.ready_take_while(move |key| key.starts_with(&prefix))
-		.map(|key| u64_from_u8(&key[CHILD_COUNT_OFFSET..KEY_LEN]))
-		.map(PduCount::from_unsigned)
-		.map(move |count| (shortroomid, count))
-		.filter_map(async |(shortroomid, count)| {
-			let child_id: RawPduId = PduId { shortroomid, count }.into();
-			self.services
-				.timeline
-				.get_pdu_from_id(&child_id)
-				.await
-				.ok()
-				.filter(|child| !child.is_redacted())
-				.filter(|child| child.sender() == parent.sender())
-				.filter(|child| child.kind() == parent.kind())
+		.take(limit)
+		.ready_filter_map(|key| {
+			key_child(key).map(|edit_id| {
+				let ts = u64_from_u8(&key[PREFIX_LEN..CHILD_COUNT_OFFSET]);
+
+				(ts, edit_id)
+			})
 		})
+}
+
+/// Loads one stored edit, `None` unless it is valid and the room's history
+/// visibility shows it to the user.
+///
+/// One that fails to load is `None` too, so the search goes on to an earlier
+/// edit. Validity comes first because it reads nothing more.
+#[implement(Service)]
+// Unspanned: span frames on this path overflow the debug-build worker stack.
+async fn shown_edit(&self, user_id: &UserId, original: &Pdu, edit_id: PduId) -> Option<Pdu> {
+	let edit = self
+		.services
+		.timeline
+		.get_pdu_from_id(&edit_id.into())
+		.await
+		.ok()
+		.filter(|edit| is_valid_edit(original, edit))?;
+
+	self.services
+		.state_accessor
+		.user_can_see_event(user_id, &edit)
+		.await
+		.then_some(edit)
+}
+
+/// Whether `edit` may replace the content of an editable `original`.
+///
+/// The new content of an encrypted edit is in its ciphertext, where only
+/// clients can check it.
+pub(super) fn is_valid_edit(original: &Pdu, edit: &Pdu) -> bool {
+	!edit.is_redacted()
+		&& edit.state_key().is_none()
+		&& edit.room_id() == original.room_id()
+		&& edit.sender() == original.sender()
+		&& edit.kind() == original.kind()
+		&& (*edit.kind() == TimelineEventType::RoomEncrypted || has_new_content(edit))
+}
+
+fn has_new_content(edit: &Pdu) -> bool {
+	object_from_str(edit.content().get())
+		.and_then(|EditContent { new_content }| new_content)
+		.is_some_and(|new_content| new_content.get().starts_with('{'))
+}
+
+fn largest_id(newest: Option<(u64, Pdu)>, edit: Option<(u64, Pdu)>) -> Option<(u64, Pdu)> {
+	newest
+		.into_iter()
+		.chain(edit)
+		.max_by(|(_, a), (_, b)| a.event_id().cmp(b.event_id()))
 }
 
 /// The spec'd redacted form of a thread root whose sender the requester ignores.

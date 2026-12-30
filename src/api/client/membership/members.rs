@@ -1,15 +1,15 @@
 use axum::extract::State;
 use futures::{FutureExt, StreamExt};
 use ruma::{
+	OwnedMxcUri,
 	api::client::membership::{
 		get_member_events,
 		joined_members::{self, v3::RoomMember},
 	},
-	events::{
-		StateEventType,
-		room::member::{MembershipState, RoomMemberEventContent},
-	},
+	events::{StateEventType, room::member::MembershipState},
+	serde::default_on_error,
 };
+use serde::Deserialize;
 use tuwunel_core::{
 	Err, Result, at, err, is_equal_to, is_not_equal_to,
 	utils::{future::OptionFutureExt, option::OptionExt, stream::ReadyExt},
@@ -18,9 +18,29 @@ use tuwunel_matrix::{Event, PduCount};
 
 use crate::{Ruma, RumaInline};
 
+#[derive(Deserialize)]
+struct Membership {
+	membership: MembershipState,
+}
+
+/// A member as the joined members list shows them.
+///
+/// A name or avatar of the wrong type is left out, and the member kept.
+#[derive(Deserialize)]
+struct Member {
+	membership: MembershipState,
+
+	#[serde(default, deserialize_with = "default_on_error")]
+	displayname: Option<String>,
+
+	#[serde(default, deserialize_with = "default_on_error")]
+	avatar_url: Option<OwnedMxcUri>,
+}
+
 /// Lists the room's member events at the current state or a token's snapshot.
 ///
-/// Accepts sync `prev_batch`/`next_batch` and `/messages` tokens.
+/// Accepts sync `prev_batch`/`next_batch` and `/messages` tokens. With both
+/// membership filters given, a member matching either is listed.
 /// Visibility is decided from the caller's current membership; Synapse
 /// decides it from the state at the token. A former member's snapshot never
 /// extends past their departure.
@@ -54,9 +74,10 @@ pub(crate) async fn get_member_events_route(
 
 	let membership = body.membership.as_ref();
 	let not_membership = body.not_membership.as_ref();
-	let membership_filter = |content: &RoomMemberEventContent| {
-		membership.is_none_or(is_equal_to!(&content.membership))
-			&& not_membership.is_none_or(is_not_equal_to!(&content.membership))
+	let unfiltered = membership.is_none() && not_membership.is_none();
+	let membership_filter = |Membership { membership: actual }: &Membership| {
+		membership.is_some_and(is_equal_to!(actual))
+			|| not_membership.is_some_and(is_not_equal_to!(actual))
 	};
 
 	Ok(get_member_events::v3::Response {
@@ -66,9 +87,11 @@ pub(crate) async fn get_member_events_route(
 			.ready_filter(|((ty, _), _)| *ty == StateEventType::RoomMember)
 			.map(at!(1))
 			.ready_filter(|pdu| {
-				pdu.get_content::<RoomMemberEventContent>()
-					.as_ref()
-					.is_ok_and(membership_filter)
+				unfiltered
+					|| pdu
+						.get_content()
+						.as_ref()
+						.is_ok_and(membership_filter)
 			})
 			.map(Event::into_pdu)
 			.map(|pdu| pdu.served_unfolded_to(Some(requester)))
@@ -83,7 +106,7 @@ pub(crate) async fn get_member_events_route(
 /// Lists all members of a room.
 ///
 /// - The sender user must be in the room, or the room must be world-readable
-/// - An appservice needs its sender or one of its namespaced users joined
+/// - Otherwise an appservice needs its sender or a namespaced user joined
 pub(crate) async fn joined_members_route(
 	State(services): State<crate::State>,
 	body: Ruma<joined_members::v3::Request>,
@@ -117,16 +140,13 @@ pub(crate) async fn joined_members_route(
 			.ready_filter(|((ty, _), _)| *ty == StateEventType::RoomMember)
 			.map(at!(1))
 			.ready_filter_map(|pdu| {
-				let content = pdu.get_content::<RoomMemberEventContent>().ok()?;
+				let content = pdu.get_content::<Member>().ok()?;
 
 				let matches = content.membership == MembershipState::Join;
 
 				matches.then(|| {
 					let sender = pdu.sender().to_owned();
-					let member = RoomMember {
-						display_name: content.displayname,
-						avatar_url: content.avatar_url,
-					};
+					let member = room_member(content);
 
 					(sender, member)
 				})
@@ -134,4 +154,11 @@ pub(crate) async fn joined_members_route(
 			.collect()
 			.await,
 	})
+}
+
+fn room_member(Member { displayname, avatar_url, .. }: Member) -> RoomMember {
+	RoomMember {
+		display_name: displayname,
+		avatar_url: avatar_url.filter(|url| !url.as_str().is_empty()),
+	}
 }

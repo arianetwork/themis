@@ -7,7 +7,7 @@
 mod install;
 mod member;
 
-use std::{collections::btree_map::Entry, iter::once};
+use std::iter::once;
 
 use futures::future::join;
 use ruma::{
@@ -389,9 +389,7 @@ where
 		.await
 		.map_err(|_| err!(Database("Room does not exist")))?;
 
-	let (pdu_json, replaced_join) = self
-		.read_replaced(pdu, pdu_json, &install)
-		.await?;
+	let (pdu_json, replaced_join) = self.read_replaced(pdu, pdu_json, &install).await;
 
 	let txn = self.services.pdu_metadata.stage_referenced(
 		install.txn(&self.db.db),
@@ -472,7 +470,7 @@ where
 	// A new snapshot's or the replay's counts after every lock, so their permits
 	// never wait on one, and before the event's count, so they sort first.
 	let (txn, installed) = self
-		.stage_install(txn, install, member_recounts, shortroomid, pdu.event_id())
+		.stage_install(txn, install, member_recounts, shortroomid, pdu)
 		.await;
 
 	let Installed {
@@ -551,6 +549,10 @@ where
 	// Before any await, so a cancelled append still drops the stale summary and signals.
 	self.signal_state_change(pdu, replaced);
 
+	if let Some(arrival) = arrival {
+		self.release_pending(room_id, arrival);
+	}
+
 	// Before the count retires and wakes the obligations runner, so it reads no stale
 	// appservice answer.
 	if let Some(member) = member {
@@ -610,7 +612,7 @@ async fn read_replaced(
 	pdu: &PduEvent,
 	pdu_json: CanonicalJsonObject,
 	install: &Install<'_>,
-) -> Result<(CanonicalJsonObject, ReplacedJoin)> {
+) -> (CanonicalJsonObject, ReplacedJoin) {
 	let state_key = pdu.state_key();
 	let prev_state = state_key
 		.map_async(|state_key| self.prev_state(pdu, state_key, install))
@@ -618,14 +620,14 @@ async fn read_replaced(
 		.flatten();
 
 	let pdu_json = if state_key.is_some() {
-		with_prev_unsigned(pdu_json, prev_state.as_ref())?
+		with_prev_unsigned(pdu_json, prev_state.as_ref())
 	} else {
 		pdu_json
 	};
 
 	let replaced_join = self.replaced_join(pdu, prev_state.as_ref()).await;
 
-	Ok((pdu_json, replaced_join))
+	(pdu_json, replaced_join)
 }
 
 #[implement(super::Service)]
@@ -668,52 +670,56 @@ async fn prev_state(
 ///
 /// Adds the replaced event's `prev_content`, `prev_sender` and
 /// `replaces_state`, from which clients read a membership or other state
-/// change. A non-object `unsigned` is logged and left as it is.
+/// change. Content that is not an object is left out, and so is any
+/// `prev_content` the event came with. A non-object `unsigned` is logged and
+/// left as it is.
 pub(super) fn with_prev_unsigned(
 	mut pdu_json: CanonicalJsonObject,
 	prev_state: Option<&PduEvent>,
-) -> Result<CanonicalJsonObject> {
-	let replaced = || {
-		prev_state
-			.map(prev_state_unsigned)
-			.transpose()
-			.map(Option::unwrap_or_default)
-	};
+) -> CanonicalJsonObject {
+	let unsigned = pdu_json
+		.entry("unsigned".into())
+		.or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
 
-	match pdu_json.entry("unsigned".into()) {
-		| Entry::Vacant(entry) => {
-			entry.insert(CanonicalJsonValue::Object(replaced()?));
-		},
-		| Entry::Occupied(entry) => match entry.into_mut() {
-			| CanonicalJsonValue::Object(unsigned) => unsigned.extend(replaced()?),
-			| _ => error!("Invalid unsigned type in pdu."),
-		},
+	match (unsigned, prev_state) {
+		| (CanonicalJsonValue::Object(_), None) => {},
+		| (CanonicalJsonValue::Object(unsigned), Some(prev_state)) =>
+			replace_prev_state(unsigned, prev_state),
+		| _ => error!("Invalid unsigned type in pdu."),
 	}
 
-	Ok(pdu_json)
+	pdu_json
 }
 
-fn prev_state_unsigned(prev_state: &PduEvent) -> Result<CanonicalJsonObject> {
+fn replace_prev_state(unsigned: &mut CanonicalJsonObject, prev_state: &PduEvent) {
+	unsigned.remove("prev_content");
+	unsigned.extend(prev_state_unsigned(prev_state));
+}
+
+fn prev_state_unsigned(
+	prev_state: &PduEvent,
+) -> impl Iterator<Item = <CanonicalJsonObject as IntoIterator>::Item> {
 	let prev_content = prev_state
-		.get_content::<CanonicalJsonObject>()
-		.map_err(|e| {
-			err!(Database(error!("Failed to convert prev_state to canonical JSON: {e}")))
-		})?;
+		.get_content()
+		.map(CanonicalJsonValue::Object)
+		.inspect_err(|error| {
+			debug_warn!(
+				event_id = %prev_state.event_id(),
+				%error,
+				"Replaced state has no readable content."
+			);
+		})
+		.ok();
 
-	let unsigned = [
-		("prev_content".into(), CanonicalJsonValue::Object(prev_content)),
-		(
-			"prev_sender".into(),
-			CanonicalJsonValue::String(prev_state.sender().to_string()),
-		),
-		(
-			"replaces_state".into(),
-			CanonicalJsonValue::String(prev_state.event_id().to_string()),
-		),
+	let text = |value: &str| CanonicalJsonValue::String(value.to_owned()).into();
+
+	[
+		("prev_content", prev_content),
+		("prev_sender", text(prev_state.sender().as_str())),
+		("replaces_state", text(prev_state.event_id().as_str())),
 	]
-	.into();
-
-	Ok(unsigned)
+	.into_iter()
+	.filter_map(|(key, value)| value.map(|value| (key.into(), value)))
 }
 
 /// The same user's join that a member event replaces, when the event is itself
@@ -784,7 +790,7 @@ async fn stage_sender_read(
 /// The guard comes back whatever the redaction returns, so the caller keeps
 /// the count unretired through the room state's install.
 #[implement(super::Service)]
-async fn stage_prepared_redaction<'a>(
+pub(super) async fn stage_prepared_redaction<'a>(
 	&self,
 	txn: Txn,
 	redaction: Redaction,
@@ -813,13 +819,17 @@ pub(super) fn copies_push_rule(
 	*membership == MembershipState::Join && replaced_join.is_none()
 }
 
-/// Drops the room's cached space summary after a state event or a replacement
-/// of the room's current state, and signals its sticky events on a replacement.
+/// Drops the room's cached space summary after a state event, a redaction or a
+/// replacement of the room's current state, and signals its sticky events on a
+/// replacement.
+///
+/// A redaction may empty a state event the summary was built from, such as the
+/// one naming a child.
 #[implement(super::Service)]
 fn signal_state_change(&self, pdu: &PduEvent, replaced: bool) {
 	let room_id = pdu.room_id();
 
-	if pdu.state_key().is_some() || replaced {
+	if pdu.state_key().is_some() || replaced || *pdu.kind() == TimelineEventType::RoomRedaction {
 		self.services.spaces.cache_evict(room_id);
 	}
 
@@ -831,17 +841,17 @@ fn signal_state_change(&self, pdu: &PduEvent, replaced: bool) {
 /// Queue an `m.room.message` event when it is an admin command.
 ///
 /// The queued command carries the event's sender, so a handler can tell who
-/// issued it, and the event's id, which its response replies to.
+/// issued it, and the event's id, which its response replies to. A message
+/// without a text body holds no command.
 #[implement(super::Service)]
 async fn maybe_queue_admin_command(&self, pdu: &PduEvent) -> Result {
 	if *pdu.kind() != TimelineEventType::RoomMessage {
 		return Ok(());
 	}
 
-	let MessageBody { body } = serde_json::from_str(pdu.content().get())
-		.map_err(|e| err!(Request(BadJson("Failed to deserialize content into type: {e}"))))?;
-
-	let Some(BorrowedText(body)) = body else {
+	let Ok(MessageBody { body: Some(BorrowedText(body)) }) =
+		serde_json::from_str(pdu.content().get())
+	else {
 		return Ok(());
 	};
 

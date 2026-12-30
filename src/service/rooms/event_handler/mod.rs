@@ -19,6 +19,7 @@ mod parse_incoming_pdu;
 mod policy_server;
 mod prev_walk;
 mod provenance;
+mod release;
 mod resolve_state;
 mod state_at_incoming;
 mod state_local_build;
@@ -27,13 +28,16 @@ mod upgrade_outlier_pdu;
 use std::{fmt::Write, num::NonZeroUsize, sync::Arc};
 
 use async_trait::async_trait;
+use loole::{Receiver, Sender, unbounded};
 use ruma::{OwnedRoomId, RoomVersionId, events::AnyStrippedStateEvent, serde::Raw};
 use tuwunel_core::{Result, utils::MutexMap};
 use tuwunel_database::Map;
 
+pub(super) use self::parse_incoming_pdu::{Requested, parse_requested_pdu};
 use self::{
 	backoff::BackoffCounters,
 	prev_walk::{InFlightWalks, PrevWalkCounters},
+	release::Release,
 	state_local_build::StateLocalCounters,
 };
 pub use self::{
@@ -75,6 +79,13 @@ pub struct Service {
 
 	backoff: BackoffCounters,
 
+	/// Redactions whose event arrived, for the worker that weighs them again.
+	releases: (Sender<Release>, Receiver<Release>),
+
+	/// Interrupts the read of the event a received redaction names.
+	#[cfg(test)]
+	pub(crate) weighed_target: Fault,
+
 	/// Fails the read of a re-received event's own soft-fail marker.
 	#[cfg(test)]
 	pub(crate) standing_marker: Fault,
@@ -110,6 +121,7 @@ impl crate::Service for Service {
 			prev_walk: PrevWalkCounters::default(),
 			prev_walks_in_flight: InFlightWalks::default(),
 			backoff: BackoffCounters::default(),
+			releases: unbounded(),
 			db: Data {
 				eventid_backoff: args.db["eventid_backoff"].clone(),
 				eventid_policysigstate: args.db["eventid_policysigstate"].clone(),
@@ -117,12 +129,33 @@ impl crate::Service for Service {
 				roomtseventid_prevwalk: args.db["roomtseventid_prevwalk"].clone(),
 			},
 			#[cfg(test)]
+			weighed_target: Fault::default(),
+			#[cfg(test)]
 			standing_marker: Fault::default(),
 			#[cfg(test)]
 			prev_marker: Fault::default(),
 			#[cfg(test)]
 			accepted_mapping: Fault::default(),
 		}))
+	}
+
+	#[tracing::instrument(level = "debug", skip_all)]
+	async fn worker(self: Arc<Self>) -> Result {
+		if self.services.db.is_read_only() {
+			return Ok(()); // Weighing an event again writes its outcome.
+		}
+
+		self.release_worker().await;
+
+		Ok(())
+	}
+
+	async fn interrupt(&self) {
+		let (sender, _) = &self.releases;
+
+		if !sender.is_closed() {
+			sender.close();
+		}
 	}
 
 	async fn memory_usage(&self, out: &mut (dyn Write + Send)) -> Result {

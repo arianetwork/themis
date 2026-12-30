@@ -42,6 +42,8 @@ use crate::{
 	test_utils::{fixture, poll_once},
 };
 
+mod references;
+
 /// The room's state lock and a redaction target's evaluation lock, as an append
 /// of the target's redaction holds them.
 type Locks = (RoomMutexGuard, EventMutexGuard);
@@ -615,6 +617,7 @@ async fn own_latest_reply_is_served_unfolded() -> Result {
 
 	room.set_unsigned(&latest, &unsigned).await?;
 	room.set_unsigned(&edited, &unsigned).await?;
+	room.set_unsigned(&replacement, &unsigned).await?;
 
 	let own = room.served(&root, sender()).await?;
 	let own = &own["unsigned"]["m.relations"]["m.thread"]["latest_event"]["unsigned"];
@@ -627,11 +630,24 @@ async fn own_latest_reply_is_served_unfolded() -> Result {
 	let own = &own["unsigned"]["m.relations"]["m.thread"]["latest_event"]["unsigned"];
 
 	assert_eq!(own["transaction_id"], "own-txn", "the edit fold dropped the private fields");
-	assert_eq!(own["m.relations"]["m.replace"]["event_id"], json!(replacement));
 	assert!(
 		own["m.relations"].get("m.thread").is_none(),
 		"the edit fold kept a stored summary"
 	);
+
+	let direct = room.served(&edited, sender()).await?;
+
+	for bundling in [own, &direct["unsigned"]] {
+		let edit = &bundling["m.relations"]["m.replace"];
+		let unsigned = &edit["unsigned"];
+
+		assert_eq!(edit["event_id"], json!(replacement));
+		assert_eq!(unsigned["transaction_id"], "own-txn");
+		assert!(
+			unsigned.get("m.relations").is_none(),
+			"the bundled edit kept the summary stored on it: {edit}",
+		);
+	}
 
 	let other = room
 		.served(&root, user_id!("@bob:localhost"))
@@ -888,15 +904,9 @@ impl<'a> Room<'a> {
 		event_id: &EventId,
 		content: Value,
 	) -> Result<(RawPduId, PduEvent)> {
-		let Self(services, shortroomid, room) = self;
-		let pdu_id: RawPduId = PduId { shortroomid: *shortroomid, count }.into();
-		let pdu: PduEvent =
-			serde_json::from_value(event(room, event_id, "m.room.message", content))?;
+		let event = event(self.2, event_id, "m.room.message", content);
 
-		services.db["eventid_pduid"].insert(event_id.as_bytes(), pdu_id.as_bytes());
-		services.db["pduid_pdu"].raw_put(pdu_id, Json(&pdu));
-
-		Ok((pdu_id, pdu))
+		self.store_event(count, event_id, event)
 	}
 
 	/// Redact an event as `append_pdu` does.
@@ -968,6 +978,26 @@ impl<'a> Room<'a> {
 
 		Ok((pdu_id, to_value(pdu.await?)?))
 	}
+}
+
+/// Store any event of the room without indexing it.
+///
+/// The caller names every field, so the sender can be remote.
+#[implement(Room, params = "<'_>")]
+fn store_event(
+	&self,
+	count: PduCount,
+	event_id: &EventId,
+	event: Value,
+) -> Result<(RawPduId, PduEvent)> {
+	let Self(services, shortroomid, _) = self;
+	let pdu_id: RawPduId = PduId { shortroomid: *shortroomid, count }.into();
+	let pdu: PduEvent = serde_json::from_value(event)?;
+
+	services.db["eventid_pduid"].insert(event_id.as_bytes(), pdu_id.as_bytes());
+	services.db["pduid_pdu"].raw_put(pdu_id, Json(&pdu));
+
+	Ok((pdu_id, pdu))
 }
 
 impl Wake for CountAtReplyWrite {

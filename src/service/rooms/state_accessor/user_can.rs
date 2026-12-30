@@ -4,7 +4,7 @@
 //! membership metadata. Invite and tombstone checks use the normal event-build
 //! pipeline as non-persisting authorization probes.
 
-use futures::{TryFutureExt, future::OptionFuture};
+use futures::{FutureExt, TryFutureExt, future::OptionFuture};
 use ruma::{
 	EventId, RoomId, UserId,
 	events::{
@@ -12,17 +12,16 @@ use ruma::{
 		room::{
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			member::{MembershipState, RoomMemberEventContent},
+			power_levels::RoomPowerLevels,
 			tombstone::RoomTombstoneEventContent,
 		},
 	},
 };
 use tuwunel_core::{
 	Err, Result, boxed, err, implement,
-	utils::{
-		BoolExt, FutureBoolExt, OptionExt, future::TryExtExt, result::NotFound, time::now_millis,
-	},
+	utils::{BoolExt, FutureBoolExt, OptionExt, result::NotFound, time::now_millis},
 };
-use tuwunel_matrix::{Event, PduCount, StateKey, pdu::PduBuilder};
+use tuwunel_matrix::{Event, PduCount, PduEvent, StateKey, pdu::PduBuilder};
 
 use super::StateView;
 use crate::rooms::{short::ShortStateHash, state::RoomMutexGuard};
@@ -39,12 +38,30 @@ struct Snapshot {
 	recorded: bool,
 }
 
+/// A redaction to judge: who asks for which event's, in which room.
+///
+/// The target is `None` when this server does not hold it.
+pub(crate) struct RedactionBy<'a> {
+	pub(crate) target: Option<&'a PduEvent>,
+	pub(crate) sender: &'a UserId,
+	pub(crate) room_id: &'a RoomId,
+
+	/// Judged by the federation rule, as a received redaction is.
+	pub(crate) federation: bool,
+}
+
 /// Reports whether a user may redact an event in a room.
 ///
-/// Cross-room targets are denied, while create and server-ACL targets return a
-/// forbidden error. Federation permits the own-event rule for any sender on
-/// the target sender's server; power-level failures fall back to create-event
-/// ownership and exact sender equality.
+/// Cross-room targets are denied, and so is a create event, without which other
+/// servers could not join the room through this one. A local request for a
+/// create or server ACL event returns a forbidden error that says why; a
+/// received redaction of a server ACL is judged like any other, as the servers
+/// it also reached apply it. A sender below the
+/// redact level may redact their own events. Over federation that covers any
+/// event from their server. Here it covers any local user's event when the
+/// sender is a server admin.
+/// Power-level failures fall back to create-event ownership and exact sender
+/// equality.
 #[implement(super::Service)]
 pub async fn user_can_redact(
 	&self,
@@ -53,59 +70,114 @@ pub async fn user_can_redact(
 	room_id: &RoomId,
 	federation: bool,
 ) -> Result<bool> {
-	let redacting_event = self.services.timeline.get_pdu(redacts).await;
+	let target = self
+		.services
+		.timeline
+		.get_pdu(redacts)
+		.map(Result::ok)
+		.await;
 
-	if redacting_event
-		.as_ref()
-		.is_ok_and(|pdu| pdu.room_id() != room_id)
-	{
+	self.may_redact(target.as_ref(), sender, room_id, federation)
+		.await
+}
+
+/// Reports whether a user may redact `target`, read by the caller.
+///
+/// The rules are those of `user_can_redact`. `None` stands for an event this
+/// server does not hold. A sender at the redact level may redact it, as may the
+/// room's creator where no power levels can be read. Nobody else may, since only
+/// the event shows whose it is.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub(crate) async fn may_redact(
+	&self,
+	target: Option<&PduEvent>,
+	sender: &UserId,
+	room_id: &RoomId,
+	federation: bool,
+) -> Result<bool> {
+	let asked = RedactionBy { target, sender, room_id, federation };
+
+	self.may_redact_under(None, asked).await
+}
+
+/// Reports whether a user may redact `target`, judged by the caller's read of
+/// the room's power levels when it passes one.
+///
+/// The rules are those of `may_redact`. Passing the read avoids a second one,
+/// whose failure the caller could not check.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub(crate) async fn may_redact_under(
+	&self,
+	power_levels: Option<Result<RoomPowerLevels>>,
+	RedactionBy { target, sender, room_id, federation }: RedactionBy<'_>,
+) -> Result<bool> {
+	if target.is_some_and(|target| target.room_id() != room_id) {
 		return Ok(false);
 	}
 
-	if redacting_event
-		.as_ref()
-		.is_ok_and(|pdu| *pdu.kind() == TimelineEventType::RoomCreate)
-	{
-		return Err!(Request(Forbidden("Redacting m.room.create is not safe, forbidding.")));
+	match target.map(Event::kind) {
+		| Some(TimelineEventType::RoomCreate) if federation => return Ok(false),
+		| Some(TimelineEventType::RoomCreate) =>
+			return Err!(Request(Forbidden("Redacting m.room.create is not safe, forbidding."))),
+		| Some(TimelineEventType::RoomServerAcl) if !federation =>
+			return Err!(Request(Forbidden(
+				"Redacting m.room.server_acl will result in the room being inaccessible for \
+				 everyone (empty allow key), forbidding."
+			))),
+		| _ => {},
 	}
 
-	if redacting_event
-		.as_ref()
-		.is_ok_and(|pdu| *pdu.kind() == TimelineEventType::RoomServerAcl)
-	{
-		return Err!(Request(Forbidden(
-			"Redacting m.room.server_acl will result in the room being inaccessible for \
-			 everyone (empty allow key), forbidding."
-		)));
-	}
+	let power_levels = match power_levels {
+		| Some(power_levels) => power_levels,
+		| None => self.get_power_levels(room_id).await,
+	};
 
-	match self.get_power_levels(room_id).await {
-		| Ok(power_levels) => Ok(power_levels.user_can_redact_event_of_other(sender)
-			|| power_levels.user_can_redact_own_event(sender)
-				&& match redacting_event {
-					| Ok(redacting_event) =>
-						if federation {
-							redacting_event.sender().server_name() == sender.server_name()
-						} else {
-							redacting_event.sender() == sender
-						},
-					| _ => false,
-				}),
+	match power_levels {
+		| Ok(power_levels) if power_levels.user_can_redact_event_of_other(sender) => Ok(true),
+		| Ok(power_levels) => {
+			let allowed = power_levels.user_can_redact_own_event(sender)
+				&& target
+					.map_async(|target| self.redacts_as_own(sender, target, federation))
+					.await
+					.unwrap_or(false);
+
+			Ok(allowed)
+		},
 		| _ => {
 			// Falling back on m.room.create to judge power level
-			match self
+			let Ok(room_create) = self
 				.room_state_get(room_id, &StateEventType::RoomCreate, "")
 				.await
-			{
-				| Ok(room_create) => Ok(room_create.sender() == sender
-					|| redacting_event
-						.as_ref()
-						.is_ok_and(|redacting_event| redacting_event.sender() == sender)),
-				| _ => Err!(Database(
+			else {
+				return Err!(Database(
 					"No m.room.power_levels or m.room.create events in database for room"
-				)),
-			}
+				));
+			};
+
+			let allowed = room_create.sender() == sender
+				|| target.is_some_and(|target| target.sender() == sender);
+
+			Ok(allowed)
 		},
+	}
+}
+
+/// Whether the own-event rule lets `sender` redact `target`.
+///
+/// Over federation it covers every event sent from the sender's server, whose
+/// own policy let the redaction through. Here that policy covers the sender's
+/// own events and, for a server admin, those of any user of this server.
+#[implement(super::Service)]
+async fn redacts_as_own(&self, sender: &UserId, target: &PduEvent, federation: bool) -> bool {
+	let author = target.sender();
+	let same_server = author.server_name() == sender.server_name();
+
+	match federation {
+		| true => same_server,
+		| false =>
+			author == sender || same_server && self.services.admin.user_is_admin(sender).await,
 	}
 }
 
@@ -397,8 +469,8 @@ where
 ///
 /// A current member sees the whole room, which the first check answers without
 /// touching room state; a user joined at the event sees it too, and a former
-/// member keeps events through their latest leave. A failed read is the error
-/// only when no check grants the event.
+/// member keeps events through the end of their last join. A failed read is the
+/// error only when no check grants the event.
 #[implement(super::Service)]
 async fn user_shared_history<Pdu>(
 	&self,
@@ -437,11 +509,11 @@ where
 	joined.and(joined_at_event).and(departed_after)
 }
 
-/// Whether a former member's latest leave falls no earlier than the event.
+/// Whether a former member's last join ended no earlier than the event.
 ///
-/// A user who never joined, or whose leave or the event's position is
-/// missing, is denied; a failed read or a position that does not decode is an
-/// error.
+/// A user who never joined, who forgot the room, or whose departure or the
+/// event's position is missing, is denied; a failed read or a position that
+/// does not decode is an error. A later ban, invite or knock changes nothing.
 #[implement(super::Service)]
 async fn departed_after<Pdu>(&self, pdu: &Pdu, user_id: &UserId) -> Result<bool>
 where
@@ -451,18 +523,9 @@ where
 	let room_id = pdu.room_id();
 	let event_id = pdu.event_id();
 
-	if state_cache
-		.try_once_joined(user_id, room_id)
+	let Some(ended) = state_cache
+		.last_join_end(room_id, user_id)
 		.await?
-		.is_false()
-	{
-		return Ok(false);
-	}
-
-	let Some(left_count) = state_cache
-		.get_left_count(room_id, user_id)
-		.await
-		.present()?
 	else {
 		return Ok(false);
 	};
@@ -475,7 +538,7 @@ where
 		.pdu_id(event_id)?;
 
 	let visible =
-		pdu_id.is_some_and(|pdu_id| pdu_id.pdu_count() <= PduCount::from_unsigned(left_count));
+		pdu_id.is_some_and(|pdu_id| pdu_id.pdu_count() <= PduCount::from_unsigned(ended));
 
 	Ok(visible)
 }
@@ -520,19 +583,19 @@ async fn user_can_see_current_state(&self, user_id: &UserId, room_id: &RoomId) -
 	}
 }
 
-/// Reports whether a user once joined a room and keeps a departure count there.
+/// Reports whether the end of a user's last join of a room is known.
 ///
 /// This is the count `departure_count` selects the snapshot by. A leave or ban
 /// that ended only an invite or a knock, or banned a user who never joined,
-/// marks no departed member, and forgetting the room drops the count.
+/// marks no departed member, and forgetting the room drops the count. A former
+/// member who is invited again or knocks remains one.
 #[implement(super::Service)]
 async fn is_departed_member(&self, user_id: &UserId, room_id: &RoomId) -> bool {
-	let state_cache = &self.services.state_cache;
-
-	state_cache
-		.get_left_count(room_id, user_id)
-		.is_ok()
-		.and(state_cache.once_joined(user_id, room_id))
+	self.services
+		.state_cache
+		.last_join_end(room_id, user_id)
+		.map_ok(|ended| ended.is_some())
+		.map(Result::unwrap_or_default)
 		.await
 }
 
@@ -583,16 +646,54 @@ pub async fn user_visible_state(
 	}
 }
 
-/// Returns the timeline count at which a departed member left a room.
+/// Returns the timeline count at which a departed member's last join ended.
 ///
-/// A user who once joined and keeps a leave or ban count is a departed member.
-/// The count is bounded by the leave or ban in current state, so one
-/// overwritten by a later count never reaches past the real departure. A
-/// joined user, one who never joined, or one whose count is gone because they
-/// forgot the room or were invited back, has none.
+/// The count is bounded by the leave or ban in current state, so one recorded
+/// after its event never reaches past the real departure. A joined user, one
+/// who never joined, and one who forgot the room have none. Neither does a
+/// former member who is invited again or knocks while the room's visibility
+/// admits them to its current state.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub async fn departure_count(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+) -> Result<Option<PduCount>> {
+	let state_cache = &self.services.state_cache;
+
+	if state_cache.is_joined(user_id, room_id).await {
+		return Ok(None);
+	}
+
+	let Some(ended) = state_cache
+		.last_join_end(room_id, user_id)
+		.await?
+	else {
+		return Ok(None);
+	};
+
+	if !state_cache.is_left(user_id, room_id).await
+		&& self
+			.user_can_see_current_state(user_id, room_id)
+			.await
+	{
+		return Ok(None);
+	}
+
+	self.bounded_departure(user_id, room_id, ended)
+		.await
+}
+
+/// Returns the timeline count of a once-joined user's latest departure.
+///
+/// Where `departure_count` keeps to the end of the last join, this follows a
+/// later ban, declined invite or withdrawn knock, which a sync still has to
+/// announce. A joined user, one who never joined, and one without a retained
+/// departure have none.
+#[implement(super::Service)]
+#[tracing::instrument(skip(self), level = "debug")]
+pub async fn latest_departure_count(
 	&self,
 	user_id: &UserId,
 	room_id: &RoomId,
@@ -608,15 +709,27 @@ pub async fn departure_count(
 	// Sequenced, so a user whose left count is gone skips the member event read.
 	let Some(left_count) = state_cache
 		.get_left_count(room_id, user_id)
-		.map_ok(PduCount::from_unsigned)
 		.await
 		.optional()?
 	else {
 		return Ok(None);
 	};
 
+	self.bounded_departure(user_id, room_id, left_count)
+		.await
+}
+
+#[implement(super::Service)]
+async fn bounded_departure(
+	&self,
+	user_id: &UserId,
+	room_id: &RoomId,
+	count: u64,
+) -> Result<Option<PduCount>> {
+	let count = PduCount::from_unsigned(count);
+
 	self.departure_event_count(user_id, room_id)
-		.map_ok(|event_count| event_count.into_iter().chain([left_count]).min())
+		.map_ok(|event_count| event_count.into_iter().chain([count]).min())
 		.await
 }
 
@@ -716,8 +829,9 @@ async fn departure_event_view(
 /// Reports whether a user may discover or inspect a room.
 ///
 /// Current join, invite, retained left membership, or world-readable history
-/// grants access. Forgetting a room clears the retained left membership and can
-/// therefore remove this visibility.
+/// grants access, as does a past join of a user who now knocks. Forgetting a
+/// room clears the retained membership and can therefore remove this
+/// visibility.
 #[implement(super::Service)]
 pub async fn user_can_see_room(&self, user_id: &UserId, room_id: &RoomId) -> bool {
 	let state_cache = &self.services.state_cache;
@@ -727,6 +841,7 @@ pub async fn user_can_see_room(&self, user_id: &UserId, room_id: &RoomId) -> boo
 	let world_readable = self.is_world_readable(room_id);
 
 	joined.or3(invited, left, world_readable).await
+		|| self.is_departed_member(user_id, room_id).await
 }
 
 /// Reports whether a user may peek into a room, as a room preview does.

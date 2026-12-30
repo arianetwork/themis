@@ -37,18 +37,18 @@
 
 | ✅ `yes` | 🟨 `part` | 🟥 `no` | ⬛ `n/a` | total |
 |---:|---:|---:|---:|---:|
-| 317 | 56 | 441 | 316 | 1130 |
+| 322 | 54 | 438 | 316 | 1130 |
 
-37 rows are marked ⚙️: a setting has to change from its
+38 rows are marked ⚙️: a setting has to change from its
 default before the server does all that the row scores.
 
 ### Status by inventory bucket
 
 | Inv | yes | part | no | n/a | total |
 |---|---|---|---|---|---|
-| merged | 200 | 17 | 10 | 58 | 285 |
-| open | 80 | 26 | 342 | 181 | 629 |
-| closed | 37 | 13 | 89 | 77 | 216 |
+| merged | 202 | 15 | 10 | 58 | 285 |
+| open | 83 | 25 | 340 | 181 | 629 |
+| closed | 37 | 14 | 88 | 77 | 216 |
 
 ## Merged
 
@@ -74,8 +74,8 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4380 | ✅ ● | 100/100 | Invite blocking | Blocked invites are refused, and hidden from sync |
 | MSC4376 | ✅ ● | 100/100 | Remove /v1/send_join and /v1/send_leave | v1 send_join and v1 send_leave routes are not registered |
 | MSC4356 | ✅ ● | 100/100 | Recently used emoji | global account-data passthrough (2026-06-22 ruling); m.recent_emoji round-trips |
-| MSC4354 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Sticky Events | Works under the names clients use today; the final v1.20 names are ignored ⚙️ `sending.startup_netburst` |
-| MSC4341 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Support for RFC 8628 Device Authorization Grant | Device sign-in works; polling faster than the stated interval is not refused ⚙️ `authentication.access_token_ttl`, `authentication.refresh_token.reuse_grace` |
+| MSC4354 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Sticky Events | Sticky events from a server whose clock is over 5 minutes fast can be missed ⚙️ `sending.startup_netburst` |
+| MSC4341 | ✅&nbsp;●&nbsp;⚙️ | 100/100 | Support for RFC 8628 Device Authorization Grant | Full device grant with refresh; polling too fast is told to slow down ⚙️ `authentication.access_token_ttl`, `authentication.refresh_token.reuse_grace` |
 | MSC4335 | 🟥 ● | 0/0 | M_USER_LIMIT_EXCEEDED error code | M_USER_LIMIT_EXCEEDED error code not used |
 | MSC4326 | ✅ ● | 100/100 | Device masquerading for appservices | Works. A bridge can act as any device one of its users already has. |
 | MSC4323 | ✅ ◐ | 100/100 | User suspension &amp; locking endpoints | Works, but a bridge's deactivated users are not reported as unknown |
@@ -89,10 +89,10 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4289 | ✅ ● | 100/100 | Explicitly privilege room creators | Room v12 creator privilege; complement 22 pass, 0 fail across six named tests |
 | MSC4287 | ✅ ● | 100/100 | Sharing key backup preference between clients | global account-data passthrough (2026-06-22 ruling); m.key_backup round-trips |
 | MSC4284 | ✅ ● | 90/90 | Policy Servers | on by default: /sign incl. remote invites, verify, refetch, soft-fail |
-| MSC4278 | ✅ ● | 100/100 | Media preview controls | global+room passthrough ok; seeded-value mutability met; no content validation |
-| MSC4277 | ✅ ● | 100/100 | Harmonizing the reporting endpoints | all 3 wired; score removed; user report 200 regardless to deter enumeration |
+| MSC4278 | ✅ ● | 100/100 | Media preview controls | Server's part is account data, global and per room. Clients do the hiding. |
+| MSC4277 | ✅ ◐ | 100/100 | Harmonizing the reporting endpoints | The old score field is ignored; the optional anti-probing steps are not counted |
 | MSC4267 | ✅ ● | 90/100 | Automatically forgetting rooms on leave | auto-forget on Leave/Ban; stable + unstable capability advertised |
-| MSC4260 | ✅ ● | 90/90 | Reporting users (Client-Server API) | Reports on local users reach the admins; guests are not refused |
+| MSC4260 | ✅ ● | 90/90 | Reporting users (Client-Server API) | Any user can be reported, but guest accounts are not refused |
 | MSC4254 | ✅&nbsp;●&nbsp;⚙️ | 100/100 | Usage of [RFC7009] Token Revocation for Matrix client logout | Works. Revoking either token ends the session and removes the device. ⚙️ `authentication.oidc.native_auth` |
 | MSC4239 | ✅ ● | 100/100 | Room version 11 as the default room version | default is V12, at or above the v11 the MSC suggests |
 | MSC4225 | ✅ ● | 100/100 | Specification of an order in which one-time-keys should be issued | One-time keys are handed out in the order they were uploaded |
@@ -109,12 +109,12 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4178 | ✅ ● | 100/100 | Error codes for requestToken | Both codes at 400. Phone numbers are always refused as unsupported |
 | MSC4175 | ✅ ● | 100/100 | Profile field for user time zone | Users can set a time zone in their profile, and other servers can read it |
 | MSC4170 | ✅ ◐ | 100/100 | 403 error responses for profile APIs | profile lookup unrestricted; MUST minimum satisfied |
-| MSC4169 | ✅ ● | 90/100 | Backwards-compatible redaction sending using `/send` | Works in all room versions; old rooms keep a second copy of the target ID |
+| MSC4169 | ✅ ● | 90/100 | Backwards-compatible redaction sending using `/send` | Works in every version, delayed sends too. A malformed target is not refused |
 | MSC4163 | ✅ ● | 100/100 | Make ACLs apply to EDUs | ACLs applied on receipt and typing EDUs |
 | MSC4156 | ✅ ● | 100/100 | Migrate `server_name` to `via` | via parameter handled via Ruma |
-| MSC4151 | ✅ ● | 90/100 | Reporting rooms (Client-Server API) | Rooms no local user has joined, such as from an invite, cannot be reported |
+| MSC4151 | ✅ ● | 100/100 | Reporting rooms (Client-Server API) | Any room can be reported; the answer never tells whether the room is known |
 | MSC4143 | ✅ ● | 100/100 | MatrixRTC | Both transports paths, token or guest, ordered, typed; sticky rtc.member |
-| MSC4140 | ✅ ● | 80/80 | Cancellable delayed events | Full lifecycle, finalised records, sender-only delay_id; no rate limits |
+| MSC4140 | ✅ ● | 90/90 | Cancellable delayed events | A failed early send ends the event instead of keeping it. No send rate limit. |
 | MSC4138 | ✅ ● | 100/100 | Update allowed HTTP methods in CORS responses | CORS METHODS list includes HEAD and PATCH; excludes CONNECT/TRACE |
 | MSC4133 | ✅&nbsp;●&nbsp;⚙️&nbsp;🤝 | 90/100 | Extending User Profile API with Custom Key:Value Pairs | Unset own name: 200, or Element Classic iOS fails. Removed remote fields linger ⚙️ `profile.max_remote_fields` |
 | MSC4127 | ✅ ● | 100/100 | Removal of query string auth | client tokens come from the Authorization header only; boot-tested |
@@ -127,18 +127,18 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4009 | ✅ ● | 100/100 | Expanding the Matrix ID grammar to enable E.164 IDs | E.164 + character allowed via Ruma localpart validation |
 | MSC3989 | ✅ ● | 100/100 | Redact `origin` property on events | V11 redaction drops origin via Ruma RedactionRules |
 | MSC3987 | ✅ ● | 90/90 | Push actions clean-up | unknown push actions ignored as no-ops |
-| MSC3981 | ✅ ● | 90/100 | `/relations` recursion | Follows 3 levels, but not in older history fetched from other servers |
+| MSC3981 | ✅ ● | 90/100 | `/relations` recursion | Follows 3 levels, but misses fetched history; no depth for `recurse=false` |
 | MSC3980 | ✅ ● | 90/90 | Dotted Field Consistency | event_fields trim on /sync; dotted paths use the MSC3873 escape grammar |
 | MSC3970 | ✅ ◐ | 90/100 | Scope transaction IDs to devices | Idempotent per device and path; echo device scoped, old events user scoped |
 | MSC3967 | ✅ ● | 100/100 | Do not require UIA when first uploading cross signing keys | keys/device_signing/upload skips UIA when user has no existing cross-signing ... |
 | MSC3966 | ✅ ● | 100/100 | `event_property_contains` push rule condition | event_property_contains supported via Ruma push conditions |
 | MSC3958 | ✅ ● | 100/100 | Suppress notifications from message edits | SuppressEdits push rule provided via Ruma server_default ruleset |
-| MSC3952 | ✅ ◐ | 80/90 | Intentional Mentions | Intentional mentions push rules ride on Ruma server_default; flag advertised. |
+| MSC3952 | ✅ ● | 100/100 | Intentional Mentions | Both mention rules are served and evaluated. The old text rules are gone. |
 | MSC3943 | ✅ ● | 100/100 | Partial joins to nameless rooms should include heroes' memberships. | send_join partial-state response includes hero memberships and their auth chains |
 | MSC3939 | ✅ ● | 90/100 | Account locking | Lock gates login, /refresh and OIDC sign-in; OAuth refresh grant still mints |
 | MSC3938 | ✅ ● | 100/100 | Remove deprecated `keyId` parameters from `/keys` endpoints | only the keyless /key/v2/server is routed; no notary /query left to change |
 | MSC3930 | ✅ ● | 100/100 | Polls push rules/notifications | Default poll push rules via ruma server_default; seeded at registration |
-| MSC3925 | ✅&nbsp;●&nbsp;⚙️ | 80/100 | m.replace aggregation with full event | The whole edit is sent along; edits in fetched older history are missed ⚙️ `rooms.relations.bundle_edits` |
+| MSC3925 | ✅&nbsp;●&nbsp;⚙️ | 100/100 | m.replace aggregation with full event | Bundles the full newest edit; content is kept. Backfill gap is on MSC2676. ⚙️ `rooms.relations.bundle_edits` |
 | MSC3916 | ✅&nbsp;●&nbsp;⚙️ | 90/90 | Authentication for media access, and new endpoint names | New endpoints work. The old ones still serve new uploads when turned on. ⚙️ `media.allow_legacy`, `media.request_legacy`, `media.freeze_legacy` |
 | MSC3905 | ✅ ● | 100/100 | Application services should only be interested in local users | Only local users match a bridge's user patterns; remote users never do |
 | MSC3904 | ✅ ● | 100/100 | Room version 10 as the default room version | default is V12, at or above the v10 the MSC suggests |
@@ -154,7 +154,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3821 | ✅ ● | 90/100 | Update redaction rules, again | redact_in_place uses Ruma RedactionRules.V11 with keep third_party_invite.signed |
 | MSC3820 | ✅ ● | 90/100 | Room Version 11 | v11 stable; redaction and auth rules dispatch via Ruma RoomVersionRules |
 | MSC3818 | ✅ ● | 100/100 | Copy room type on upgrade | upgrade reuses old m.room.create content; type preserved by default |
-| MSC3816 | ✅ ● | 100/100 | Clarify Thread Participation | current_user_participated recomputed per requester at read time on all paths |
+| MSC3816 | ✅ ● | 90/100 | Clarify Thread Participation | Stays true after the user's only reply is redacted, if other replies remain |
 | MSC3787 | ✅ ● | 100/100 | Allowing knocks to restricted rooms | Knock-restricted fully wired; remote re-knock reconciles the room server |
 | MSC3786 | ✅ ● | 100/100 | Add a default push rule to ignore `m.room.server_acl` events | server_acl predefined push rule via Ruma defaults |
 | MSC3773 | ✅ ● | 100/100 | Notifications for threads | Per-thread counts; unread_thread_notifications on filter opt-in; v1.4 |
@@ -162,7 +162,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3765 | ✅ ● | 90/100 | Rich text in room topics | reader prefers m.topic text/plain; topic text now indexed for search |
 | MSC3758 | ✅ ● | 90/100 | Add `event_property_is` push rule condition kind | event_property_is dispatched via Ruma Ruleset::get_actions |
 | MSC3743 | ✅ ● | 90/100 | Standardized error response for unknown endpoints | M_UNRECOGNIZED 404/405 fallback wired in router |
-| MSC3715 | ✅ ◐ | 100/100 | Add a pagination direction parameter to `/relations` | Relations direction and prev_batch reuse implemented; client UI excluded |
+| MSC3715 | ✅ ● | 100/100 | Add a pagination direction parameter to `/relations` | `dir` on all three routes, newest first by default |
 | MSC3706 | ✅ ● | 90/100 | Extensions to `/_matrix/federation/v2/send_join/{roomId}/{eventId}` for parti... | send_join supports omit_members, members_omitted, servers_in_room |
 | MSC3667 | ✅ ● | 100/100 | Enforce integer power levels | integer_power_levels enforced via RoomVersionRules from V10+ |
 | MSC3666 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Bundled aggregations for server side search | Results carry relations; a search asking for 5 events of context gets none ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.bundle_references` |
@@ -171,7 +171,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3567 | ✅ ● | 100/100 | Allow requesting events from the start/end of the room history | from is optional; defaults to start/end based on dir |
 | MSC3550 | ✅ ◐ | 100/100 | Add HTTP 403 to possible profile lookup responses | Can answer 403 to people who share no room with the user they look up |
 | MSC3442 | ✅ ● | 100/100 | move the `prev_content` key to `unsigned` | prev_content placed under unsigned in created/appended PDUs |
-| MSC3440 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | MSC3440 Threading via `m.thread` relation | [→ MSC3856] Threads lying in fetched older history get no summary or replies ⚙️ `rooms.relations.bundle_edits` |
+| MSC3440 | ✅&nbsp;●&nbsp;⚙️ | 80/100 | MSC3440 Threading via `m.thread` relation | [→ MSC3856] Omits older history; a redacted reply still counts as taking part ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.edit_search_limit`, `rooms.relations.bundle_references`, `rooms.relations.thread_summary_search_limit`, `rooms.redaction.thread_latest_reply_search_limit` |
 | MSC3419 | ✅ ○ | 100/100 | Guest State Events | no guest-specific gate on state-event send path; PL/auth_check applies unifor... |
 | MSC3383 | ✅ ● | 100/100 | Include destination in X-Matrix Auth Header | Always names the destination; refuses a wrong one, accepts a missing one |
 | MSC3375 | ✅ ● | 100/100 | Room Version 9 | room v9 stable; redaction keeps join_authorised_via_users_server |
@@ -179,8 +179,8 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3289 | ✅ ● | 100/100 | Room Version 8 | room v8 listed stable; restricted join rule auth implemented |
 | MSC3288 | 🟥 ● | 0/0 | Add room type to `/_matrix/identity/v2/store-invite` API | sole clause is addressed to homeservers, so not n/a; no 3PID invite at all |
 | MSC3283 | ✅ ● | 100/100 | Expose enable_set_displayname, enable_set_avatar_url and enable_3pid_changes ... | Always says whether names, avatars and email addresses can be changed |
-| MSC3267 | 🟨&nbsp;◐&nbsp;⚙️ | 70/80 | reference relationships | The list stops at 100 events and keeps those from users the reader ignores ⚙️ `rooms.relations.bundle_references` |
-| MSC3266 | ✅ ● | 90/100 | Room Summary API | Works. A knock on a remote room shows as left; aliases ignore server hints. |
+| MSC3267 | ✅&nbsp;●&nbsp;⚙️ | 80/100 | reference relationships | References to or from events fetched as older history are left out ⚙️ `rooms.relations.bundle_references`, `rooms.relations.reference_search_limit` |
+| MSC3266 | ✅ ● | 90/90 | Room Summary API | Works. Federated lookups without a token have no stricter limit |
 | MSC3231 | ✅ ● | 100/100 | Token Authenticated Registration | Works. With no usable token, the validity check says 403, not `valid: false`. |
 | MSC3226 | ✅ ● | 100/100 | Per-room spell check | room account data passthrough (m.input_language, fractal type); UI excluded |
 | MSC3173 | ✅ ● | 100/100 | Expose stripped state events to any potential joiner | summary_stripped includes recommended events incl create |
@@ -192,10 +192,10 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2966 | ✅&nbsp;●&nbsp;⚙️ | 90/90 | Usage of OAuth 2.0 Dynamic Client Registration in Matrix | Works. A registration is dropped after about 180 days even with a live session. ⚙️ `authentication.oidc.native_auth` |
 | MSC2965 | ✅ ● | 100/100 | OAuth 2.0 Authorization Server Metadata discovery | Works. The discovery endpoint gives every field clients need. |
 | MSC2964 | ✅&nbsp;◐&nbsp;⚙️ | 90/100 | Usage of OAuth 2.0 authorization code grant and refresh token grant | Failed logins need a click to return; only the last old token's reuse is caught ⚙️ `authentication.oidc.native_auth`, `authentication.access_token_ttl`, `authentication.refresh_token.reuse_grace` |
-| MSC2946 | ✅ ● | 90/100 | Spaces Summary | client and federation hierarchy endpoints implemented |
-| MSC2918 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Refresh tokens | An unknown refresh token gets 403 M_FORBIDDEN, not 401 M_UNKNOWN_TOKEN ⚙️ `authentication.access_token_ttl`, `authentication.refresh_token.reuse_grace` |
+| MSC2946 | ✅ ● | 90/100 | Spaces Summary | Works. Rooms another server reports as inaccessible are asked for again. |
+| MSC2918 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Refresh tokens | Old refresh token lasts 15 s after a refresh, not until a new token is used ⚙️ `authentication.access_token_ttl`, `authentication.refresh_token.reuse_grace` |
 | MSC2874 | ✅ ● | 100/100 | Single SSSS | SSSS key and default_key account data passthrough; client key choice excluded |
-| MSC2870 | 🟥 ◐ | 0/0 | Protect server ACLs from redaction | No room version keeps these fields; redacting a server ACL is refused instead |
+| MSC2870 | 🟥 ● | 0/0 | Protect server ACLs from redaction | No room version keeps ACL fields on redaction; only a local redaction refusal |
 | MSC2867 | ✅ ◐ | 100/100 | Marking rooms as unread | client convention; account data type stored generically |
 | MSC2858 | ✅&nbsp;●&nbsp;⚙️ | 100/100 | Multiple SSO Identity Providers | Works. Apple sign-in needs brand `appleoidc`, so clients never see `apple`. ⚙️ `media.allow_legacy` |
 | MSC2844 | ✅ ● | 90/90 | Using a global version number for the entire specification | Announces v1.1 to v1.19, though a few endpoints of those versions are missing |
@@ -208,10 +208,10 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2702 | ✅ ● | 80/100 | `Content-Disposition` usage in the media repo | Works, but a thumbnail may have no file name, or be an attachment (SVG) |
 | MSC2701 | ✅ ● | 100/100 | Media and the `Content-Type` relationship | Files keep the type they were sent with; untyped ones are octet-stream |
 | MSC2689 | ✅ ◐ | 100/100 | Allow guests to operate in encrypted rooms | Auth treats guests like users; /members open |
-| MSC2677 | ✅ ● | 80/90 | Annotations and Reactions | Duplicate annotation rejected; reactions plumbed |
-| MSC2676 | 🟨&nbsp;●&nbsp;⚙️ | 70/80 | Message editing | Some invalid edits are bundled too; edits in fetched older history are missed ⚙️ `rooms.relations.bundle_edits` |
-| MSC2675 | 🟨&nbsp;◐&nbsp;⚙️ | 70/90 | Serverside aggregations of message relationships | Relations among older events fetched from other servers are not found ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.bundle_references` |
-| MSC2674 | ✅ ● | 90/100 | Event relationships | relates_to handled in append; rel_type tracked |
+| MSC2677 | ✅ ● | 90/100 | Annotations and Reactions | A duplicate reaction to an event from fetched history is not caught |
+| MSC2676 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Message editing | Edits of or in backfilled history are not bundled. Client rendering excluded. ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.edit_search_limit` |
+| MSC2675 | ✅&nbsp;●&nbsp;⚙️ | 80/100 | Serverside aggregations of message relationships | Relations of events fetched as older history are missing, also in `/relations` ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.edit_search_limit`, `rooms.relations.bundle_references`, `rooms.relations.reference_search_limit`, `rooms.relations.thread_summary_search_limit`, `rooms.redaction.thread_latest_reply_search_limit` |
+| MSC2674 | ✅ ● | 100/100 | Event relationships | Read from `m.relates_to`; incomplete or cross-room relations are ignored |
 | MSC2666 | ✅ ● | 90/90 | Get rooms in common with another user | Works on the stable and unstable paths; guests are not refused |
 | MSC2663 | ✅ ● | 100/100 | Errors for dealing with non-existent push rules | All six push rule reads and edits answer 404 `M_NOT_FOUND` for a missing rule |
 | MSC2659 | ✅ ● | 95/100 | Application service ping endpoint | ping surfaces M_CONNECTION_TIMEOUT/FAILED and M_BAD_STATUS per spec |
@@ -226,7 +226,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2432 | ✅ ◐ | 80/90 | Updated semantics for publishing room aliases | alt_aliases wired; canonical_alias resolve check; rooms/{}/aliases route present |
 | MSC2414 | ✅ ● | 100/100 | Make `reason` and `score` optional for reporting content | A report needs neither a reason nor a score; a score that is sent is ignored |
 | MSC2409 | 🟨 ● | 70/80 | Proposal to send typing, presence and receipts to appservices | Typing and read receipts reach bridges; presence is never sent. |
-| MSC2403 | ✅ ● | 90/90 | Add "knock" feature | Knock CS+SS endpoints, sync key, public-rooms join_rule all wired |
+| MSC2403 | ✅ ● | 100/100 | Add "knock" feature | A repeated knock in a local room is accepted but sends no new event or reason. |
 | MSC2367 | ✅ ● | 100/100 | Allowing Reasons in all Membership Events | reason field handled in invite/leave/kick/ban/unban/join membership routes |
 | MSC2334 | ✅ ● | 100/100 | [MSC2334](https://github.com/matrix-org/matrix-doc/pull/2334) - Change defaul... | Default room version is V12, well past V5 |
 | MSC2324 | ✅ ◐ | 100/100 | Facilitating early releases of software dependent on spec | SSO callback under /_tuwunel; legacy alias only for config-pinned IdPs |
@@ -235,8 +235,8 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2285 | ✅ ● | 80/90 | Private read receipts | Works, but a receipt on an older message clears all of the room's unread counts |
 | MSC2265 | 🟨 ● | 75/100 | Proposal for mandating case folding when processing e-mail addresses | HS case-folds whole email (ss-fold) before storage; IS migration out of scope |
 | MSC2264 | ✅ ● | 90/100 | Add an unstable feature flag to MSC2140 for clients to detect support | flag not advertised; r0.6.0 and later advertised instead, as Synapse does |
-| MSC2263 | ✅ ● | 80/80 | Give homeservers the ability to handle their own 3PID registrations/password ... | HS email registration; binds the address in any UIA stage order |
-| MSC2249 | ✅ ● | 90/100 | Require users to have visibility on an event when submitting reports | Only joined users can report; the error text shows whether an event exists |
+| MSC2263 | 🟨 ● | 70/70 | Give homeservers the ability to handle their own 3PID registrations/password ... | Email needs no id_server; no msisdn requestToken for register or password |
+| MSC2249 | ✅ ● | 100/100 | Require users to have visibility on an event when submitting reports | Only joined users can report an event; every refusal gives the same answer |
 | MSC2246 | ✅&nbsp;●&nbsp;🤝 | 90/100 | Asynchronous media uploads | A peer asking early gets 404: at a 504 Synapse stops sending. Waits can add up |
 | MSC2244 | 🟥 ● | 0/0 | Mass redactions | Single-target redactions only; no array redacts handling |
 | MSC2240 | ✅ ● | 100/100 | Room Version 6 | V6 in STABLE_ROOM_VERSIONS; v6 auth rules and rules engine implemented |
@@ -246,7 +246,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2181 | ✅ ● | 100/100 | Add an Error Code for Signaling a Deactivated User | M_USER_DEACTIVATED (403) on login paths that authenticate the account |
 | MSC2176 | ✅ ● | 100/100 | Update the redaction rules | redact_in_place uses room_version_rules.redaction |
 | MSC2175 | ✅ ● | 100/100 | Remove the `creator` field from `m.room.create` events | creator() falls back to sender when use_room_create_sender |
-| MSC2174 | ✅ ● | 90/100 | move the `redacts` property to `content` | Clients find the target in both places; in old rooms other fields are lost |
+| MSC2174 | ✅&nbsp;●&nbsp;🤝 | 90/100 | move the `redacts` property to `content` | Ours carry a top-level `redacts` too, or Dendrite would not apply them |
 | MSC2140 | 🟨 ● | 50/60 | Terms of Service API for Identity Servers and Integration Managers | no 3pid/unbind or IS relay; accepted_terms and register cleanup present |
 | MSC2134 | 🟥 ● | 0/0 | Identity Hash Lookups | no IS lookup client; no hash_details, pepper or v1 fallback code |
 | MSC2078 | ✅ ● | 90/100 | Sending Third-Party Request Tokens via the Homeserver | HS sends and validates email request tokens itself via magic-link, no id server |
@@ -276,10 +276,10 @@ in the [Out of scope](#out-of-scope) section.
 | MSC1730 | ✅ ● | 100/100 | Mechanism for redirecting to an alternative server during login | Login answers include the server's client URL once one is configured |
 | MSC1721 | ✅ ● | 100/100 | Rename `m.login.cas` to `m.login.sso` | Works, on the fallback login page too. The old CAS address is not served |
 | MSC1711 | ✅ ◐ | 100/100 | X.509 certificate verification for federation connections | reqwest+rustls; tls_fingerprints not exposed; standard CA validation |
-| MSC1708 | ✅ ● | 90/100 | .well-known support for server name resolution | Follows delegation; results are kept 18 to 36 hours whatever the site asks |
+| MSC1708 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | .well-known support for server name resolution | Old delegation stays up to 48 h if the site fails; cache times are 5 min or more ⚙️ `network.http.ip_range_denylist` |
 | MSC1693 | ✅ ● | 100/100 | Specify how to handle rejected events in new state res | rejected event handling in iterative auth check matches MSC1442 amendment |
-| MSC1692 | ✅ ● | 95/100 | Terms of service at registration | m.login.terms stage built from registration_terms config; UIA completes it |
-| MSC1659 | ✅ ● | 80/90 | Changing Event IDs to be Hashes | Works, but a redaction that arrives before its message can be lost |
+| MSC1692 | ✅ ● | 90/100 | Terms of service at registration | Terms stage, params and page served; accepted URLs are kept, not versions |
+| MSC1659 | ✅&nbsp;●&nbsp;🤝 | 90/100 | Changing Event IDs to be Hashes | Never redacts `m.room.create`, or Synapse servers could not join through it |
 | MSC1501 | ✅ ● | 90/90 | Room version upgrades | upgrade endpoint present; tombstone, predecessor, PL freeze all implemented |
 | MSC1466 | ✅ ● | 100/100 | Soft Remote Logout Proposal | soft_logout=true returned for expired tokens in 401 responses |
 | MSC1442 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | State Resolution: Reloaded | Works, but an event refused earlier can still be used to approve another ⚙️ `compatibility.hydra_backports` |
@@ -294,10 +294,8 @@ for spec compliance.
 | MSC | Status | Impl | Spec | Title | Note |
 |---|---|---:|---:|---|---|
 | MSC2265 | 🟨 ● | 75/100 | 1.1 | Proposal for mandating case folding when processing e-mail addresses | HS case-folds whole email (ss-fold) before storage; IS migration out of scope |
+| MSC2263 | 🟨 ● | 70/70 | 1.0 | Give homeservers the ability to handle their own 3PID registrations/password ... | Email needs no id_server; no msisdn requestToken for register or password |
 | MSC2409 | 🟨 ● | 70/80 | 1.13 | Proposal to send typing, presence and receipts to appservices | Typing and read receipts reach bridges; presence is never sent. |
-| MSC2675 | 🟨&nbsp;◐&nbsp;⚙️ | 70/90 | 1.3 | Serverside aggregations of message relationships | Relations among older events fetched from other servers are not found ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.bundle_references` |
-| MSC2676 | 🟨&nbsp;●&nbsp;⚙️ | 70/80 | 1.4 | Message editing | Some invalid edits are bundled too; edits in fetched older history are missed ⚙️ `rooms.relations.bundle_edits` |
-| MSC3267 | 🟨&nbsp;◐&nbsp;⚙️ | 70/80 | 1.5 | reference relationships | The list stops at 100 events and keeps those from users the reader ignores ⚙️ `rooms.relations.bundle_references` |
 | MSC3771 | 🟨 ● | 70/100 | 1.4 | Read receipts for threads | Threaded receipts work, but one on an older event clears newer unread counts |
 | MSC4186 | 🟨&nbsp;●&nbsp;⚙️ | 70/90 | next | Simplified Sliding Sync | Older endpoint only, no /v4/sync; a raised timeline limit adds no older events ⚙️ `rooms.relations.bundle_edits`, `rooms.relations.bundle_references` |
 | MSC4508 | 🟨 ● | 70/90 | next | Sliding Sync Extensions: Common format and Typing | Older endpoint only; a room back in view does not show who is already typing |
@@ -316,7 +314,7 @@ for spec compliance.
 | MSC2134 | 🟥 ● | 0/0 | 1.0 | Identity Hash Lookups | no IS lookup client; no hash_details, pepper or v1 fallback code |
 | MSC2244 | 🟥 ● | 0/0 | none | Mass redactions | Single-target redactions only; no array redacts handling |
 | MSC2313 | 🟥 ● | 0/0 | 1.0 | Moderation policies as rooms (ban lists) | no server-side policy-list consumption; bot/client subscribers excluded |
-| MSC2870 | 🟥 ◐ | 0/0 | next | Protect server ACLs from redaction | No room version keeps these fields; redacting a server ACL is refused instead |
+| MSC2870 | 🟥 ● | 0/0 | next | Protect server ACLs from redaction | No room version keeps ACL fields on redaction; only a local redaction refusal |
 | MSC3288 | 🟥 ● | 0/0 | 1.2 | Add room type to `/_matrix/identity/v2/store-invite` API | sole clause is addressed to homeservers, so not n/a; no 3PID invite at all |
 | MSC4183 | 🟥 ● | 0/0 | 1.18 | Additional Error Codes for submitToken endpoints | mixed MSC; the submit_url half is homeserver scope and we emit no submit_url |
 | MSC4335 | 🟥 ● | 0/0 | 1.18 | M_USER_LIMIT_EXCEEDED error code | M_USER_LIMIT_EXCEEDED error code not used |
@@ -367,7 +365,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4529 | ✅ ◐ | 100/100 | Client-side profile overrides | Opaque account-data storage and sync; client display and encryption excluded |
 | MSC4528 | 🟥 ● | 0/0 | `M_INCOMPATIBLE_SERVER` error code | M_INCOMPATIBLE_SERVER absent from Tuwunel and from the ruma fork |
 | MSC4527 | 🟥 ● | 0/0 | State event power levels | No state map in power levels and no dev.zirco.msc4527.v1 room version |
-| MSC4526 | ✅&nbsp;◐&nbsp;⚙️ | 80/100 | Improve OAuth 2.0 refresh token grant error handling | A dead refresh token gets invalid_grant, but so does a request without one ⚙️ `authentication.refresh_token.reuse_grace` |
+| MSC4526 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Improve OAuth 2.0 refresh token grant error handling | A failed database read still answers invalid_grant ⚙️ `authentication.refresh_token.reuse_grace`, `authentication.refresh_token.reuse_revoke` |
 | MSC4525 | 🟥 ● | 0/0 | Paginated Sync | no paginated sync endpoint; only MSC4186 simplified sliding sync exists |
 | MSC4524 | 🟥 ● | 0/0 | Federation Bi-directional Ping | No federation ping or pong route in Tuwunel |
 | MSC4522 | ✅ ● | 100/100 | Username colors | Colors are stored in the profile and served; showing them is up to clients |
@@ -395,12 +393,12 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4494 | 🟥 ● | 0/0 | Membership-based invite blocking | no deny_public action; msc4380 filter has no mutual-room evaluation |
 | MSC4491 | 🟥 ● | 0/0 | Invite reasons in room creation | createRoom passes reason None to invite; no invite_reason field |
 | MSC4490 | 🟥 ● | 0/0 | Surfacing room contacts when a join or knock does not succeed | no contact field on join or knock rejections; MSC4489 also absent |
-| MSC4486 | 🟥 ● | 0/0 | Listing delayed events with filtering &amp; pagination | MSC4140 delayed events absent entirely, so the list endpoint has no base |
+| MSC4486 | 🟥 ● | 0/0 | Listing delayed events with filtering &amp; pagination | Only MSC4140's old list of scheduled events exists. No filters or pages. |
 | MSC4485 | 🟥 ● | 0/0 | Homeserver feature controls | no .well-known/matrix/featured route |
 | MSC4484 | 🟥 ● | 0/0 | Server Administration OAuth Scope | Admin OAuth scope absent; client scope-request and step-up UX excluded |
 | MSC4483 | ✅ ● | 100/100 | Encrypted Account Data | Account-data passthrough; ADK secret and encrypted envelopes stored opaque |
 | MSC4482 | ✅ ● | 100/100 | Ability to bookmark messages | Account-data passthrough; m.bookmarks_room stored, served, synced opaque |
-| MSC4480 | 🟨 ● | 70/80 | MSC4480 Sliding Sync Extension: Sticky Events | Extension scoped, deduped, lazy-loaded; limit not applied, no mid-conn backlog |
+| MSC4480 | ✅ ● | 80/90 | MSC4480 Sliding Sync Extension: Sticky Events | `limit` is ignored. Enabling it later on a connection omits earlier events. |
 | MSC4476 | ✅ ● | 100/100 | Image pack rooms | Account-data passthrough; m.image_pack.rooms stored, served, synced opaque |
 | MSC4473 | 🟥 ● | 0/0 | Proxied room alias resolution | No federation v2 query/directory; no signing/proxy logic. |
 | MSC4472 | 🟥 ● | 0/0 | Deprecated room version kind | No `deprecated` stability kind in room_versions capability. |
@@ -432,7 +430,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4427 | 🟥 ● | 10/10 | Custom banners for user profiles | No m.banner_url handling; MSC4133 plumbing accepts it opaquely |
 | MSC4426 | ✅ ◐ | 90/90 | User Status Profile Fields | Status storage and byte limits work; client presentation excluded |
 | MSC4425 | 🟥 ● | 0/0 | Ephemeral media | no ephemeral query param; no DELETE on /_matrix/client/v1/media/.../.... |
-| MSC4420 | 🟥 ● | 0/0 | Duplicate one-time key error response for /keys/upload | add_one_time_key silently overwrites; no M_DUPLICATE_ONE_TIME_KEY emitted. |
+| MSC4420 | 🟥 ● | 0/0 | Duplicate one-time key error response for /keys/upload | A reused key ID with a different key is skipped and answered 200, no error |
 | MSC4417 | 🟥 ● | 0/0 | URL Previews via Appservices | client preview_url exists; no appservice fan-out or namespace check. |
 | MSC4416 | 🟥 ● | 0/0 | Optionally requiring policy server signatures in a room | depends on MSC4284; no policy-server signature checks anywhere. |
 | MSC4406 | 🟨 ● | 40/70 | `M_SENDER_IGNORED` error code | UK.TIMEDOUT.MSC4406.SENDER_IGNORED with sender on /event,/context,/relations |
@@ -446,7 +444,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4371 | 🟥 ● | 0/0 | On the elimination of federation transactions. | No PUT /_matrix/federation/v2/send/{eventId\|eduId} endpoint |
 | MSC4370 | 🟥 ● | 0/0 | Federation endpoint for retrieving current extremities | No /_matrix/federation/v1/extremities endpoint |
 | MSC4369 | 🟥 ● | 0/10 | M_CAPABILITY_NOT_ENABLED error code for when capability is not enabled on an ... | Endpoints exist but return M_FORBIDDEN/Unknown not M_CAPABILITY_NOT_ENABLED |
-| MSC4368 | 🟥 ● | 0/0 | Combine definitions of M_RESOURCE_LIMIT_EXCEEDED error code and m.server_noti... | M_RESOURCE_LIMIT_EXCEEDED on upload refusal: no limit_type, admin_contact empty |
+| MSC4368 | 🟨 ● | 50/50 | Combine definitions of M_RESOURCE_LIMIT_EXCEEDED error code and m.server_noti... | admin_contact is a URI; limit_type is never sent |
 | MSC4367 | 🟥 ● | 0/0 | via routes in the published room directory | PublishedRoomsChunk has no via field |
 | MSC4366 | 🟥 ● | 0/0 | Resident servers in and around the room directory | publicRooms not filtered to rooms with joined members |
 | MSC4365 | 🟥 ● | 0/0 | Canonical ignore list rooms | No ignored_user_list_rooms server-side filtering |
@@ -459,7 +457,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4353 | 🟥 ● | 0/0 | Per-origin linear chain | No origin_predecessor field or per-origin chain validation |
 | MSC4352 | 🟥 ● | 0/0 | Customizable HTTPS permalink base URLs via server discovery | No permalink_base_url in /.well-known/matrix/client output |
 | MSC4351 | ✅ ● | 100/100 | Odd Context Limits | Context handler biases remainder to events_after via div_ceil(2) |
-| MSC4350 | ✅ ◐ | 90/100 | Permitting encryption impersonation for appservices | Raw device-keys path keeps impersonator and all sigs; unchanged-keys skip |
+| MSC4350 | ✅ ● | 80/80 | Permitting encryption impersonation for appservices | Another server's bridge signature is stripped from client key queries |
 | MSC4348 | 🟥 ● | 0/0 | Portable and serverless accounts in rooms | portable accounts (account keys); not implemented |
 | MSC4345 | 🟥 ● | 0/0 | Server key identity and room membership | server key as room identity; massive auth-rule changes; not implemented |
 | MSC4344 | 🟥 ● | 0/0 | Strike deprecated SRV service name. | deprecated _matrix._tcp SRV still queried |
@@ -483,11 +481,11 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4279 | 🟥 ● | 0/0 | Server notice rooms | no notice room presets, no leave_rules, no server_notice room type filter |
 | MSC4271 | 🟥 ◐ | 0/0 | Recommended enabled-ness for default push rules | no admin override knob; uses Ruma defaults verbatim |
 | MSC4266 | 🟨 ● | 70/70 | Policies in /.well-known/matrix/support | Policies are published, but not the version a signed-in user agreed to |
-| MSC4265 | 🟥 ◐ | 10/10 | Data Protection Officer contact in /.well-known/matrix/support | support_role configurable; MSC role string accepted as Custom |
+| MSC4265 | ✅ ◐ | 100/100 | Data Protection Officer contact in /.well-known/matrix/support | Contacts take m.role.dpo, published as org.matrix.msc4265.role.dpo |
 | MSC4264 | 🟥 ● | 0/0 | Tokens for Contacting Accounts or Joining Semi-Public Rooms | Tokens for contact / semi-public-room joins not implemented |
-| MSC4263 | 🟨 ● | 50/50 | Preventing MXID enumeration via key queries | Key queries from other servers can be limited to shared rooms; clients' cannot |
+| MSC4263 | 🟨 ● | 50/70 | Preventing MXID enumeration via key queries | MAYs scored: federation can withhold (200, not 403), client queries cannot |
 | MSC4262 | 🟨 ● | 70/70 | Sliding Sync Extension: Profile Updates | Visible updates and selected initial bases; no atomic snapshots or user drops. |
-| MSC4261 | ✅ ◐ | 80/100 | "Do not encrypt for device" flag | DeviceKeys stored and served raw, so do_not_encrypt survives upload and query |
+| MSC4261 | ✅ ● | 100/100 | "Do not encrypt for device" flag | Key upload and query keep the field; skipping the device is client work |
 | MSC4259 | 🟥 ● | 0/0 | Profile Update EDUs for Federation | m.profile EDU broadcast not implemented |
 | MSC4258 | 🟥 ● | 0/0 | Federated User Directory | Federated user_directory/search not implemented |
 | MSC4257 | 🟥 ● | 0/0 | Profiles Arent Auth: Move profile contents to a separate event | m.room.member.profile separate event not supported |
@@ -510,7 +508,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4224 | 🟥 ● | 0/0 | CBOR Serialization | application/cbor content negotiation not implemented |
 | MSC4223 | 🟥 ● | 0/0 | Error code for disallowing threepid unbinding | 3pid unbind/delete endpoints not implemented at all |
 | MSC4218 | 🟥 ● | 0/0 | Improving performance of profile changes | synthetic events / m.room.user_profile not implemented |
-| MSC4208 | 🟨 ◐ | 40/50 | Adding User-Defined Custom Fields to User Global Profiles | MSC4133 fields carry u.* generically; no 512B cap, no disallowed list |
+| MSC4208 | 🟨 ◐ | 50/60 | Adding User-Defined Custom Fields to User Global Profiles | `u.*` fields can be set and read. No content filter, rate limit or off switch. |
 | MSC4207 | 🟥 ● | 0/0 | Media identifier moderation policy | m.policy.rule.mxc not interpreted |
 | MSC4204 | 🟥 ● | 0/0 | `m.takedown` moderation policy recommendation | no m.takedown recommendation handling |
 | MSC4203 | ✅ ● | 100/100 | Sending to-device events to appservices | Bridges receive the to-device messages sent to their users |
@@ -524,12 +522,12 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4176 | 🟥 ● | 0/0 | Translatable Errors | no localized error messages map |
 | MSC4174 | ✅&nbsp;●&nbsp;⚙️ | 90/100 | Web push | Web Push works; a push service's request to wait is forgotten at a restart ⚙️ `sending.retry_backoff_limit` |
 | MSC4173 | 🟥 ● | 0/0 | test pusher | no /pushers/push test endpoint |
-| MSC4168 | 🟨 ● | 20/30 | Update `m.space.*` state on room upgrade | Other rooms keep linking to the old room; copied links lose their server list |
+| MSC4168 | 🟨 ● | 20/40 | Update `m.space.*` state on room upgrade | Links are copied into the new room only, with `via` rewritten. Others stay old. |
 | MSC4167 | 🟥 ● | 0/0 | Copy bans on room upgrade | bans not copied during room upgrade |
 | MSC4166 | ✅ ● | 100/100 | Specify `/turnServer` response when no TURN servers are available | turnServer returns 404 M_NOT_FOUND when no TURN URIs configured |
 | MSC4165 | ✅ ● | 100/100 | Remove own power level on deactivation | power level entry removed for self on deactivation |
 | MSC4164 | ✅ ● | 100/100 | Leave all rooms on deactivation | deactivation leaves all joined/invited/knocked rooms |
-| MSC4162 | 🟥 ◐ | 10/10 | One-Time Key Reset Endpoint | no /keys/reset; claim ordering is implicit via key prefix iter |
+| MSC4162 | 🟥 ● | 0/0 | One-Time Key Reset Endpoint | No /keys/reset endpoint; claims go by upload order, not by lowest key ID |
 | MSC4155 | ✅ ● | 90/100 | Invite filtering | Six glob lists evaluated per sender; blanket block outranks the ignore list |
 | MSC4154 | ✅ ● | 100/100 | Request max body size | max_request_size default 24MB, M_TOO_LARGE returns 413 |
 | MSC4152 | 🟥 ● | 0/0 | Room labeling and filtering | room labels and /rooms/{roomId}/labels not implemented |
@@ -537,7 +535,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4145 | 🟥 ● | 0/0 | Simple verified accounts | m.verified profile field and endpoint not implemented |
 | MSC4141 | 🟥 ● | 0/0 | Time based notification filtering | time_and_day push rule condition not supported |
 | MSC4136 | 🟥 ● | 0/0 | Shared retry hints between servers | retry_hints in /send_join response not implemented |
-| MSC4128 | ✅ ● | 100/100 | Error on invalid auth where it is optional | A bad access token gets a 401 on endpoints where a token is optional |
+| MSC4128 | 🟨 ● | 70/70 | Error on invalid auth where it is optional | Invalid tokens are refused; appservices still act as a user on /versions |
 | MSC4125 | ✅ ● | 80/100 | Specify servers to join via for federated invites | Sends, checks and uses `via`; ten servers at most, own inviter asked first |
 | MSC4121 | ✅ ● | 100/100 | `m.role.moderator` `/.well-known/matrix/support` role. | m.role.moderator served via Ruma ContactRole alias and config |
 | MSC4120 | 🟥 ● | 0/0 | Allow `HEAD` on `/download` | HEAD on /download not wired; routes mounted via Ruma metadata GET only |
@@ -653,7 +651,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3673 | 🟥 ● | 0/0 | Encrypting ephemeral data units | branch MSC; no encrypted EDU envelope support |
 | MSC3672 | 🟥 ● | 0/0 | Sharing ephemeral streams of location data | branch MSC; no m.beacon EDU support or location streaming |
 | MSC3664 | ✅&nbsp;●&nbsp;⚙️ | 80/90 | Pushrules for relations | Reply and reaction rules work; a rule with only a key or pattern is accepted ⚙️ `push.msc3664_related_event_match` |
-| MSC3644 | 🟨&nbsp;●&nbsp;⚙️ | 50/100 | Extensible Events: Edits and replies | Edits in the new form count, but not one that changes the event type ⚙️ `rooms.relations.bundle_edits` |
+| MSC3644 | 🟥 ◐ | 0/0 | Extensible Events: Edits and replies | Plain edits lacking m.new_content or changing type go unbundled; rest is client |
 | MSC3618 | 🟥 ◐ | 0/0 | Simplify federation `/send` response | branch MSC; tuwunel returns full pdus map per current spec |
 | MSC3593 | 🟥 ● | 0/0 | Safety Controls through a generic Administration API | none of the proposed /admin/* endpoints exist; tuwunel uses admin room |
 | MSC3571 | 🟥 ● | 0/0 | Aggregation pagination | no /aggregations endpoint; no aggregation pagination |
@@ -673,7 +671,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3360 | 🟥 ● | 0/0 | Server Status | no /server/status endpoint or m.server.status event |
 | MSC3359 | 🟥 ● | 0/0 | Delayed Push | no jitter pusher field; not advertised in versions |
 | MSC3356 | 🟥 ● | 0/0 | Add additional OpenID user info fields | openid userinfo returns only sub |
-| MSC3338 | 🟥 ● | 0/0 | Adding iframe specifics to preview json | url preview has no iframe/oEmbed support |
+| MSC3338 | 🟥 ● | 0/0 | Adding iframe specifics to preview json | The html of an oEmbed answer is not read; no matrix:iframe tags in previews |
 | MSC3325 | 🟥 ● | 0/0 | Upgrading invite-only rooms | upgrade does not switch invite-only rooms to restricted |
 | MSC3277 | 🟥 ● | 0/0 | Scheduled messages | no scheduled-message at= query param support |
 | MSC3269 | 🟥 ● | 0/0 | An error code for busy servers | no M_SERVER_BUSY error code |
@@ -682,7 +680,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC3219 | 🟥 ● | 0/0 | Space Flair | space flair events and member flag not implemented |
 | MSC3216 | 🟥 ● | 0/0 | Synchronized access control for Spaces | space-level synchronized PL replication absent |
 | MSC3214 | ✅ ◐ | 90/100 | Allow overriding `m.room.power_levels` using `initial_state` | initial_state PL effectively replaces default via later append |
-| MSC3202 | ✅ ● | 88/95 | Encrypted Appservices | device_lists.changed, OTK counts, fallback types under org.matrix.msc3202 |
+| MSC3202 | 🟨 ● | 70/80 | Encrypted Appservices | No device_lists.left; appservice requests never update a device's last seen |
 | MSC3192 | 🟥 ● | 0/0 | Batch state endpoint | batch_state endpoint not implemented |
 | MSC3189 | 🟥 ● | 0/0 | Per-room/per-space profiles | per-room/space scoped profile API not implemented |
 | MSC3144 | 🟥 ● | 0/0 | Allow Widgets By Default in Private Rooms | private_chat preset does not lower widgets PL |
@@ -710,10 +708,10 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2855 | 🟥 ◐ | 0/0 | Server-Initiated Client Clear-Cache &amp; Reload | no clear-cache signal mechanism |
 | MSC2848 | 🟥 ● | 0/10 | Globally unique event IDs | only legacy GET /event/:eventId; new room-scoped path absent |
 | MSC2846 | 🟥 ● | 0/0 | Decentralizing media through CIDs | open; CID-based MXC URLs not implemented |
-| MSC2845 | 🟥 ◐ | 0/5 | Thirdparty Lookup API for Telephone Numbers | src/api/client/thirdparty.rs returns empty protocols TODO |
+| MSC2845 | ✅ ● | 100/100 | Thirdparty Lookup API for Telephone Numbers | Phone lookups reach any bridge that declares the protocol, as sent. |
 | MSC2836 | 🟥 ● | 0/0 | Threading | no event_relationships endpoint |
 | MSC2828 | 🟥 ◐ | 0/0 | Proposal to restrict allowed user IDs over federation | no extended_user_id_char auth rule restriction |
-| MSC2815 | 🟨 ● | 70/70 | Proposal to allow room moderators to view redacted event content | Works, but if the original is gone the error does not say why |
+| MSC2815 | ✅ ● | 90/100 | Proposal to allow room moderators to view redacted event content | Works. Content that never arrived is reported as deleted |
 | MSC2812 | 🟥 ● | 0/0 | Role-based power structures | role-based power proposal still draft; no m.role events |
 | MSC2802 | 🟥 ● | 0/0 | Full Room Abstraction | open meta proposal to redesign spec; not implementable as-is |
 | MSC2787 | 🟥 ● | 0/0 | Portable Identities | no UPK/UDK/attestation infrastructure |
@@ -730,7 +728,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2673 | 🟥 ● | 0/0 | Notification Levels | No notification_levels concept; push rules used |
 | MSC2596 | 🟥 ◐ | 0/0 | Proposal to always allow rescinding invites | Vendor room version net.maunium.msc2596 not registered; no rescind exception ... |
 | MSC2513 | 🟥 ◐ | 0/10 | Allow clients to specify content for membership events | Membership endpoints accept reason only; no content body param |
-| MSC2499 | 🟨 ◐ | 60/100 | Fixes for Well-known URIs | Follows 4 redirects, not 30, and ignores files over 12 KB instead of 50 KB |
+| MSC2499 | ✅&nbsp;●&nbsp;⚙️ | 100/100 | Fixes for Well-known URIs | Server discovery and served files; client flow and identity API excluded ⚙️ `network.http.ip_range_denylist` |
 | MSC2487 | 🟥 ◐ | 0/0 | Filtering for Appservices | No filter field on appservice registration |
 | MSC2477 | 🟥 ◐ | 0/0 | User-defined ephemeral events in rooms | No PUT /rooms/{roomId}/ephemeral/{type}/{txnId} route |
 | MSC2474 | ✅ ● | 100/100 | Add key backup version to SSSS account data | plaintext version in m.megolm_backup.v1 kept verbatim; client matching excluded |
@@ -803,7 +801,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC4299 | ✅ ◐ | 100/100 | trusted users | Generic account data stores and syncs m.trusted_users; no trust logic to break |
 | MSC4294 | 🟥 ● | 0/0 | Ignore and mass ignore invites | no ignored_inviters list, no auto invite cleanup |
 | MSC4276 | 🟥 ● | 0/0 | Soft unfailure for self redactions | no self-redaction soft-fail bypass |
-| MSC4231 | 🟨 ◐ | 0/100 | Backwards compatibility for media captions | thread-root check exists, but reply-bearing fallback parses as Reply; accepted |
+| MSC4231 | ✅ ● | 100/100 | Backwards compatibility for media captions | Threads off a caption fallback are refused; the rest is client work |
 | MSC4214 | 🟥 ● | 0/0 | Embedding Widgets in Messages | closed MSC; m.widget event/capability not implemented |
 | MSC4202 | 🟥 ◐ | 20/20 | Reporting User Profiles | client report endpoint exists; federation forwarding absent |
 | MSC4184 | 🟥 ● | 0/0 | Dynamic Notification Suppression | no m.push_rules_executed field on events |
@@ -882,8 +880,8 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2771 | ✅ ● | 100/100 | Bookmarks | room account data passthrough (m.bookmarks); client selection, UI excluded |
 | MSC2706 | 🟥 ● | 0/0 | IPFS as a media repository | No IPFS support; no m.ipfs capability |
 | MSC2704 | ✅ ◐ | 100/100 | Handling duplicate media on `/upload` + clarifying the origin of an MXC URI | Fresh MXC per upload; no dedup |
-| MSC2703 | ✅ ● | 100/100 | Media ID grammar | 32-char alphanumeric media IDs; opaque |
-| MSC2700 | 🟨&nbsp;◐&nbsp;⚙️ | 60/60 | Thumbnail requirements for the media repo | PNG, JPEG, GIF, WebP and video; no SVG, and no error for other file types ⚙️ `media.video_thumbnail.command` |
+| MSC2703 | 🟨 ◐ | 70/80 | Media ID grammar | Own IDs conform; peers' IDs with . or ~ are refused, and overlong ones are not |
+| MSC2700 | 🟨&nbsp;●&nbsp;⚙️ | 60/80 | Thumbnail requirements for the media repo | SVG is served whole, PDF and text get 400 M_UNKNOWN, not 501 M_UNSUPPORTED ⚙️ `media.video_thumbnail.command` |
 | MSC2697 | 🟨 ● | 40/60 | Device dehydration | [→ MSC3814] Dehydration served at the MSC3814 prefix; no claim and no token r... |
 | MSC2654 | 🟥 ● | 0/0 | Unread counts | No unread_count in sync; no msc2654 markers |
 | MSC2638 | 🟥 ● | 0/0 | Ability for clients to request homeservers to resync device lists | No /devices/refresh endpoint; no msc2638 marker in src |
@@ -902,7 +900,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC2233 | 🟥 ● | 0/0 | Unauthenticated Capabilities API | no /capabilities/server unauthenticated endpoint |
 | MSC2153 | ✅ ● | 100/100 | Add a default push rule to ignore m.reaction events | Ruleset::server_default() includes .m.rule.reaction via Ruma |
 | MSC2061 | ✅ ● | 100/100 | make the trailing slash on `GET /_matrix/key/v2/server/` optional | Signing keys are served at /_matrix/key/v2/server, with no trailing slash |
-| MSC2000 | 🟥 ● | 0/0 | MSC 2000: Proposal for server-side password policies | branch; no /password_policy endpoint or password validation |
+| MSC2000 | 🟨 ● | 10/20 | MSC 2000: Proposal for server-side password policies | Minimum length only, refused as M_WEAK_PASSWORD. No password_policy endpoint |
 | MSC1998 | 🟥 ● | 0/0 | Two-Factor Authentication Providers | closed; TOTP/recovery 2FA never adopted by spec |
 | MSC1958 | ✅ ● | 100/100 | Widget architecture changes | revised m.widgets stored verbatim; client widget rendering and OpenID excluded |
 | MSC1953 | ✅ ● | 100/100 | Remove prev_content from the essential keys list | ruma redact() does not retain prev_content |
@@ -916,7 +914,7 @@ in the [Out of scope](#out-of-scope) section.
 | MSC1731 | 🟥 ◐ | 0/0 | Mechanism for redirecting to an alternative server during SSO login | branch; homeserver query param on sso loginToken redirect not added |
 | MSC1714 | 🟥 ● | 0/0 | using the TLS private key to sign federation-signing keys | branch/abandoned 2018; no rsa key id, no TLS-cross-signing in src/api/server/... |
 | MSC1687 | 🟥 ● | ?/0 | Proposal for storing an encrypted recovery key on the server to aid recovery ... | no PBKDF passphrase backup logic; auth_data passes through opaquely |
-| MSC1597 | 🟨 ◐ | 20/30 | Grammars for identifiers in the Matrix protocol | validate_strict is dispatched; ruma admits / and +; ID grammars unenforced |
+| MSC1597 | 🟨 ◐ | 70/80 | Grammars for identifiers in the Matrix protocol | Generated IDs fit, v3 event IDs aside; user IDs may hold /, client IDs any text |
 | MSC1497 | ✅ ● | 100/100 | Advertising support of experimental features in the CS API | unstable_features map present in /_matrix/client/versions |
 | MSC1425 | ✅ ● | 100/100 | Room Versioning | room versioning fully present; STABLE_ROOM_VERSIONS in core/config |
 | MSC1227 | ✅ ● | 80/90 | Proposal for lazy-loading room members to improve initial sync speed and clie... | lazy_load_members supported via filter; service in rooms/lazy_loading |
@@ -1037,7 +1035,7 @@ place of the (uniformly empty) `Impl` cell.
 | MSC4139 | ⬛ ● | open | Bot buttons &amp; conversations | m.prompts mixin is client-only event content |
 | MSC4132 | ⬛ ● | merged | Deprecate Linking to an Event Against a Room Alias. | deprecation of event-on-room-alias URIs is client-only |
 | MSC4131 | ⬛ ● | open | Handling `m.room.encryption` events | client-side guidance on handling m.room.encryption events |
-| MSC4126 | ⬛ ● | merged | Deprecation of query string auth | deprecation of query string auth; server still accepts both |
+| MSC4126 | ⬛ ● | merged | Deprecation of query string auth | Only the Authorization header carries a token |
 | MSC4119 | ⬛ ● | open | Voluntary content flagging | client-only m.room.context flagging mixin; server is content-agnostic |
 | MSC4114 | ⬛ ● | open | Matrix as a password manager | client-only password manager via rooms; no server-side requirements |
 | MSC4113 | ⬛ ● | closed | Image hashes in Policy Lists | m.policy.media_hash unknown to server (closed MSC) |

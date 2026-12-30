@@ -115,6 +115,7 @@ struct Attempt<'a> {
 	reason: Option<String>,
 	extra_content: Option<&'a CanonicalJsonObject>,
 	state_lock: RoomMutexGuard,
+	began: Instant,
 }
 
 #[implement(Service)]
@@ -138,6 +139,7 @@ pub async fn join<'a>(
 		extra_content,
 	}: Join<'a>,
 ) -> Result {
+	let began = Instant::now();
 	let route = self
 		.join_route(sender_user, room_id, orig_room_id, servers)
 		.await;
@@ -203,6 +205,7 @@ pub async fn join<'a>(
 		reason,
 		extra_content,
 		state_lock,
+		began,
 	};
 
 	match federation_lock {
@@ -374,6 +377,7 @@ async fn join_remote(
 		reason,
 		extra_content,
 		state_lock,
+		began,
 	}: Attempt<'_>,
 	_federation_lock: RoomMutexGuard,
 ) -> Result {
@@ -481,6 +485,8 @@ async fn join_remote(
 	let events = SendJoinEvents {
 		auth_chain: &response.auth_chain,
 		state: &response.state,
+		resident: &remote_server,
+		began,
 	};
 
 	let state = self
@@ -751,10 +757,13 @@ fn merge_restricted_signature(
 		))));
 	}
 
-	let signature = signed_value["signatures"]
-		.as_object()
+	let signature = signed_value
+		.get("signatures")
+		.and_then(CanonicalJsonValue::as_object)
 		.ok_or_else(|| {
-			err!(BadServerResponse(warn!("Server {remote_server} sent invalid signatures type")))
+			err!(BadServerResponse(
+				debug_warn!(%remote_server, "Remote sent no valid signatures")
+			))
 		})
 		.and_then(|e| {
 			e.get(remote_server.as_str()).ok_or_else(|| {
@@ -895,6 +904,7 @@ async fn join_local(
 		reason,
 		extra_content,
 		state_lock,
+		..
 	}: Attempt<'_>,
 ) -> Result {
 	debug_info!("We can join locally");

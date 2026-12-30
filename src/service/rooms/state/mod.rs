@@ -34,10 +34,7 @@ pub use prune::{PruneSummary, Trigger};
 pub(crate) use replay::{Events, Joins, Replay, StagedReplay};
 use ruma::{
 	CanonicalJsonObject, EventId, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId, UserId,
-	events::{
-		AnyStrippedStateEvent, StateEventType, TimelineEventType,
-		room::create::RoomCreateEventContent,
-	},
+	events::{AnyStrippedStateEvent, StateEventType, TimelineEventType},
 	room_version_rules::AuthorizationRules,
 	serde::Raw,
 };
@@ -62,7 +59,7 @@ use tuwunel_database::{Deserialized, Ignore, Interfix, Map, Txn};
 use tuwunel_matrix::{
 	Event, PduEvent, RoomVersionRules, StateKey, TypeStateKey,
 	room::state::resolution::{StateMap, auth_types_for_event},
-	room_version,
+	room_version::{self, CreateContent},
 };
 
 #[cfg(test)]
@@ -165,7 +162,7 @@ type SummaryCell<'a> = (&'a StateEventType, &'a str);
 
 #[derive(Deserialize)]
 struct CreateEvent {
-	content: RoomCreateEventContent,
+	content: CreateContent,
 }
 
 #[async_trait]
@@ -282,11 +279,12 @@ pub async fn force_state<'a>(
 
 /// Stages into `txn` the removal of the room's stored version.
 ///
-/// A forced state can hold another create event, and a purged room can come back
-/// with one, whose version may differ. In the same write as the state pointer's
-/// change, no crash leaves the old version behind.
+/// A forced state can hold another create event, and so can the state of a
+/// remote join when the one it replaces came from an old knock. A purged room can
+/// come back with one. Its version may differ. In the same write as the state
+/// pointer's change, no crash leaves the old version behind.
 #[implement(Service)]
-fn stage_version_removal(&self, mut txn: Txn, room_id: &RoomId) -> Txn {
+pub(crate) fn stage_version_removal(&self, mut txn: Txn, room_id: &RoomId) -> Txn {
 	txn.del_raw(&self.db.roomid_version, room_id);
 	txn
 }
@@ -1073,9 +1071,10 @@ pub async fn get_room_version_rules(&self, room_id: &RoomId) -> Result<RoomVersi
 /// Returns the room version declared by the room's create event.
 ///
 /// The first read stores the version, and later reads return it without the
-/// room's state. A purge, a forced state, the short-ID repair and a clearing of
-/// the caches each drop it. A stored version that cannot be read is loaded
-/// again.
+/// room's state. A purge, a forced state, a remote join, the short-ID repair and
+/// a clearing of the caches each drop it. A first read overtaken by a purge, a
+/// forced state or a remote join does not keep it. A stored version that cannot
+/// be read is loaded again.
 pub async fn get_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> {
 	let stored = self
 		.db
@@ -1091,20 +1090,43 @@ pub async fn get_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> 
 	self.load_room_version(room_id).await
 }
 
-/// Loads the room version from the room's create event and stores it.
+/// Loads the room version from the room's current state and stores it.
 ///
-/// Only the event's content is decoded, so a create event stored without its
-/// room ID still yields the version. An unreadable accepted event falls back
-/// to outlier storage. Transient storage errors are preserved when neither
-/// copy can be read, and a failure stores nothing.
+/// Transient storage errors are preserved when the version cannot be read, and
+/// a failure stores nothing.
 #[implement(Service)]
 // cold arm
 #[boxed]
 #[tracing::instrument(level = "debug", skip(self))]
 async fn load_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> {
+	self.get_room_shortstatehash(room_id)
+		.and_then(async |loaded_from| {
+			let version = self.room_version_at(loaded_from).await?;
+
+			self.store_room_version(room_id, &version, loaded_from)
+				.await;
+
+			Ok(version)
+		})
+		.map_err(|error| match error {
+			| Error::Io(_) if !error.is_not_found() => error,
+			| error => err!(Request(NotFound("No create event found: {error:?}"))),
+		})
+		.await
+}
+
+/// Reads the room version from the create event of a state snapshot.
+///
+/// Only the event's content is decoded, so a create event stored without its
+/// room ID still yields the version. An unreadable accepted event falls back
+/// to outlier storage, and its transient storage error is kept when that copy
+/// cannot be read either.
+#[implement(Service)]
+#[tracing::instrument(level = "debug", skip(self))]
+async fn room_version_at(&self, shortstatehash: ShortStateHash) -> Result<RoomVersionId> {
 	self.services
 		.state_accessor
-		.room_state_get_id(room_id, &StateEventType::RoomCreate, "")
+		.state_get_id(shortstatehash, &StateEventType::RoomCreate, "")
 		.and_then(async |create_id| {
 			let outlier = async |accepted: Error| {
 				self.services
@@ -1124,16 +1146,25 @@ async fn load_room_version(&self, room_id: &RoomId) -> Result<RoomVersionId> {
 				.await
 		})
 		.map_ok(|create: CreateEvent| create.content.room_version)
-		.inspect_ok(|version| self.store_room_version(room_id, version))
-		.map_err(|error| match error {
-			| Error::Io(_) if !error.is_not_found() => error,
-			| error => err!(Request(NotFound("No create event found: {error:?}"))),
-		})
 		.await
 }
 
+/// Stores the version loaded from the state snapshot `loaded_from`, unless the
+/// room has left that snapshot.
+///
+/// The load holds no lock, so a purge or a forced state can commit before the
+/// version is stored, and its removal then finds no row. Each moves the room's
+/// state pointer no later than it removes the row, so reading the pointer after
+/// the version is stored detects the missed removal. A snapshot always names the
+/// same state.
 #[implement(Service)]
-fn store_room_version(&self, room_id: &RoomId, version: &RoomVersionId) {
+#[tracing::instrument(level = "debug", skip(self))]
+async fn store_room_version(
+	&self,
+	room_id: &RoomId,
+	version: &RoomVersionId,
+	loaded_from: ShortStateHash,
+) {
 	// A read-only engine panics on insert; the version is read again next time.
 	if self.services.db.is_read_only() {
 		return;
@@ -1142,6 +1173,15 @@ fn store_room_version(&self, room_id: &RoomId, version: &RoomVersionId) {
 	self.db
 		.roomid_version
 		.insert(room_id, version.as_str());
+
+	let unmoved = self
+		.get_room_shortstatehash(room_id)
+		.await
+		.is_ok_and(|current| current == loaded_from);
+
+	if !unmoved {
+		self.db.roomid_version.remove(room_id);
+	}
 }
 
 /// Returns the room version as [`Service::get_room_version`] loads it, resolving

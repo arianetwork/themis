@@ -18,8 +18,8 @@ use ruma::{
 		},
 	},
 	events::{
-		AnyRawAccountDataEvent, AnyRoomAccountDataEvent, AnySyncEphemeralRoomEvent,
-		AnySyncStateEvent, AnySyncTimelineEvent, StateEventType,
+		AnyRoomAccountDataEvent, AnySyncEphemeralRoomEvent, AnySyncStateEvent,
+		AnySyncTimelineEvent, StateEventType,
 		TimelineEventType::*,
 		room::member::{MembershipState, RoomMemberEventContent},
 	},
@@ -28,10 +28,11 @@ use ruma::{
 use tuwunel_core::{
 	Error, Result, at,
 	error::inspect_debug_log,
-	extract_variant, is_equal_to, pair_of, ref_at,
+	is_equal_to, pair_of, ref_at,
 	utils::{
 		BoolExt, IterStream, ReadyExt, TryFutureExtExt, future::OptionFutureExt,
 		math::ruma_from_u64, option::OptionExt, result::MapExpect, stream::WidebandExt,
+		time::now_millis,
 	},
 	warn,
 };
@@ -42,7 +43,7 @@ use tuwunel_matrix::{
 };
 use tuwunel_service::{
 	Services,
-	rooms::{read_receipt::PrivateReadEvents, short::ShortStateHash},
+	rooms::{pdu_metadata::Section, read_receipt::PrivateReadEvents, short::ShortStateHash},
 };
 
 use self::notifications::{
@@ -56,12 +57,11 @@ use super::{
 		TimelineQuery, TimelineWindow, load_timeline, strip_state_unsigned, timeline_prev_batch,
 	},
 	Params, StateAfter, StateChangeParams, StateChanges,
-	state::{
-		UserMetadata, calculate_state_changes, gather_room_metadata, gather_user_metadata,
-		typings_event_for_user,
-	},
+	account_data::collect_in_room as collect_room_account_data,
+	ephemeral::gather_typing_event,
+	state::{UserMetadata, calculate_state_changes, gather_room_metadata, gather_user_metadata},
 };
-use crate::{ignored_filter, is_empty_account_data_event, with_membership};
+use crate::{ignored_filter, with_membership};
 
 pub(super) mod notifications;
 
@@ -78,7 +78,7 @@ pub(super) struct RoomMetadata {
 
 struct BuildJoinedRoom {
 	receipt_events: Vec<(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)>,
-	typing_events: Vec<Raw<AnySyncEphemeralRoomEvent>>,
+	typing_event: Option<Raw<AnySyncEphemeralRoomEvent>>,
 	private_read_events: Option<PrivateReadEvents>,
 	state_events: Vec<Raw<AnySyncStateEvent>>,
 	account_data_events: Vec<Raw<AnyRoomAccountDataEvent>>,
@@ -90,7 +90,6 @@ struct BuildJoinedRoom {
 	unread_notifications: UnreadNotificationsCount,
 	state_after: StateAfter,
 	limited: bool,
-	joined_since_last_sync: bool,
 	prev_batch: Option<PduCount>,
 }
 
@@ -129,13 +128,24 @@ struct LoadAggregates<'a> {
 	next_batch: u64,
 	last_privateread_update: u64,
 	send_notification_counts: bool,
+	section: Section,
+	filter: &'a FilterDefinition,
+}
+
+struct TimelineParams<'a> {
+	services: &'a Services,
+	requester: Requester<'a>,
+	timeline_pdus: Vec<(PduCount, PduEvent)>,
+	joined_sender_member: Option<PduEvent>,
+	encrypted: bool,
+	section: Section,
 	filter: &'a FilterDefinition,
 }
 
 struct JoinAggregates {
 	room_events: Vec<PduEvent>,
 	account_data_events: Vec<Raw<AnyRoomAccountDataEvent>>,
-	typing_events: Vec<Raw<AnySyncEphemeralRoomEvent>>,
+	typing_event: Option<Raw<AnySyncEphemeralRoomEvent>>,
 	private_read_events: Option<PrivateReadEvents>,
 	notification_count: Option<UInt>,
 	highlight_count: Option<UInt>,
@@ -150,7 +160,6 @@ struct FinalizeJoinFlags {
 	full_state: bool,
 	state_after: StateAfter,
 	limited: bool,
-	joined_since_last_sync: bool,
 	initial: bool,
 	now: u64,
 }
@@ -188,7 +197,7 @@ pub(super) async fn load_room(
 		"if timeline events, last_timeline_count must be in the since window."
 	);
 
-	let include_state = timeline_changed || full_state || initial;
+	let read_sticky = owes_sticky(params, room_id, timeline_changed).await;
 	let RoomMetadata {
 		since_shortstatehash,
 		horizon_shortstatehash,
@@ -198,7 +207,7 @@ pub(super) async fn load_room(
 		joined_since_last_sync,
 		sticky_pdus,
 		now,
-	} = gather_room_metadata(params, room_id, &window, include_state)
+	} = gather_room_metadata(params, room_id, &window, read_sticky)
 		.boxed() // size firewall
 		.await?;
 
@@ -253,6 +262,7 @@ pub(super) async fn load_room(
 		.await?;
 
 	let quiet_round = window.pdus.is_empty();
+	let limited = window.limited || joined_since_last_sync;
 
 	let joined_sender_member = take_sender_membership_for_join(
 		&mut state_events,
@@ -265,6 +275,8 @@ pub(super) async fn load_room(
 
 	let prev_batch =
 		compute_join_prev_batch(&window, joined_sender_member.as_ref(), since, next_batch);
+
+	let hidden_join = hidden_join(joined_sender_member.as_ref(), state_after, filter);
 
 	let in_window = in_window(since, next_batch);
 
@@ -298,6 +310,7 @@ pub(super) async fn load_room(
 		next_batch,
 		last_privateread_update,
 		send_notification_counts,
+		section: Section::reported(limited),
 		filter,
 	})
 	.await;
@@ -306,14 +319,14 @@ pub(super) async fn load_room(
 	let state_events = without_keys_of(&hidden, state_events)
 		.into_iter()
 		.chain(without_keys_of(&hidden, lazy_members))
-		.chain(hidden);
+		.chain(hidden)
+		.chain(hidden_join);
 
 	let flags = FinalizeJoinFlags {
 		encrypted,
 		full_state,
 		state_after,
-		limited: window.limited,
-		joined_since_last_sync,
+		limited,
 		initial,
 		now,
 	};
@@ -341,6 +354,24 @@ pub(super) async fn load_room(
 		finalize_joined_room(finalize).await;
 
 	Ok((joined_room, device_list_updates, left_encrypted_users))
+}
+
+/// Whether this round may owe the client a sticky event of the room (MSC4354).
+///
+/// One first received as older history leaves the timeline unchanged. No other
+/// quiet round reads the index, a round of full state included.
+#[tracing::instrument(level = "trace", skip_all)]
+async fn owes_sticky(
+	Params { services, since, next_batch, .. }: Params<'_>,
+	room_id: &RoomId,
+	timeline_changed: bool,
+) -> bool {
+	timeline_changed
+		|| since == 0
+		|| services
+			.sticky
+			.has_backfilled(room_id, since, next_batch, now_millis())
+			.await
 }
 
 /// Reads the state a legacy client would miss because its timeline filter hides
@@ -517,6 +548,7 @@ async fn await_join_aggregates(
 		next_batch,
 		last_privateread_update,
 		send_notification_counts,
+		section,
 		filter,
 	}: LoadAggregates<'_>,
 ) -> JoinAggregates {
@@ -531,7 +563,8 @@ async fn await_join_aggregates(
 			.unwrap_or_default()
 	});
 
-	let typing_events = gather_typing_events(services, room_id, sender_user, since);
+	let typing_event =
+		gather_typing_event(services, room_id, sender_user, &filter.room.ephemeral, since);
 
 	let device_list_updates = gather_device_list_updates(
 		services,
@@ -543,26 +576,33 @@ async fn await_join_aggregates(
 		next_batch,
 	);
 
-	let room_events = collect_room_events(
+	let room_events = collect_room_events(TimelineParams {
 		services,
 		requester,
 		timeline_pdus,
 		joined_sender_member,
 		encrypted,
+		section,
 		filter,
-	);
+	});
 
-	let account_data_events =
-		collect_room_account_data(services, sender_user, room_id, joined_since_last_sync, since);
+	let account_data_events = collect_room_account_data(
+		services,
+		sender_user,
+		room_id,
+		filter,
+		joined_since_last_sync,
+		since,
+	);
 
 	let (
 		(room_events, account_data_events),
-		(typing_events, private_read_events),
+		(typing_event, private_read_events),
 		(notification_count, highlight_count, thread_counts),
 		(device_list_updates, left_encrypted_users),
 	) = join4(
 		join(room_events, account_data_events),
-		join(typing_events, private_read_events),
+		join(typing_event, private_read_events),
 		join3(notification_count, highlight_count, thread_counts),
 		device_list_updates,
 	)
@@ -572,7 +612,7 @@ async fn await_join_aggregates(
 	JoinAggregates {
 		room_events,
 		account_data_events,
-		typing_events,
+		typing_event,
 		private_read_events,
 		notification_count,
 		highlight_count,
@@ -610,7 +650,7 @@ where
 	let JoinAggregates {
 		room_events,
 		account_data_events,
-		typing_events,
+		typing_event,
 		private_read_events,
 		notification_count,
 		highlight_count,
@@ -623,7 +663,6 @@ where
 		encrypted,
 		state_after,
 		limited,
-		joined_since_last_sync,
 		initial,
 		now,
 		..
@@ -663,7 +702,7 @@ where
 
 	let args = BuildJoinedRoom {
 		receipt_events,
-		typing_events,
+		typing_event,
 		private_read_events,
 		state_events,
 		account_data_events,
@@ -675,7 +714,6 @@ where
 		unread_notifications,
 		state_after,
 		limited,
-		joined_since_last_sync,
 		prev_batch,
 	};
 
@@ -755,7 +793,7 @@ async fn assemble_state_events(
 fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> JoinedRoom {
 	let BuildJoinedRoom {
 		receipt_events,
-		typing_events,
+		typing_event,
 		private_read_events,
 		state_events,
 		account_data_events,
@@ -767,14 +805,13 @@ fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> 
 		unread_notifications,
 		state_after,
 		limited,
-		joined_since_last_sync,
 		prev_batch,
 	} = args;
 
 	let edus: Vec<Raw<AnySyncEphemeralRoomEvent>> = receipt_events
 		.into_iter()
 		.map(at!(1))
-		.chain(typing_events)
+		.chain(typing_event)
 		.chain(private_read_events.into_iter().flatten())
 		.collect();
 
@@ -797,7 +834,7 @@ fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> 
 			heroes,
 		},
 		timeline: Timeline {
-			limited: limited || joined_since_last_sync,
+			limited,
 			prev_batch: prev_batch.as_ref().map(ToString::to_string),
 			events: room_events
 				.into_iter()
@@ -811,14 +848,17 @@ fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> 
 	}
 }
 
-fn collect_room_events<'a>(
-	services: &'a Services,
-	requester: Requester<'a>,
-	timeline_pdus: Vec<(PduCount, PduEvent)>,
-	joined_sender_member: Option<PduEvent>,
-	encrypted: bool,
-	filter: &'a FilterDefinition,
-) -> impl Future<Output = Vec<PduEvent>> + Send + 'a {
+fn collect_room_events(
+	TimelineParams {
+		services,
+		requester,
+		timeline_pdus,
+		joined_sender_member,
+		encrypted,
+		section,
+		filter,
+	}: TimelineParams<'_>,
+) -> impl Future<Output = Vec<PduEvent>> + Send + '_ {
 	let sender_user = requester.user_id;
 	let include_in_timeline = |event: &PduEvent| filter.room.timeline.matches(event);
 	timeline_pdus
@@ -832,42 +872,9 @@ fn collect_room_events<'a>(
 		.wide_then(move |pdu| {
 			services
 				.pdu_metadata
-				.bundle_aggregations(requester, pdu)
+				.bundle_section(requester, pdu, section)
 		})
 		.collect::<Vec<_>>()
-}
-
-/// Collects the user's account data on a room that the client is due.
-///
-/// That is what changed after `since`. A room joined since then also gives what
-/// the user had stored on it before, such as a tag set at the invite.
-#[tracing::instrument(level = "trace", skip_all)]
-async fn collect_room_account_data(
-	services: &Services,
-	sender_user: &UserId,
-	room_id: &RoomId,
-	joined_since_last_sync: bool,
-	since: u64,
-) -> Vec<Raw<AnyRoomAccountDataEvent>> {
-	let account_data = &services.account_data;
-
-	// An initial sync reads from the start in any case.
-	let fresh_join = joined_since_last_sync && since != 0;
-
-	fresh_join
-		.then_async(|| {
-			account_data
-				.current_in_room(room_id, sender_user, since)
-				.collect()
-		})
-		.unwrap_or_else_async(|| {
-			account_data
-				.changes_since(Some(room_id), sender_user, since, None)
-				.ready_filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Room))
-				.ready_filter(|e| since != 0 || !is_empty_account_data_event(e))
-				.collect()
-		})
-		.await
 }
 
 /// Gives the timeline the requester's own join when it joined since the last
@@ -904,26 +911,17 @@ fn take_sender_membership_for_join(
 		})
 }
 
-async fn gather_typing_events(
-	services: &Services,
-	room_id: &RoomId,
-	sender_user: &UserId,
-	since: u64,
-) -> Vec<Raw<AnySyncEphemeralRoomEvent>> {
-	services
-		.typing
-		.last_typing_update(room_id)
-		.and_then(async |count| {
-			if count <= since {
-				return Ok(Vec::<Raw<AnySyncEphemeralRoomEvent>>::new());
-			}
-
-			let typings = typings_event_for_user(services, room_id, sender_user).await?;
-
-			Ok(vec![serde_json::from_str(&serde_json::to_string(&typings)?)?])
-		})
-		.unwrap_or(Vec::new())
-		.await
+/// Returns the join given to the timeline when its filter would drop it there.
+///
+/// Legacy state gets it back, or the client would never learn of its own join.
+/// MSC4222's `state_after` has kept it.
+fn hidden_join(
+	join: Option<&PduEvent>,
+	state_after: StateAfter,
+	filter: &FilterDefinition,
+) -> Option<PduEvent> {
+	join.filter(|&join| !state_after.requested() && !filter.room.timeline.matches(join))
+		.cloned()
 }
 
 fn timeline_membership_changes(

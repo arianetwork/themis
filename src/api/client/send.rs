@@ -9,16 +9,19 @@ use ruma::{
 		},
 	},
 	events::{
-		AnyMessageLikeEventContent, MessageLikeEventType,
-		reaction::ReactionEventContent,
-		room::{encrypted::Relation, redaction::RoomRedactionEventContent},
+		AnyMessageLikeEventContent, MessageLikeEventType, relation::Annotation,
+		room::encrypted::Relation,
 	},
 	serde::Raw,
 };
 use serde::Deserialize;
 use serde_json::from_str;
 use tuwunel_core::{Err, Result, debug_warn, err, result::NotFound, warn};
-use tuwunel_matrix::{Event, PduEvent, pdu::PduBuilder};
+use tuwunel_matrix::{
+	Event, PduEvent,
+	event::{RedactionTarget, check_message_content},
+	pdu::PduBuilder,
+};
 use tuwunel_service::{
 	Services,
 	rooms::timeline::Message,
@@ -29,6 +32,8 @@ use crate::{
 	Ruma,
 	utils::{is_self_redaction, requested_sticky, txnid_event_id, txnid_unsigned},
 };
+
+const CREATE_TYPE: &str = "m.room.create";
 
 #[derive(Deserialize)]
 struct ExtractRelatesTo {
@@ -57,7 +62,8 @@ pub(crate) struct Policy {
 ///
 /// - Is a NOOP if the txn id was already used before and returns the same event
 ///   id again
-/// - The only requirement for the content is that it has to be valid json
+/// - The content has to be valid canonical json, and a message's has to hold a
+///   `msgtype` and a `body` string
 /// - Tries to send the event into the room, auth rules will determine if it is
 ///   allowed
 pub(crate) async fn send_message_event_route(
@@ -97,7 +103,11 @@ pub(crate) async fn send_message_event_route(
 	}
 
 	let Policy { redacts, admin_channel } = checked?;
-	let sticky = requested_sticky(body.sticky_duration_ms)?;
+	let duration = body
+		.stable_sticky_duration_ms
+		.or(body.sticky_duration_ms);
+
+	let sticky = requested_sticky(duration)?;
 	let content = from_str(body.body.body.json().get())
 		.map_err(|e| err!(Request(BadJson("Invalid JSON body: {e}"))))?;
 
@@ -155,7 +165,7 @@ pub(crate) async fn check_send_policy(
 	// /redact handler.
 	let redaction_content = || {
 		content
-			.deserialize_as_unchecked::<RoomRedactionEventContent>()
+			.deserialize_as_unchecked::<RedactionTarget>()
 			.inspect_err(|_| {
 				debug_warn!(
 					%sender_user,
@@ -250,9 +260,10 @@ async fn confirm_policy(
 /// Applies the room's content rules for sending a message event, under the
 /// room lock.
 ///
-/// Refuses a duplicate reaction, a call invite in a public room, a thread
-/// rooted at an event that itself carries a relation, and a suspended sender's
-/// message to the server's admins once the room no longer qualifies.
+/// Refuses a message without its required text, a create event, a duplicate
+/// annotation, a call invite in a public room, a thread rooted at an event that
+/// itself carries a relation, and a suspended sender's message to the server's
+/// admins once the room no longer qualifies.
 #[tracing::instrument(level = "debug", skip_all)]
 pub(crate) async fn check_send_content(
 	services: &Services,
@@ -262,15 +273,52 @@ pub(crate) async fn check_send_content(
 	content: &Raw<AnyMessageLikeEventContent>,
 	admin_channel: bool,
 ) -> Result {
+	if *event_type == MessageLikeEventType::RoomMessage {
+		check_message_content(content.json())?;
+	}
+
+	if event_type.to_cow_str() == CREATE_TYPE {
+		return Err!(Request(BadJson("A room's create event cannot be sent as a message.")));
+	}
+
 	check_admin_channel(services, admin_channel, sender_user, room_id).await?;
 
+	let relation = content
+		.deserialize_as_unchecked()
+		.ok()
+		.map(|ExtractRelatesTo { relates_to }| relates_to);
+
+	let relation = relation.as_ref();
+
 	try_join3(
-		check_duplicate_reaction(services, event_type, sender_user, content),
+		check_duplicate_annotation(services, event_type, sender_user, relation),
 		check_public_call_invite(services, event_type, room_id),
-		check_nested_thread(services, content),
+		check_nested_thread(services, relation),
 	)
 	.await
 	.map(|((), (), ())| ())
+}
+
+// MSC2677: a user's second annotation of an event with the same type and key.
+async fn check_duplicate_annotation(
+	services: &Services,
+	event_type: &MessageLikeEventType,
+	sender_user: &UserId,
+	relation: Option<&Relation>,
+) -> Result {
+	let Some(Relation::Annotation(Annotation { event_id, key, .. })) = relation else {
+		return Ok(());
+	};
+
+	if !services
+		.pdu_metadata
+		.has_annotation(event_id, sender_user, &event_type.to_cow_str(), key)
+		.await
+	{
+		return Ok(());
+	}
+
+	Err!(Request(DuplicateAnnotation("Duplicate annotations are not allowed.")))
 }
 
 async fn check_public_call_invite(
@@ -289,46 +337,10 @@ async fn check_public_call_invite(
 	Err!(Request(Forbidden("Room call invites are not allowed in public rooms")))
 }
 
-// Forbid duplicate reactions
-async fn check_duplicate_reaction(
-	services: &Services,
-	event_type: &MessageLikeEventType,
-	sender_user: &UserId,
-	body: &Raw<AnyMessageLikeEventContent>,
-) -> Result {
-	if *event_type != MessageLikeEventType::Reaction {
-		return Ok(());
-	}
-
-	let Ok(content) = body.deserialize_as_unchecked::<ReactionEventContent>() else {
-		return Ok(());
-	};
-
-	if !services
-		.pdu_metadata
-		.event_has_relation(
-			&content.relates_to.event_id,
-			Some(sender_user),
-			None,
-			Some(&content.relates_to.key),
-		)
-		.await
-	{
-		return Ok(());
-	}
-
-	Err!(Request(DuplicateAnnotation("Duplicate reactions are not allowed.")))
-}
-
 // MSC3440/Matrix 1.4: a thread may not target an event whose `m.relates_to`
 // names a rel_type or cannot be read; the spec assigns this 400 M_UNKNOWN.
-async fn check_nested_thread(
-	services: &Services,
-	body: &Raw<AnyMessageLikeEventContent>,
-) -> Result {
-	let Ok(ExtractRelatesTo { relates_to: Relation::Thread(thread) }) =
-		body.deserialize_as_unchecked()
-	else {
+async fn check_nested_thread(services: &Services, relation: Option<&Relation>) -> Result {
+	let Some(Relation::Thread(thread)) = relation else {
 		return Ok(());
 	};
 

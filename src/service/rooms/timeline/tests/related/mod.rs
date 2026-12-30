@@ -6,6 +6,7 @@
 
 use std::pin::pin;
 
+use futures::StreamExt;
 use http::StatusCode;
 use ruma::{
 	CanonicalJsonObject, EventId, RoomId, UserId,
@@ -20,7 +21,11 @@ use ruma::{
 	user_id,
 };
 use serde_json::{Value, from_slice, from_value, json, to_vec};
-use tuwunel_core::{Result, config::Figment, utils::future::pending_after};
+use tuwunel_core::{
+	Result,
+	config::Figment,
+	utils::{future::pending_after, stream::TryIgnore},
+};
 use tuwunel_database::Json;
 use tuwunel_matrix::pdu::{PduBuilder, PduCount, PduEvent, PduId, RawPduId};
 
@@ -35,7 +40,7 @@ use super::{
 use crate::{
 	Services,
 	rooms::pdu_metadata::typed_relations::{Derived, Tag, key},
-	test_utils::{Redaction, fixture, invite, redact, send},
+	test_utils::{Redaction, damage_root, fixture, invite, redact, send},
 };
 
 /// A field no recording writes, which a thread's restart drops.
@@ -146,28 +151,28 @@ async fn an_edit_commits_its_typed_relation_with_its_row() -> Result {
 }
 
 #[tokio::test]
-async fn a_reply_commits_its_relation_with_its_row() -> Result {
+async fn a_custom_relation_commits_with_its_row() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else {
 		return Ok(());
 	};
 
 	let services = &fixture.services;
-	let (room, creator) = (room_id!("!reply:localhost"), user_id!("@creator:localhost"));
+	let (room, creator) = (room_id!("!custom:localhost"), user_id!("@creator:localhost"));
 
 	invite(services, room, creator, user_id!("@member:localhost")).await?;
 
 	let state_lock = services.state.mutex.lock(room).await;
 	let target = send(services, room, creator, text("text"), &state_lock).await?;
 	let target_id = services.timeline.get_pdu_id(&target).await?;
-	let reply = json!({
+	let custom = json!({
 		"msgtype": "m.text",
-		"body": "reply",
-		"m.relates_to": { "m.in_reply_to": { "event_id": target } },
+		"body": "custom",
+		"m.relates_to": { "rel_type": "org.example.custom", "event_id": target },
 	});
 
-	let (pdu, json) = build(services, room, creator, reply, &state_lock).await?;
-	let rows = move |services: &Services, reply_id| {
-		readable(services, "tofrom_relation", &relation(target_id, reply_id))
+	let (pdu, json) = build(services, room, creator, custom, &state_lock).await?;
+	let rows = move |services: &Services, child_id| {
+		readable(services, "tofrom_relation", &relation(target_id, child_id))
 	};
 
 	let rows_at_mapping = rows_at_write(services, &pdu.event_id, rows);
@@ -184,6 +189,62 @@ async fn a_reply_commits_its_relation_with_its_row() -> Result {
 
 	assert_eq!(rows_at_mapping.readable.get(), Some(&true), "the relation rode the write");
 	assert_eq!(mapping_at_relation.readable.get(), Some(&true), "and did not come first");
+
+	Ok(())
+}
+
+/// Only an `m.relates_to` with both a `rel_type` and an `event_id` relates its
+/// event to another.
+///
+/// A plain reply writes no row, and a custom relation that also carries a reply
+/// fallback writes one, under its parent and not under the event it answers.
+#[tokio::test]
+async fn a_relation_without_both_required_properties_records_no_row() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (room, creator) = (room_id!("!required:localhost"), user_id!("@creator:localhost"));
+
+	invite(services, room, creator, user_id!("@member:localhost")).await?;
+
+	let state_lock = services.state.mutex.lock(room).await;
+	let parent = send(services, room, creator, text("parent"), &state_lock).await?;
+	let answered = send(services, room, creator, text("answered"), &state_lock).await?;
+	let parent_id = services.timeline.get_pdu_id(&parent).await?;
+	let answered_id = services.timeline.get_pdu_id(&answered).await?;
+	let in_reply_to = json!({ "event_id": answered });
+	let with_fallback = json!({
+		"event_id": parent,
+		"rel_type": "org.example.custom",
+		"m.in_reply_to": in_reply_to,
+	});
+
+	for (relates_to, related) in [
+		(json!({ "m.in_reply_to": in_reply_to }), false),
+		(json!({ "event_id": parent }), false),
+		(json!({ "event_id": parent, "rel_type": null }), false),
+		(json!({ "event_id": parent, "rel_type": 1 }), false),
+		(json!([parent, "org.example.custom"]), false),
+		(json!(["org.example.custom", parent]), false),
+		(json!({ "rel_type": "org.example.custom", "m.in_reply_to": in_reply_to }), false),
+		(json!({ "event_id": parent, "rel_type": "org.example.custom" }), true),
+		(with_fallback, true),
+	] {
+		let content = json!({
+			"msgtype": "m.text",
+			"body": "child",
+			"m.relates_to": relates_to,
+		});
+
+		let child = send(services, room, creator, content, &state_lock).await?;
+		let child_id = services.timeline.get_pdu_id(&child).await?;
+		let recorded = |to| readable(services, "tofrom_relation", &relation(to, child_id));
+
+		assert_eq!(recorded(parent_id), related, "under the parent: {relates_to}");
+		assert!(!recorded(answered_id), "under the answered event: {relates_to}");
+	}
 
 	Ok(())
 }
@@ -293,12 +354,8 @@ async fn a_thread_reply_to_an_unreadable_root_is_stored_and_returns_its_error() 
 	invite(services, room, creator, user_id!("@member:localhost")).await?;
 
 	let state_lock = services.state.mutex.lock(room).await;
-	let shortroomid = services.short.get_shortroomid(room).await?;
-	let count = PduCount::Normal(u64::MAX >> 1);
-	let root_id: RawPduId = PduId { shortroomid, count }.into();
+	let root_id = damage_root(services, room, root).await?;
 	let root_key = root_id.as_bytes();
-
-	services.db["eventid_pduid"].insert(root.as_bytes(), root_key);
 
 	let (pdu, json) =
 		build(services, room, creator, threaded(root, "reply"), &state_lock).await?;
@@ -325,12 +382,68 @@ async fn a_thread_reply_to_an_unreadable_root_is_stored_and_returns_its_error() 
 	Ok(())
 }
 
-/// A threaded message whose admin-command step fails still joins its thread.
+/// A thread reply to a root this server does not hold is stored outside any
+/// thread.
 ///
-/// The body is no string, so that step's error is returned, while the root is
-/// readable and counts the reply.
+/// The root's mapping is absent, so no position exists to record a relation or
+/// a thread under.
 #[tokio::test]
-async fn a_threaded_message_whose_body_fails_still_joins_its_thread() -> Result {
+async fn a_thread_reply_to_an_unknown_root_is_stored_outside_any_thread() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (room, creator) = (room_id!("!unknown:localhost"), user_id!("@creator:localhost"));
+	let root = event_id!("$unknown:localhost");
+
+	invite(services, room, creator, user_id!("@member:localhost")).await?;
+
+	let state_lock = services.state.mutex.lock(room).await;
+	let (_, reply_id) =
+		reply(services, room, creator, threaded(root, "reply"), &state_lock).await?;
+
+	let rows = async |map: &str| {
+		services.db[map]
+			.raw_keys()
+			.ignore_err()
+			.count()
+			.await
+	};
+
+	assert!(readable(services, "pduid_pdu", reply_id.as_bytes()), "the reply is stored");
+	assert_eq!(rows("tofrom_relation").await, 0, "with no relation");
+	assert_eq!(rows("threadid_userids").await, 0, "nor participants");
+	assert_eq!(rows("threadrootid_latestcount").await, 0, "nor a listing");
+	assert_eq!(rows("threadactivityid_rootid").await, 0, "nor activity");
+
+	Ok(())
+}
+
+async fn reply(
+	services: &Services,
+	room: &RoomId,
+	sender: &UserId,
+	content: Value,
+	state_lock: &RoomMutexGuard,
+) -> Result<(PduEvent, RawPduId)> {
+	let (pdu, json) = build(services, room, sender, content, state_lock).await?;
+
+	append(services, &pdu, json, state_lock).await?;
+
+	let reply_id = services
+		.timeline
+		.get_pdu_id(&pdu.event_id)
+		.await?;
+
+	Ok((pdu, reply_id))
+}
+
+/// A threaded message whose body is no string is stored and joins its thread.
+///
+/// It can hold no admin command, so that step passes it over.
+#[tokio::test]
+async fn a_threaded_message_with_a_numeric_body_joins_its_thread() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else {
 		return Ok(());
 	};
@@ -343,21 +456,11 @@ async fn a_threaded_message_whose_body_fails_still_joins_its_thread() -> Result 
 	let state_lock = services.state.mutex.lock(room).await;
 	let root = send(services, room, creator, text("root"), &state_lock).await?;
 	let root_id = services.timeline.get_pdu_id(&root).await?;
-	let (pdu, json) = build(services, room, creator, threaded(&root, 5), &state_lock).await?;
-
-	let error = append(services, &pdu, json, &state_lock)
-		.await
-		.expect_err("the body is not a string");
-
-	let reply_id = services
-		.timeline
-		.get_pdu_id(&pdu.event_id)
-		.await?;
+	let (pdu, reply_id) = reply(services, room, creator, threaded(&root, 5), &state_lock).await?;
 
 	let relation = relation(root_id, reply_id);
 	let summary = thread_summary(services, &root).await?;
 
-	assert_eq!(kind(&error), (StatusCode::BAD_REQUEST, ErrorKind::BadJson));
 	assert!(
 		readable(services, "tofrom_relation", &relation),
 		"the reply's relation is stored"
@@ -368,36 +471,6 @@ async fn a_threaded_message_whose_body_fails_still_joins_its_thread() -> Result 
 		(Some(1), Some(pdu.event_id.as_str())),
 		"and the root counts it"
 	);
-
-	Ok(())
-}
-
-/// An effect's error is returned in preference to the thread's.
-///
-/// The body is no string and the root is unknown, so both fail.
-#[tokio::test]
-async fn a_failed_effect_returns_its_error_before_the_threads() -> Result {
-	let Some(fixture) = fixture(Figment::new()).await? else {
-		return Ok(());
-	};
-
-	let services = &fixture.services;
-	let (room, creator) = (room_id!("!order:localhost"), user_id!("@creator:localhost"));
-	let root = event_id!("$unknown:localhost");
-
-	invite(services, room, creator, user_id!("@member:localhost")).await?;
-
-	let state_lock = services.state.mutex.lock(room).await;
-	let (pdu, json) = build(services, room, creator, threaded(root, 5), &state_lock).await?;
-
-	let error = append(services, &pdu, json, &state_lock)
-		.await
-		.expect_err("both the body and the root fail");
-
-	let stored = services.timeline.get_pdu_id(&pdu.event_id).await;
-
-	assert_eq!(kind(&error), (StatusCode::BAD_REQUEST, ErrorKind::BadJson));
-	assert!(stored.is_ok(), "the event is stored");
 
 	Ok(())
 }
@@ -618,7 +691,7 @@ async fn a_redaction_relating_to_the_root_spends_none_of_the_latest_reply_search
 	let latest = send(services, room, creator, threaded(&root, "latest"), &state_lock).await?;
 	let content = json!({
 		"redacts": latest,
-		"m.relates_to": { "m.in_reply_to": { "event_id": root } },
+		"m.relates_to": { "rel_type": "m.reference", "event_id": root },
 	});
 
 	let redaction = Redaction {

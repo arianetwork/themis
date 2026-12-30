@@ -1,25 +1,19 @@
 //! Retrieves older room history from federation and inserts validated events.
 //!
-//! Candidate servers are selected from trusted and room-related origins, while
-//! a remote timestamp claim only prompts a request and is never the answer.
+//! A remote timestamp claim only prompts a request and is never the answer.
 //! Backfilled events receive negative stream counts so they sort before normal
 //! history.
 
 use std::{
 	cmp::Reverse,
-	collections::{BTreeSet, HashSet, VecDeque},
+	collections::{BTreeSet, VecDeque},
 	convert::identity,
 	iter::once,
 	num::NonZeroUsize,
 	pin::pin,
 };
 
-use futures::{
-	FutureExt, Stream, StreamExt, TryFutureExt,
-	future::{join, try_join3},
-	stream::unfold,
-};
-use rand::seq::SliceRandom;
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, future::try_join3, stream::unfold};
 use ruma::{
 	CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedServerName,
 	RoomId, ServerName, UInt, api::Direction, events::TimelineEventType,
@@ -27,11 +21,11 @@ use ruma::{
 use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
-	Result, at, debug, debug_warn, implement, is_false,
+	Err, Error, Result, at, debug, debug_warn, implement, is_false,
 	itertools::Itertools,
 	smallvec::SmallVec,
 	utils::{
-		BoolExt, IterStream, ReadyExt, TryReadyExt,
+		BoolExt, IterStream, OptionExt, ReadyExt, TryReadyExt,
 		future::{BoolExt as FutureBoolExt, TryExtExt},
 		result::NotFound,
 	},
@@ -44,13 +38,17 @@ use tuwunel_matrix::{
 	pdu::{PduCount, PduId, PrevEvents, RawPduId},
 };
 
-use super::bias_count;
+use super::{bias_count, redact::Redaction};
 use crate::{
 	federation::Candidates,
 	fetcher::{Op, Opts},
-	rooms::search::stored_indexed_text,
+	rooms::{
+		event_handler::{Requested, parse_requested_pdu},
+		search::stored_indexed_text,
+	},
 };
 
+mod candidates;
 mod policy;
 mod replaced;
 #[cfg(test)]
@@ -214,9 +212,8 @@ pub async fn backfill_if_required(&self, room_id: &RoomId, from: PduCount) -> Re
 		Ok(())
 	};
 
-	// Empty here, rather than deferring to the fetcher, keeps backfill scoped to
-	// the authoritative servers; the fetcher would otherwise fall back to the
-	// room's whole population.
+	// Given no candidates the fetcher picks its own, some of them servers that are
+	// not in the room.
 	if eligible.is_empty() {
 		return no_backfill();
 	}
@@ -285,85 +282,6 @@ pub async fn backfill_if_required(&self, room_id: &RoomId, from: PduCount) -> Re
 	}
 }
 
-#[implement(super::Service)]
-async fn backfill_candidates(&self, room_id: &RoomId) -> Candidates {
-	let canonical_alias = self
-		.services
-		.state_accessor
-		.get_canonical_alias(room_id);
-
-	let power_levels = self
-		.services
-		.state_accessor
-		.get_power_levels(room_id);
-
-	let (canonical_alias, power_levels) = join(canonical_alias, power_levels).await;
-
-	let power_servers = power_levels
-		.iter()
-		.flat_map(|power| {
-			power
-				.rules
-				.privileged_creators
-				.iter()
-				.flat_map(|creators| creators.iter())
-		})
-		.chain(power_levels.iter().flat_map(|power| {
-			power
-				.users
-				.iter()
-				.filter_map(|(user_id, level)| level.gt(&power.users_default).then_some(user_id))
-		}))
-		.filter_map(|user_id| {
-			self.services
-				.globals
-				.user_is_local(user_id)
-				.is_false()
-				.then_some(user_id.server_name())
-		})
-		.collect::<HashSet<_>>();
-
-	let power_servers = {
-		let mut vec: Vec<_> = power_servers
-			.into_iter()
-			.map(ToOwned::to_owned)
-			.collect();
-
-		vec.shuffle(&mut rand::rng());
-		vec.into_iter().stream()
-	};
-
-	let canonical_room_alias_server = once(canonical_alias)
-		.filter_map(Result::ok)
-		.map(|alias| alias.server_name().to_owned())
-		.stream();
-
-	let trusted_servers = self
-		.services
-		.server
-		.config
-		.federation
-		.keys
-		.trusted_servers
-		.iter()
-		.map(ToOwned::to_owned)
-		.stream();
-
-	power_servers
-		.chain(canonical_room_alias_server)
-		.chain(trusted_servers)
-		.ready_filter(|server_name| !self.services.globals.server_is_ours(server_name))
-		.filter_map(async |server_name| {
-			self.services
-				.state_cache
-				.server_in_room(&server_name, room_id)
-				.await
-				.then_some(server_name)
-		})
-		.collect()
-		.await
-}
-
 /// Asks the candidates for the events before `seed` and ingests the batch.
 ///
 /// A fetch no candidate answers is `Unanswered` and an unparsable response is
@@ -417,9 +335,10 @@ async fn backfill_batch(
 /// Ingests a backfill response, stopping at the first deferred event.
 ///
 /// The events are taken in `ingestion_order`, so nothing older is prepended
-/// past a deferred event. The count of prepended events comes back, as the
-/// error when a deferred event stopped ingestion; each event's own ingestion
-/// failure only leaves it out of the count.
+/// past a deferred event, and no more of them than one request asks for.
+/// Returns the number of prepended events, in `Err` when a deferred event
+/// stopped ingestion and in `Ok` otherwise. A transient storage fault defers its event too; any other
+/// failure only leaves the event out of the count.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self, pdus), level = "debug")]
 pub async fn backfill_pdus(
@@ -428,12 +347,34 @@ pub async fn backfill_pdus(
 	origin: &ServerName,
 	pdus: Vec<Box<RawJsonValue>>,
 ) -> Result<usize, usize> {
+	let room_version = self
+		.services
+		.event_handler
+		.incoming_room_version(room_id)
+		.inspect_err(|e| debug_warn!(%room_id, %e, "Cannot take history of an unknown room"))
+		.await;
+
+	let Ok(room_version) = room_version else {
+		return Ok(0);
+	};
+
+	let failed = |e: Error| match e.is_transient_io() {
+		| true => Backfilled::Deferred,
+		| false => Backfilled::Skipped,
+	};
+
 	ingestion_order(pdus)
+		.take(BACKFILL_LIMIT.get())
+		.filter_map(|pdu| {
+			parse_requested_pdu(room_id, &room_version, &pdu)
+				.inspect_err(|e| debug_warn!(%room_id, %e, "Failed to parse backfilled pdu"))
+				.ok()
+		})
 		.stream()
-		.then(|pdu| {
-			self.backfill_pdu(room_id, origin, pdu)
+		.then(|event| {
+			self.backfill_event(room_id, origin, event)
 				.inspect_err(|e| debug_warn!(%room_id, %e, "Failed to add backfilled pdu"))
-				.unwrap_or(Backfilled::Skipped)
+				.unwrap_or_else(failed)
 		})
 		.map(Ok)
 		.ready_try_fold(0_usize, tally)
@@ -761,8 +702,10 @@ fn nearer(dir: Direction, a: MilliSecondsSinceUnixEpoch, b: MilliSecondsSinceUni
 
 /// Fetches one remote event and persists it through the backfill path.
 ///
-/// Fetcher checks are disabled only for retrieval; `backfill_pdu`
-/// performs signature, hash, and authorization validation. An event already
+/// Fetcher checks are disabled only for retrieval; `backfill_event`
+/// performs signature, hash, and authorization validation. An answer holding
+/// another event is refused, since placing the room's create event would end its
+/// history here. An event already
 /// accepted, a soft-failed one, or one the room's policy server does not
 /// recommend completes successfully without insertion, while any other stored
 /// outlier is still validated and promoted.
@@ -777,7 +720,17 @@ pub async fn fetch_remote_event(&self, room_id: &RoomId, event_id: &EventId) -> 
 
 	let pdu: Box<RawJsonValue> = serde_json::from_slice(&outcome.bytes)?;
 
-	self.backfill_pdu(room_id, &outcome.origin, pdu)
+	let event = self
+		.services
+		.event_handler
+		.parse_answer(room_id, &pdu)
+		.await?;
+
+	if event.0 != event_id {
+		return Err!(BadServerResponse("{} was sent for {event_id}", event.0));
+	}
+
+	self.backfill_event(room_id, &outcome.origin, event)
 		.await?;
 
 	Ok(())
@@ -794,8 +747,10 @@ pub async fn fetch_remote_event(&self, room_id: &RoomId, event_id: &EventId) -> 
 /// receives a negative backfill count, moves to accepted storage, updates its
 /// timestamp and ID indexes, and adds searchable message or topic content, in
 /// one write. One whose room was deleted while it was checked is skipped. A
-/// stored redaction of the event applies in that write, and a redaction of an
-/// event outside the timeline is recorded there for that event (MSC1659). A
+/// stored redaction of the event applies in that write and is weighed again
+/// after it (MSC1659). A redaction's own write redacts the event it names, in
+/// the timeline or held outside it, and records the redaction for an event not
+/// yet placed. One whose event was placed while it was checked is deferred. A
 /// membership change is stored naming the membership it replaced.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self, pdu), level = "debug")]
@@ -805,14 +760,38 @@ pub async fn backfill_pdu(
 	origin: &ServerName,
 	pdu: Box<RawJsonValue>,
 ) -> Result<Backfilled> {
-	let (_, event_id, value) = self
+	let event = self
 		.services
 		.event_handler
-		.parse_incoming_pdu(&pdu)
+		.parse_answer(room_id, &pdu)
 		.await?;
 
-	// Lock so we cannot backfill the same pdu twice at the same time; only after
-	// parsing, which can wait on this lock.
+	self.backfill_event(room_id, origin, event).await
+}
+
+/// Backfills an event as [`Self::backfill_pdu`] does, once it is parsed for the
+/// room.
+///
+/// The caller looks up the room's version, which can wait on the room's
+/// federation lock taken here, and compares the event's ID where it asked for
+/// one event.
+#[implement(super::Service)]
+#[tracing::instrument(
+	level = "debug",
+	skip_all,
+	fields(
+		%room_id,
+		%origin,
+		%event_id,
+	),
+)]
+async fn backfill_event(
+	&self,
+	room_id: &RoomId,
+	origin: &ServerName,
+	(event_id, value): Requested,
+) -> Result<Backfilled> {
+	// Lock so we cannot backfill the same pdu twice at the same time.
 	let mutex_lock = self
 		.services
 		.event_handler
@@ -863,16 +842,47 @@ pub async fn backfill_pdu(
 		return Ok(withheld);
 	}
 
-	let Some(event) = self.lock_unplaced(&event_id).await? else {
+	let redacts = self
+		.redaction_target(&pdu)
+		.await?
+		.filter(|target| *target != event_id);
+
+	let target = redacts.as_deref();
+
+	// Applying a redaction rewrites its target's thread root, which takes this lock.
+	let state_lock = self
+		.is_placed(target)
+		.await?
+		.then_async(|| self.services.state.mutex.lock(room_id))
+		.await;
+
+	let Some(event) = self.lock_unplaced(&event_id, target).await? else {
 		return Ok(Backfilled::Skipped);
 	};
 
 	// Ahead of the event's own redaction, which drops what is filled here.
-	let value = self.with_replaced_member(&pdu, value).await?;
+	let value = self.with_replaced_member(&pdu, value).await;
 
 	// MSC1659: newest first, a redaction usually arrives before its target.
 	let (value, arrival) = self.redaction_on_arrival(&pdu, value).await?;
-	let pending = self.unplaced_target(&pdu).await?;
+	let reason = arrival.redacted().unwrap_or(&pdu);
+	let (pending, applies_to) = match self.is_placed(target).await? {
+		| true => (None, redacts),
+		| false => (redacts, None),
+	};
+
+	// The state lock comes before the guards held here, so a later offer takes it.
+	if applies_to.is_some() && state_lock.is_none() {
+		debug!(%event_id, "Its target was placed while backfill checked it");
+		return Ok(Backfilled::Deferred);
+	}
+
+	let held = pending
+		.as_deref()
+		.map_async(|target| self.redacted_held(target, reason))
+		.await
+		.transpose()?
+		.flatten();
 
 	let insert_lock = self.mutex_insert.lock(room_id).await;
 
@@ -886,10 +896,32 @@ pub async fn backfill_pdu(
 		return Ok(Backfilled::Skipped);
 	}
 
+	let redaction = applies_to
+		.map_async(|target| {
+			self.prepare_late_redaction(target, reason, shortroomid)
+				.boxed() // cold arm
+		})
+		.await
+		.transpose()?
+		.flatten();
+
+	// Either may empty a state event the cached space summary was built from.
+	let applies = held.is_some() || redaction.is_some();
+
+	// Locked before the count is taken, as an append does.
+	let counters = self
+		.services
+		.pusher
+		.lock_counter_classes(
+			redaction.iter().flat_map(Redaction::notified),
+			redaction.iter().flat_map(Redaction::highlighted),
+		)
+		.await;
+
 	// A pdu_id is not returned from handle_incoming_pdu() when accepting a new
 	// event on this codepath. The pdu_id is instead created here in ℤ−
-	let count = self.services.globals.next_count();
-	let count: i64 = (*count).try_into()?;
+	let next_count = self.services.globals.next_count();
+	let count = i64::try_from(*next_count)?;
 	let pdu_id: RawPduId = PduId {
 		shortroomid,
 		count: PduCount::Backfilled(validated!(0 - count)),
@@ -899,52 +931,70 @@ pub async fn backfill_pdu(
 	let txn = self.backfill_txn(&pdu_id, &pdu, &value);
 	let txn = self.stage_arrival(txn, &arrival, &pdu);
 	let txn = match &pending {
-		| Some(target) => self.stage_pending(txn, room_id, target, &event_id),
 		| None => txn,
+		| Some(target) => {
+			let txn = held
+				.into_iter()
+				.fold(txn, |txn, held| self.stage_held(txn, target, &held));
+
+			self.stage_pending(txn, room_id, target, &event_id)
+		},
 	};
 
+	let staging = self
+		.services
+		.obligations
+		.staging(Some(next_count));
+
+	let (txn, staging, redacted) = match redaction {
+		| None => (txn, staging, Ok(None)),
+		| Some(redaction) => {
+			let staged =
+				self.stage_prepared_redaction(txn, redaction, &counters, staging, reason);
+
+			staged.boxed().await // cold arm
+		},
+	};
+
+	redacted?;
 	txn.execute();
+
+	if applies {
+		self.services.spaces.cache_evict(room_id);
+	}
+
+	self.release_pending(room_id, &arrival);
+	drop(counters);
 	drop(insert_lock);
 	drop(event);
+
+	// Retires the count, which an adoption record waits for, before the state lock goes.
+	drop(staging);
+	drop(state_lock);
 	drop(mutex_lock);
 
 	debug!("Prepended backfill pdu");
 	Ok(Backfilled::Prepended)
 }
 
-/// The event a backfilled redaction names, when that event has no timeline
-/// position, so the redaction waits for it.
+/// Whether the event a backfilled redaction names, if any, has a timeline
+/// position.
 ///
-/// `None` for any other event, and for a redaction naming itself.
+/// The answer stands only while the caller holds that event's guard.
 #[implement(super::Service)]
 #[tracing::instrument(level = "trace", skip_all)]
-async fn unplaced_target(&self, pdu: &PduEvent) -> Result<Option<OwnedEventId>> {
-	if *pdu.kind() != TimelineEventType::RoomRedaction {
-		return Ok(None);
-	}
+async fn is_placed(&self, redacts: Option<&EventId>) -> Result<bool> {
+	let position = redacts
+		.map_async(|target| self.get_pdu_id(target).map(NotFound::present))
+		.await
+		.transpose()?
+		.flatten();
 
-	let rules = self
-		.services
-		.state
-		.get_room_version_rules(pdu.room_id())
-		.await?;
-
-	let Some(target) = pdu
-		.redacts_id(&rules)
-		.filter(|target| target != pdu.event_id())
-	else {
-		return Ok(None);
-	};
-
-	let placed = self
-		.get_pdu_id(&target)
-		.map(NotFound::present)
-		.await?;
-
-	Ok(placed.is_none().then_some(target))
+	Ok(position.is_some())
 }
 
-/// Builds the write that places a backfilled event and its search rows.
+/// Builds the write that places a backfilled event, its search rows and its
+/// sticky entry.
 ///
 /// A crash cannot leave an accepted backfilled event with only part of its
 /// search index, and backfill stages no record for a run to finish later.
@@ -966,6 +1016,8 @@ pub(super) fn backfill_txn(
 	let key = (pdu.room_id(), u64::from(pdu.origin_server_ts), count_key);
 
 	txn.put_raw(&self.db.roomid_tscount_pducount, key, pdu_id.count());
+
+	self.services.sticky.stage(&mut txn, pdu_id, pdu);
 
 	if let Some(text) = stored_indexed_text(json) {
 		self.services

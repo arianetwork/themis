@@ -20,16 +20,16 @@ These rules keep the scores comparable:
 
 | Part | ✅ `yes` | 🟨 `part` | 🟥 `no` | ⬛ `n/a` | ❔ `?` | total | with ⚙️ | with 🤝 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Client-Server API | 306 | 58 | 18 | 100 | 0 | 482 | 51 | 1 |
-| Server-Server API | 67 | 11 | 10 | 0 | 0 | 88 | 12 | 2 |
+| Client-Server API | 335 | 31 | 16 | 100 | 0 | 482 | 54 | 1 |
+| Server-Server API | 72 | 6 | 10 | 0 | 0 | 88 | 14 | 3 |
 | Application Service API | 20 | 3 | 1 | 3 | 0 | 27 | 2 | 1 |
 | Push Gateway API | 3 | 0 | 0 | 2 | 0 | 5 | 0 | 0 |
 | Identity Service API | 0 | 1 | 14 | 23 | 0 | 38 | 0 | 0 |
-| Room versions | 77 | 28 | 19 | 9 | 0 | 133 | 19 | 11 |
+| Room versions | 87 | 18 | 19 | 9 | 0 | 133 | 30 | 32 |
 | Introduction | 13 | 1 | 0 | 7 | 0 | 21 | 2 | 0 |
 | Appendices | 22 | 1 | 1 | 8 | 0 | 32 | 0 | 0 |
 | Olm and Megolm | 0 | 0 | 0 | 41 | 0 | 41 | 0 | 0 |
-| **All** | 508 | 103 | 63 | 193 | 0 | 867 | 86 | 15 |
+| **All** | 552 | 61 | 61 | 193 | 0 | 867 | 102 | 37 |
 
 ## Pages
 
@@ -37,7 +37,7 @@ These rules keep the scores comparable:
 - [Server-Server API](spec/federation.md): 88 rows
 - [Application Service, Push and Identity APIs](spec/services.md): 70 rows
 - [Room Versions](spec/rooms.md): 133 rows
-- [Gaps](spec/gaps.md): the 166 rows that are not `yes`, from every part
+- [Gaps](spec/gaps.md): the 122 rows that are not `yes`, from every part
 
 ## Common Sections
 
@@ -59,7 +59,7 @@ The parts of the specification that every API builds on.
 | ✅&nbsp;◐ | 100/100 | [Common concepts: Timestamps](https://spec.matrix.org/v1.20/#timestamps) |  |
 | ✅&nbsp;● | 100/100 | [Specification Versions](https://spec.matrix.org/v1.20/#specification-versions) | `/versions` lists `v1.1` to `v1.19`. It does not claim `v1.20` yet. |
 | ✅&nbsp;◐ | 100/100 | [Specification Versions: Endpoint versioning](https://spec.matrix.org/v1.20/#endpoint-versioning) |  |
-| 🟨&nbsp;●&nbsp;⚙️ | 50/50 | [Specification Versions: Deprecation policy](https://spec.matrix.org/v1.20/#deprecation-policy) | `/initialSync`, `/events/{eventId}`, `POST /account/3pid` and query string tokens are missing. Old media access is off by default. ⚙️ `media.allow_legacy`, `media.request_legacy` |
+| 🟨&nbsp;◐&nbsp;⚙️ | 60/60 | [Specification Versions: Deprecation policy](https://spec.matrix.org/v1.20/#deprecation-policy) | Versions back to `r0.0.1` are advertised, but `/initialSync`, `POST /account/3pid`, tokens in the query string and more are gone. ⚙️ `media.allow_legacy`, `media.request_legacy` |
 | ✅&nbsp;◐ | 100/100 | [Specification Versions: Legacy versioning](https://spec.matrix.org/v1.20/#legacy-versioning) |  |
 
 ### Appendices
@@ -80,7 +80,7 @@ The parts of the specification that every API builds on.
 | ✅&nbsp;◐ | 100/100 | [Identifier Grammar: Common Identifier Format](https://spec.matrix.org/v1.20/appendices/#common-identifier-format) |  |
 | ✅&nbsp;◐ | 80/100 | [Identifier Grammar: User Identifiers](https://spec.matrix.org/v1.20/appendices/#user-identifiers) | Enforced at sign-up, but `jwt`, `ldap`, MAS and the admin API can create accounts outside the rules. User search shows malformed IDs. |
 | ✅&nbsp;● | 100/100 | [Identifier Grammar: Room IDs](https://spec.matrix.org/v1.20/appendices/#room-ids) |  |
-| ✅&nbsp;● | 80/100 | [Identifier Grammar: Room Aliases](https://spec.matrix.org/v1.20/appendices/#room-aliases) | Works. `createRoom` refuses an alias with a space, and the admin command that sets an alias does not check its length. |
+| ✅&nbsp;● | 100/100 | [Identifier Grammar: Room Aliases](https://spec.matrix.org/v1.20/appendices/#room-aliases) |  |
 | ✅&nbsp;◐ | 90/90 | [Identifier Grammar: Event IDs](https://spec.matrix.org/v1.20/appendices/#event-ids) | IDs follow the room version. An ID without a domain is not held to 255 bytes when another server or a client sends it. |
 | ✅&nbsp;◐ | 100/100 | [Identifier Grammar: Opaque Identifiers](https://spec.matrix.org/v1.20/appendices/#opaque-identifiers) |  |
 | ✅&nbsp;◐ | 80/90 | [3PID Types](https://spec.matrix.org/v1.20/appendices/#3pid-types) | Works for email addresses, ignoring case except in a few rare letters. Phone numbers are not supported. |

@@ -8,7 +8,7 @@ use futures::{
 	future::{join3, try_join},
 };
 use ruma::{
-	EventId, Int, OwnedUserId,
+	EventId, ID_MAX_BYTES, Int, OwnedUserId,
 	api::error::ErrorKind::InvalidParam,
 	events::{
 		StateEventType, TimelineEventType,
@@ -512,6 +512,20 @@ where
 	// v1-v10, if content has no creator field, reject.
 	if !rules.use_room_create_sender && !room_create_event.has_creator()? {
 		return Err!("missing `creator` field in `m.room.create` event");
+	}
+
+	// Since v12, if `content.additional_creators` is present and is not an array of
+	// valid user IDs, reject.
+	let has_oversized_creator = room_create_event
+		.additional_creators(rules)
+		.map_err(|error| err!(Request(InvalidParam("{error}"))))?
+		.any(|creator| creator.as_bytes().len().gt(&ID_MAX_BYTES));
+
+	// Our build of ruma accepts a user ID of any length.
+	if has_oversized_creator {
+		return Err!(Request(InvalidParam(
+			"`additional_creators` holds a user ID longer than {ID_MAX_BYTES} bytes"
+		)));
 	}
 
 	// Otherwise, allow.

@@ -2,27 +2,28 @@ use std::{collections::BTreeMap, time::Duration};
 
 use futures::FutureExt;
 use ruma::{
-	DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, TransactionId, UserId,
+	DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, ServerName,
+	TransactionId, UInt, UserId,
 	api::{
 		Direction,
 		client::{filter::FilterDefinition, uiaa::AuthType},
 	},
-	events::sticky::StickyDurationMs,
+	events::room::server_acl::RoomServerAclEventContent,
 	thirdparty::Medium,
 };
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, from_str, value::RawValue as RawJsonValue};
 use tokio::time::Instant;
 use tuwunel_core::{
 	Err, Error, Result, err,
 	utils::{string::str_from_bytes, time::millis},
 	warn,
 };
-use tuwunel_matrix::{
-	Event, PduCount, Requester,
-	event::{STICKY_DURATION_MAX, Sticky},
-	pdu::SENDER_DEVICE,
+use tuwunel_matrix::{Event, PduCount, Requester, event::Sticky, pdu::SENDER_DEVICE};
+use tuwunel_service::{
+	Services,
+	appservice::RegistrationInfo,
+	rooms::{pdu_metadata::Section, timeline::PdusIterItem},
 };
-use tuwunel_service::{Services, appservice::RegistrationInfo, rooms::timeline::PdusIterItem};
 
 use crate::{Ruma, message::is_ignored_pdu, router::uiaa_stages};
 
@@ -184,20 +185,15 @@ pub(crate) fn txnid_unsigned(
 	])
 }
 
-/// The MSC4354 sticky object a send asks for, its duration bounded to an
-/// hour.
+/// Returns the MSC4354 sticky object with the requested duration.
 ///
-/// The duration must be strictly positive, so zero is refused. The bound keeps
-/// every client treating the event as sticky.
-pub(crate) fn requested_sticky(duration: Option<StickyDurationMs>) -> Result<Option<Sticky>> {
+/// Zero is refused. The signed event keeps the full duration; the hour an event
+/// may stay sticky bounds its expiry alone.
+pub(crate) fn requested_sticky(duration: Option<UInt>) -> Result<Option<Sticky>> {
 	duration
-		.map(|duration| match u64::from(duration.get()) {
-			| 0 => Err!(Request(InvalidParam(
-				"org.matrix.msc4354.sticky_duration_ms must be a positive integer."
-			))),
-			| duration_ms => Ok(Sticky {
-				duration_ms: duration_ms.min(STICKY_DURATION_MAX),
-			}),
+		.map(|duration| match u64::from(duration) {
+			| 0 => Err!(Request(InvalidParam("sticky_duration_ms must be a positive integer."))),
+			| duration_ms => Ok(Sticky { duration_ms }),
 		})
 		.transpose()
 }
@@ -383,29 +379,78 @@ pub(crate) fn context_tokens(
 pub(crate) fn bundled<'a>(
 	services: &'a Services,
 	requester: Requester<'a>,
+	item: PdusIterItem,
+) -> impl Future<Output = PdusIterItem> + Send + 'a {
+	bundled_in(services, requester, Section::Limited, item)
+}
+
+/// [`bundled`] for an event in one section of a sync, keeping its count.
+///
+/// Edits and references are folded in for a limited section alone, and thread
+/// summaries for any.
+pub(crate) fn bundled_in<'a>(
+	services: &'a Services,
+	requester: Requester<'a>,
+	section: Section,
 	(count, pdu): PdusIterItem,
 ) -> impl Future<Output = PdusIterItem> + Send + 'a {
 	services
 		.pdu_metadata
-		.bundle_aggregations(requester, pdu)
+		.bundle_section(requester, pdu, section)
 		.map(move |pdu| (count, pdu))
+}
+
+/// Refuses a server ACL that would shut this server out of the room.
+///
+/// The other servers would then refuse our events, the one undoing the ACL
+/// included. An ACL that cannot be read is refused too.
+pub(crate) fn validate_server_acl(server_name: &ServerName, content: &RawJsonValue) -> Result {
+	let acl: RoomServerAclEventContent = from_str(content.get()).map_err(|error| {
+		err!(Request(BadJson(debug_warn!(%error, "Room server ACL event is invalid."))))
+	})?;
+
+	if acl.allow_is_empty() {
+		return Err!(Request(BadJson(debug_warn!(
+			"Sending an ACL event with an empty allow key will permanently brick the room as \
+			 this equates to no servers being allowed to participate in this room."
+		))));
+	}
+
+	if acl.deny_contains("*") && acl.allow_contains("*") {
+		return Err!(Request(BadJson(debug_warn!(
+			"Sending an ACL event with a deny and allow key value of \"*\" will permanently \
+			 brick the room as this equates to no servers being allowed to participate in this \
+			 room."
+		))));
+	}
+
+	if !acl.is_allowed(server_name) {
+		return Err!(Request(BadJson(debug_warn!(
+			%server_name,
+			"Sending an ACL event that denies your own server will result in you being unable to \
+			 participate in this room."
+		))));
+	}
+
+	Ok(())
 }
 
 #[cfg(test)]
 mod tests {
 	use http::StatusCode;
-	use ruma::{api::error::ErrorKind, events::sticky::StickyDurationMs};
+	use ruma::{ServerName, UInt, api::error::ErrorKind, serde::Raw, server_name, uint};
+	use serde_json::{Value as JsonValue, json};
 
-	use super::requested_sticky;
+	use super::{requested_sticky, validate_server_acl};
 
 	#[test]
-	fn requested_duration_is_bounded_to_an_hour() {
-		assert_eq!(requested(60_000), Some(60_000));
-		assert_eq!(requested(7_200_000), Some(3_600_000));
+	fn requested_duration_is_kept() {
+		assert_eq!(requested(uint!(60_000)), Some(60_000));
+		assert_eq!(requested(uint!(7_200_000)), Some(7_200_000));
 	}
 
-	fn requested(duration_ms: u32) -> Option<u64> {
-		requested_sticky(Some(StickyDurationMs::new_clamped(duration_ms)))
+	fn requested(duration: UInt) -> Option<u64> {
+		requested_sticky(Some(duration))
 			.expect("a positive duration is accepted")
 			.map(|sticky| sticky.duration_ms)
 	}
@@ -417,10 +462,58 @@ mod tests {
 
 	#[test]
 	fn zero_duration_is_refused() {
-		let zero = StickyDurationMs::new_clamped(0_u32);
-		let error = requested_sticky(Some(zero)).expect_err("a zero duration is refused");
+		let error = requested_sticky(Some(uint!(0))).expect_err("a zero duration is refused");
 
 		assert_eq!(error.kind(), ErrorKind::InvalidParam);
 		assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+	}
+
+	/// An ACL is refused if it cannot be read or shuts this server out.
+	///
+	/// Each ACL is judged with and without a port in our name, which matching
+	/// ignores. An entry that names a port matches no server.
+	#[test]
+	fn an_acl_that_denies_this_server_is_refused() {
+		let refused = [
+			json!({ "allow": ["*"], "deny": ["us.example"] }),
+			json!({ "allow": ["*"], "deny": ["*.example"] }),
+			json!({ "allow": ["*"], "deny": ["US.example"] }),
+			json!({ "allow": ["us.example"], "deny": ["*"] }),
+			json!({ "allow": ["us.example:8448"] }),
+			json!({ "allow": ["them.example"] }),
+			json!({ "allow": ["*"], "deny": ["*"] }),
+			json!({ "allow": [] }),
+			json!({ "allow": 5 }),
+			json!({}),
+		];
+
+		let allowed = [
+			json!({ "allow": ["*"], "deny": ["evil.example"] }),
+			json!({ "allow": ["us.example"] }),
+			json!({ "allow": ["*.example"] }),
+			json!({ "allow": ["US.example"] }),
+		];
+
+		for ours in [server_name!("us.example"), server_name!("us.example:8448")] {
+			for acl in &refused {
+				assert!(!accepted(ours, acl), "{ours} is shut out by {acl}");
+			}
+
+			for acl in &allowed {
+				assert!(accepted(ours, acl), "{ours} is let in by {acl}");
+			}
+		}
+
+		let literal = server_name!("192.0.2.1:8448");
+		let without_literals = json!({ "allow": ["*"], "allow_ip_literals": false });
+
+		assert!(!accepted(literal, &without_literals), "our name is an IP literal");
+		assert!(accepted(literal, &json!({ "allow": ["*"] })), "IP literals are allowed");
+	}
+
+	fn accepted(server_name: &ServerName, acl: &JsonValue) -> bool {
+		let acl = Raw::<JsonValue>::new(acl).expect("serializable ACL");
+
+		validate_server_acl(server_name, acl.json()).is_ok()
 	}
 }

@@ -11,10 +11,7 @@
 use std::{convert::identity, iter::once};
 
 use futures::{Stream, StreamExt};
-use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedRoomId, OwnedServerName,
-	RoomId, RoomVersionId, UserId,
-};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId};
 use tuwunel_core::{
 	debug, debug_warn, implement,
 	smallvec::SmallVec,
@@ -27,9 +24,7 @@ use tuwunel_core::{
 	warn,
 };
 use tuwunel_database::{Interfix, Txn};
-use tuwunel_matrix::{
-	Event, PduEvent, event::STICKY_DURATION_MAX, pdu::into_outgoing_federation,
-};
+use tuwunel_matrix::{Event, PduEvent, event::STICKY_DURATION_MAX};
 
 use super::Service;
 use crate::rooms::short::ShortRoomId;
@@ -90,8 +85,10 @@ impl From<Kind> for u8 {
 /// Reads ahead the candidate row of a sticky event that only the room's current
 /// state refused, so a change to that state weighs it again.
 ///
-/// None for an event no longer sticky, or in a room whose short id cannot be
-/// read, which is logged. The row is staged by `stage_withhold` into the
+/// None for an event no longer sticky, one known to be held redacted, or one in a
+/// room whose short id cannot be read, which is logged. An event whose copy cannot
+/// be read keeps its candidate, since only the row brings it back. The row is
+/// staged by `stage_withhold` into the
 /// event's soft-failed write, under the room's state lock.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip_all)]
@@ -101,6 +98,19 @@ pub(crate) async fn prepare_withhold(
 	pdu: &PduEvent,
 ) -> Option<Candidate> {
 	let until = pdu.sticky_until(now_millis())?;
+
+	// A redacted copy cannot pass the pipeline again.
+	let redacted = self
+		.services
+		.timeline
+		.held_redaction(pdu.event_id())
+		.await
+		.is_ok_and(|held| held.is_some());
+
+	if redacted {
+		return None;
+	}
+
 	let shortroomid = self.shortroomid(room_id).await?;
 
 	Some(Candidate { shortroomid, until })
@@ -153,12 +163,14 @@ pub(crate) async fn forfeit(&self, room_id: &RoomId, pdu: &PduEvent) {
 /// promoted.
 ///
 /// The marker is written blind for any such target, and expires past every
-/// event still sticky when it is written.
+/// event still sticky when it is written. The same write deletes the target's
+/// candidate row unread, since a redacted copy cannot pass the pipeline again.
 #[implement(Service)]
 pub(crate) fn mark_redacted(&self, txn: &mut Txn, shortroomid: ShortRoomId, event_id: &EventId) {
 	let until = now_millis().saturating_add(REDACTED_FOR);
 	let marker: Row<'_> = (shortroomid, event_id, Kind::Redacted.into());
 
+	self.stage_promoted(txn, shortroomid, event_id);
 	txn.put(&self.db.roomid_softfailedsticky, marker, until);
 }
 
@@ -432,14 +444,11 @@ async fn reevaluate(
 ) {
 	let event_handler = &self.services.event_handler;
 	let candidate: Row<'_> = (shortroomid, event_id, Kind::Candidate.into());
-	let pdu = match self
-		.services
-		.timeline
-		.get_outlier_pdu_json(event_id)
+	let pdu = match event_handler
+		.withheld_pdu(event_id, room_version)
 		.await
 	{
-		| Ok(pdu) => with_origin(into_outgoing_federation(pdu, room_version)),
-		| Err(error) if error.is_not_found() => None,
+		| Ok(pdu) => pdu,
 		| Err(error) => {
 			// Kept for the next change, which may read it.
 			warn!(%room_id, %event_id, %error, "Unreadable withheld sticky event");
@@ -479,21 +488,6 @@ async fn reevaluate(
 			debug_warn!(%room_id, %event_id, %error, "Failed to weigh a withheld sticky event");
 		},
 	}
-}
-
-/// Pairs a stored event with its sender's server, which the pipeline takes as
-/// the origin.
-///
-/// A stored event keeps no record of the transaction that brought it, so its
-/// sender's server stands in; an event without a valid sender pairs with none.
-fn with_origin(pdu: CanonicalJsonObject) -> Option<(CanonicalJsonObject, OwnedServerName)> {
-	let origin = pdu
-		.get("sender")
-		.and_then(CanonicalJsonValue::as_str)
-		.and_then(|sender| <&UserId>::try_from(sender).ok())
-		.map(|sender| sender.server_name().to_owned())?;
-
-	Some((pdu, origin))
 }
 
 fn sorted_rooms<Queued>(queued: Queued) -> Rooms

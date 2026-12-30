@@ -3,12 +3,13 @@ use std::{cmp::max, iter::once};
 use axum::extract::State;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use ruma::{
-	CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
+	CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
+	ServerName, UserId,
 	api::client::room::upgrade_room::v3,
 	events::{
 		StateEventType, TimelineEventType,
 		room::{
-			create::{PreviousRoom, RoomCreateEventContent},
+			create::PreviousRoom,
 			member::{MembershipState, RoomMemberEventContent},
 			power_levels::RoomPowerLevelsEventContent,
 			tombstone::RoomTombstoneEventContent,
@@ -18,16 +19,19 @@ use ruma::{
 	room::RoomType,
 	room_version_rules::{RoomIdFormatVersion, RoomVersionRules},
 };
-use serde_json::{Value as JsonValue, json, value::to_raw_value};
+use serde_json::{Value as JsonValue, json, to_value, value::to_raw_value};
 use tuwunel_core::{
 	Err, Result, debug_info, err, error, implement, info, is_less_than,
 	itertools::Itertools,
 	utils::{
 		future::TryExtExt,
-		stream::{IterStream, TryIgnore, WidebandExt},
+		stream::{IterStream, ReadyExt, TryIgnore, WidebandExt},
 	},
 };
-use tuwunel_matrix::{Event, StateKey, pdu::PduBuilder, room_version};
+use tuwunel_matrix::{
+	Event, PduEvent, StateKey, pdu::PduBuilder,
+	room::state::resolution::events::power_levels::integer_levels, room_version,
+};
 use tuwunel_service::{Services, rooms::timeline::RoomMutexGuard};
 
 use crate::Ruma;
@@ -433,6 +437,7 @@ async fn move_state_events(&self) -> Result {
 				.room_state_get(self.old_room_id, event_type, "")
 				.ok()
 		})
+		.ready_filter(is_copyable)
 		.map(Ok)
 		.try_for_each(async |event| {
 			self.services
@@ -452,6 +457,22 @@ async fn move_state_events(&self) -> Result {
 		.await
 }
 
+/// Whether the new room can take this state from the old one.
+///
+/// A name, avatar or topic whose content is not an object shows nothing, so the
+/// new room goes without it. Such content in any other listed type fails the
+/// upgrade, so the room cannot silently lose its encryption or join rules.
+fn is_copyable(event: &PduEvent) -> bool {
+	let is_label = matches!(
+		event.kind(),
+		TimelineEventType::RoomName
+			| TimelineEventType::RoomAvatar
+			| TimelineEventType::RoomTopic
+	);
+
+	!is_label || event.get_content::<CanonicalJsonObject>().is_ok()
+}
+
 // MSC4168: copy m.space.parent for any room, plus m.space.child when the
 // old room is itself a space, into the upgraded room.
 #[implement(RoomUpgradeContext, params = "<'_>")]
@@ -460,15 +481,9 @@ async fn move_space_state(&self) -> Result {
 	let old_room_is_space = self
 		.services
 		.state_accessor
-		.room_state_get_content::<RoomCreateEventContent>(
-			self.old_room_id,
-			&StateEventType::RoomCreate,
-			"",
-		)
-		.await
-		.ok()
-		.and_then(|c| c.room_type)
-		.is_some_and(|t| matches!(t, RoomType::Space));
+		.get_room_type(self.old_room_id)
+		.map(|room_type| room_type.is_ok_and(|room_type| room_type == RoomType::Space))
+		.await;
 
 	let event_types: &[StateEventType] = match old_room_is_space {
 		| true => &[StateEventType::SpaceParent, StateEventType::SpaceChild],
@@ -547,7 +562,12 @@ async fn rebuild_state_event<Pdu: Event>(&self, event: &Pdu) -> Result<PduBuilde
 				.authorization
 				.explicitly_privilege_room_creators;
 
-			let content = match event.get_content_as_value() {
+			let content = event
+				.get_content()
+				.map_err(|e| err!(Request(BadJson("Power levels cannot be copied: {e}"))))?;
+
+			// Only this step reads levels written as strings, which version 10 refuses.
+			let content = match to_value(integer_levels(content))? {
 				| content if new_privileges_creators => self.strip_creators(content),
 				| content if old_privileges_creators =>
 					self.promote_old_creators(content).await?,
@@ -556,16 +576,10 @@ async fn rebuild_state_event<Pdu: Event>(&self, event: &Pdu) -> Result<PduBuilde
 
 			to_raw_value(&content)?
 		},
-		// MSC4168: rewrite `via` to the upgrading server's name on copied
-		// space-graph state events, since the previous room's via list may
-		// no longer cover the upgraded room.
 		| TimelineEventType::SpaceChild | TimelineEventType::SpaceParent => {
-			let mut content = event.get_content_as_value();
-			if let Some(obj) = content.as_object_mut() {
-				obj.insert("via".to_owned(), json!([self.sender_user.server_name().as_str()]));
-			}
+			let content = event.get_content_as_value();
 
-			to_raw_value(&content)?
+			to_raw_value(&with_via(content, self.sender_user.server_name()))?
 		},
 		| _ => to_raw_value(event.content())?,
 	};
@@ -576,6 +590,21 @@ async fn rebuild_state_event<Pdu: Event>(&self, event: &Pdu) -> Result<PduBuilde
 		state_key: event.state_key().map(Into::into),
 		..Default::default()
 	})
+}
+
+/// Names `server` as the one to route through, in a copied link between rooms.
+///
+/// The old room's servers may not be in the new one (MSC4168). An empty or
+/// missing `via` is a link taken away, which a server here would restore.
+fn with_via(mut content: JsonValue, server: &ServerName) -> JsonValue {
+	if let Some(via) = content
+		.get_mut("via")
+		.filter(|via| via.as_array().is_some_and(|via| !via.is_empty()))
+	{
+		*via = json!([server]);
+	}
+
+	content
 }
 
 // MSC4289: creators need no users entry, and only they may tombstone by default.

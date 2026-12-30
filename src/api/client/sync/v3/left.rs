@@ -12,7 +12,7 @@ use ruma::{
 		sync::sync_events::v3::{LeftRoom, RoomAccountData, StateEvents, Timeline},
 	},
 	events::{
-		AnyRawAccountDataEvent, StateEventType,
+		StateEventType,
 		TimelineEventType::*,
 		room::{history_visibility::HistoryVisibility, member::MembershipState},
 	},
@@ -37,28 +37,61 @@ use tuwunel_matrix::{
 	event::{Matches, trim_event_fields},
 	pdu::{PduCount, PduEvent, Requester},
 };
-use tuwunel_service::{Services, rooms::short::ShortStateHash};
+use tuwunel_service::{
+	Services,
+	rooms::{pdu_metadata::Section, short::ShortStateHash},
+};
 
 use super::{
 	super::{
 		TimelineQuery, TimelineWindow, is_departure, load_timeline, own_departure,
 		stand_in_leave, strip_state_unsigned, timeline_prev_batch,
 	},
-	Params, StateAfter, StateChangeParams, missing_room_state,
+	Params, StateAfter, StateChangeParams,
+	account_data::collect_in_room as collect_room_account_data,
+	missing_room_state,
 	state::calculate_state_changes,
 };
-use crate::{ignored_filter, is_empty_account_data_event, with_membership};
+use crate::{ignored_filter, with_membership};
 
 type TimelineEventIds = SmallVec<[OwnedEventId; 1]>;
+
+/// How far a requester's past membership opens a left room's state.
+///
+/// The departure a sync announces is the latest one, which a user banned after
+/// leaving makes without having been in the room again.
+#[derive(Clone, Copy)]
+enum Reach {
+	/// To their own membership alone.
+	///
+	/// They never joined, or forgot the room, or the state at the end of their
+	/// last join cannot be read.
+	OwnMembership,
+
+	/// To the departure this sync announces, which ended their last join.
+	Departure,
+
+	/// To an earlier departure; the announced one came after their last join.
+	Earlier(EarlierEnd),
+}
+
+/// The end of the requester's last join, before the departure announced.
+///
+/// `state` is the snapshot right before it, without the departure applied.
+#[derive(Clone, Copy)]
+struct EarlierEnd {
+	count: u64,
+	state: ShortStateHash,
+}
 
 /// Carries the requester's departure and the snapshots its state is judged by.
 ///
 /// `after` is the snapshot `state_after` is served from and `left` the one the
 /// legacy field falls back to. Both are normally recorded before the departure
 /// event, which the caller applies. A former member's `after` comes from the next
-/// event when the departure has no event or snapshot of its own.
+/// event when the departure has no event or snapshot of its own. Where their last
+/// join ended earlier, both are the snapshot at that end.
 struct Departure {
-	once_joined: bool,
 	event: Option<PduEvent>,
 	after: Option<ShortStateHash>,
 	left: Option<ShortStateHash>,
@@ -71,6 +104,10 @@ struct DepartureParams<'a> {
 	horizon: u64,
 	after_requested: bool,
 	departure: Option<PduEvent>,
+	reach: Reach,
+	first: Option<PduCount>,
+	full_state: bool,
+	empty_timeline: bool,
 }
 
 struct ServedState {
@@ -88,6 +125,7 @@ struct TimelineParams<'a> {
 	filter: &'a FilterDefinition,
 	limit: usize,
 	encrypted: bool,
+	section: Section,
 }
 
 pub(super) fn collect_rooms(
@@ -205,17 +243,29 @@ async fn handle_left_room(
 		}));
 	}
 
-	let horizon = services
+	let readable = |count: Result<Option<PduCount>>| {
+		count
+			.inspect_err(|error| warn!(target: "tuwunel_api_client::sync::v3", %room_id, %sender_user, %error, "Unreadable departure count"))
+			.ok()
+			.flatten()
+			.map(PduCount::into_unsigned)
+	};
+
+	let latest = services
+		.state_accessor
+		.latest_departure_count(sender_user, room_id)
+		.map(readable);
+
+	let ended = services
 		.state_accessor
 		.departure_count(sender_user, room_id)
-		.await
-		.inspect_err(|error| warn!(target: "tuwunel_api_client::sync::v3", %room_id, %sender_user, %error, "Unreadable departure count"))
-		.ok()
-		.flatten()
-		.map(PduCount::into_unsigned)
-		.unwrap_or(left_count);
+		.map(readable);
 
-	load_left_room(params, room_id, horizon, departure).await
+	let (latest, ended) = join(latest, ended).await;
+	let horizon = latest.unwrap_or(left_count);
+	let reach = reach(services, room_id, horizon, ended).await;
+
+	load_left_room(params, room_id, horizon, reach, departure).await
 }
 
 /// Whether the room holds no departure event this sync can send.
@@ -247,6 +297,29 @@ async fn departed_out_of_band(
 			.await
 }
 
+/// Judges how far the end of the requester's last join opens the room's state.
+///
+/// The announced departure is at `horizon`. A departure that ended the join
+/// before it bounds the state instead, which then has to be readable.
+#[tracing::instrument(level = "trace", skip_all)]
+async fn reach(services: &Services, room_id: &RoomId, horizon: u64, ended: Option<u64>) -> Reach {
+	let Some(count) = ended else {
+		return Reach::OwnMembership;
+	};
+
+	if count >= horizon {
+		return Reach::Departure;
+	}
+
+	services
+		.state_accessor
+		.departure_state(room_id, PduCount::Normal(count))
+		.map_ok(|view| Reach::Earlier(EarlierEnd { count, state: view.base() }))
+		.inspect_err(|error| warn!(target: "tuwunel_api_client::sync::v3", %room_id, %count, %error, "Unreadable state at the end of the last join"))
+		.unwrap_or(Reach::OwnMembership)
+		.await
+}
+
 #[tracing::instrument(
 	target = "tuwunel_api_client::sync::v3",
 	name = "load",
@@ -265,6 +338,7 @@ async fn load_left_room(
 	}: Params<'_>,
 	room_id: &RoomId,
 	horizon: u64,
+	reach: Reach,
 	departure: Option<PduEvent>,
 ) -> Result<Option<LeftRoom>> {
 	let sender_user = requester.user_id;
@@ -291,8 +365,11 @@ async fn load_left_room(
 			.await
 			.unwrap_or_default();
 
+	let limited = limited || timeline_limit == 0;
+	let reads_state = !matches!(reach, Reach::OwnMembership);
+	let earlier = extract_variant!(reach, Reach::Earlier);
 	let first = timeline_pdus.first().map(at!(0));
-	let snapshots = window_snapshots(services, room_id, since, horizon, first);
+	let snapshots = window_snapshots(services, room_id, since, horizon, first, earlier);
 
 	let after_requested = state_after.requested();
 	let departure = resolve_departure(services, DepartureParams {
@@ -302,6 +379,10 @@ async fn load_left_room(
 		horizon,
 		after_requested,
 		departure,
+		reach,
+		first,
+		full_state: full_state || initial,
+		empty_timeline: timeline_limit == 0,
 	});
 
 	let ((since_shortstatehash, horizon_shortstatehash), departure) = join(snapshots, departure)
@@ -309,7 +390,6 @@ async fn load_left_room(
 		.await;
 
 	let Departure {
-		once_joined,
 		event: departure,
 		after: after_shortstatehash,
 		left: left_shortstatehash,
@@ -317,7 +397,7 @@ async fn load_left_room(
 
 	// A never-member's legacy state starts no later than their departure; a
 	// timeline reaching past it leaves the departure's own snapshot to serve.
-	let starts_in_time = once_joined
+	let starts_in_time = reads_state
 		|| horizon_shortstatehash.is_none()
 		|| starts_by_departure(services, room_id, first, departure.as_ref()).await;
 
@@ -328,7 +408,7 @@ async fn load_left_room(
 		.or(left_shortstatehash);
 
 	let sees_room_state =
-		may_see_room_state(services, once_joined, recorded_shortstatehash).await;
+		may_see_room_state(services, reads_state, recorded_shortstatehash).await;
 
 	let state_events = served_state(services, sender_user, room_id, ServedState {
 		sees_room_state,
@@ -349,9 +429,9 @@ async fn load_left_room(
 
 	// A departure applies to `state_after`; a never-member's applies to the legacy
 	// field only when the timeline does not send it.
-	let rejected_after = !once_joined && after_requested;
+	let rejected_after = !reads_state && after_requested;
 	let departure = departure.filter(|departure| {
-		once_joined
+		reads_state
 			|| after_requested
 			|| !in_timeline(departure)
 			|| !filter.room.timeline.matches(departure)
@@ -423,16 +503,14 @@ async fn load_left_room(
 		filter,
 		limit: timeline_limit,
 		encrypted,
+		section: Section::reported(limited),
 	})
 	.map(|pdu| trim_event_fields(pdu.into_format(), event_fields))
 	.collect();
 
-	let account_data_events = services
-		.account_data
-		.changes_since(Some(room_id), sender_user, since, None)
-		.ready_filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Room))
-		.ready_filter(move |e| since != 0 || !is_empty_account_data_event(e))
-		.collect();
+	let joined_since = false;
+	let account_data_events =
+		collect_room_account_data(services, sender_user, room_id, filter, joined_since, since);
 
 	let (state_events, account_data_events, timeline_events) =
 		join3(state_events, account_data_events, timeline_events).await;
@@ -444,7 +522,7 @@ async fn load_left_room(
 		state,
 		timeline: Timeline {
 			prev_batch,
-			limited: limited || timeline_limit == 0,
+			limited,
 			events: timeline_events,
 		},
 	}))
@@ -453,16 +531,20 @@ async fn load_left_room(
 /// Reads the snapshots at the client's position and at the timeline's start.
 ///
 /// The first is read only when the client's position precedes the departure,
-/// and the second only when the timeline has a first event.
+/// and the second only when the timeline has a first event. Neither goes past
+/// the end of the requester's last join when that came earlier: a timeline that
+/// starts after it has no snapshot of its own to serve.
 async fn window_snapshots(
 	services: &Services,
 	room_id: &RoomId,
 	since: u64,
 	horizon: u64,
 	first: Option<PduCount>,
+	earlier: Option<EarlierEnd>,
 ) -> (Option<ShortStateHash>, Option<ShortStateHash>) {
+	let bound = earlier.map_or(horizon, |end| end.count);
 	let since_shortstatehash = since
-		.lt(&horizon)
+		.lt(&bound)
 		.then_async(|| {
 			services
 				.timeline
@@ -472,6 +554,7 @@ async fn window_snapshots(
 		.map(Option::flatten);
 
 	let first_shortstatehash = first
+		.filter(|first| earlier.is_none() || *first <= PduCount::Normal(bound))
 		.map_async(|count| {
 			services
 				.timeline
@@ -481,15 +564,24 @@ async fn window_snapshots(
 		})
 		.map(Option::flatten);
 
-	join(since_shortstatehash, first_shortstatehash).await
+	let (since_shortstatehash, first_shortstatehash) =
+		join(since_shortstatehash, first_shortstatehash).await;
+
+	// A client already past that end has the state there, and nothing changes for it.
+	let known = earlier
+		.filter(|end| end.count <= since)
+		.map(|end| end.state);
+
+	(since_shortstatehash.or(known), first_shortstatehash)
 }
 
 /// Resolves the requester's departure and the snapshots tied to it.
 ///
 /// For a former member the departure count selects both snapshots, and
-/// `state_after` starts from the one `/state` serves them. For a user who never
-/// joined, the caller supplies the departure it verified in current state, and
-/// both fields use that event's snapshot regardless of any recorded count.
+/// `state_after` starts from the one `/state` serves them. For a user confined
+/// to their own membership, the caller supplies the departure it verified in
+/// current state, and both fields use that event's snapshot regardless of any
+/// recorded count.
 #[tracing::instrument(level = "trace", skip_all)]
 async fn resolve_departure(
 	services: &Services,
@@ -500,14 +592,13 @@ async fn resolve_departure(
 		horizon,
 		after_requested,
 		departure,
+		reach,
+		first,
+		full_state,
+		empty_timeline,
 	}: DepartureParams<'_>,
 ) -> Departure {
-	let once_joined = services
-		.state_cache
-		.once_joined(sender_user, room_id)
-		.await;
-
-	if !once_joined {
+	if matches!(reach, Reach::OwnMembership) {
 		let recorded = |event_id| {
 			services
 				.state
@@ -525,11 +616,26 @@ async fn resolve_departure(
 			.await;
 
 		return Departure {
-			once_joined,
 			event: departure,
 			after: anchor,
 			left: anchor,
 		};
+	}
+
+	if let Reach::Earlier(EarlierEnd { count, state }) = reach {
+		// A timeline that starts past the end of the join leaves that departure out,
+		// and the snapshot is the one before it.
+		let missed = (full_state || since < count)
+			&& first.is_none_or(|first| first > PduCount::Normal(count));
+
+		let announced = after_requested || empty_timeline;
+		let at = if announced { horizon } else { count };
+		let event =
+			departure_event(services, sender_user, room_id, at, announced || missed).await;
+
+		let anchor = Some(state);
+
+		return Departure { event, after: anchor, left: anchor };
 	}
 
 	// MSC4222 `state_after` describes the state at the leave.
@@ -554,7 +660,7 @@ async fn resolve_departure(
 
 	let (after, left, event) = join3(after, left, event).await;
 
-	Departure { once_joined, event, after, left }
+	Departure { event, after, left }
 }
 
 async fn departure_event(
@@ -749,7 +855,13 @@ fn visible_state(sender_user: &UserId, sees_room_state: bool) -> impl Fn(&PduEve
 fn timeline_events<'a, Pdus>(
 	services: &'a Services,
 	timeline_pdus: Pdus,
-	TimelineParams { requester, filter, limit, encrypted }: TimelineParams<'a>,
+	TimelineParams {
+		requester,
+		filter,
+		limit,
+		encrypted,
+		section,
+	}: TimelineParams<'a>,
 ) -> impl Stream<Item = PduEvent> + Send + 'a
 where
 	Pdus: IntoIterator<Item = (PduCount, PduEvent)>,
@@ -768,7 +880,7 @@ where
 		.wide_then(move |pdu| {
 			services
 				.pdu_metadata
-				.bundle_aggregations(requester, pdu)
+				.bundle_section(requester, pdu, section)
 		})
 }
 

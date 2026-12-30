@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	net::IpAddr,
 	time::{Duration, SystemTime},
 };
@@ -103,6 +104,13 @@ pub const TOKEN_LENGTH: usize = 32;
 /// Refresh and access tokens share one token map, and a bearer lookup refuses
 /// a token by this prefix, so no access token may start with it.
 pub const REFRESH_TOKEN_PREFIX: &str = "refresh_";
+
+/// Prefixes of the refresh tokens Synapse and Matrix Authentication Service
+/// issue.
+///
+/// A client that signed in to either still presents such a token, though an
+/// importer stores it behind `REFRESH_TOKEN_PREFIX`.
+const IMPORTED_REFRESH_TOKEN_PREFIXES: [&str; 3] = ["syr_", "mcr_", "mar_"];
 
 const UNRECOGNIZED: &str = "Refresh token is unrecognized.";
 
@@ -321,19 +329,66 @@ pub async fn revoke_session(&self, token: &str) -> Result {
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 async fn session_owner(&self, token: &str) -> Result<Option<(OwnedUserId, OwnedDeviceId)>> {
-	match self.find_from_token(token).await {
+	let key = self.stored_refresh_token(token).await?;
+
+	match self.find_from_token(&key).await {
 		| Ok((user_id, device_id, _)) => return Ok(Some((user_id, device_id))),
 		| Err(error) if !error.is_missing() => return Err(error),
 		| Err(_) => {},
 	}
 
-	let spent = self.classify_refresh_token(token).await;
+	let spent = self.classify_stored_refresh_token(&key).await;
 	let owner = spent
 		.owner()
 		.filter(|_| spent.exchangeable())
 		.map(|(user_id, device_id)| (user_id.to_owned(), device_id.to_owned()));
 
 	Ok(owner)
+}
+
+/// Resolves a presented refresh token to the key it is stored under.
+///
+/// That is its `refresh_token_key`, but an early version of the importer stored
+/// a token as issued. One found that way, current or spent, is its own key.
+///
+/// # Errors
+///
+/// Returns an error if a lookup fails, which must not read as absence.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn stored_refresh_token<'a>(&self, presented: &'a str) -> Result<Cow<'a, str>> {
+	if !is_imported_refresh_token(presented) {
+		return Ok(presented.into());
+	}
+
+	// In this order, since an exchange moves the token from the first to the second.
+	for map in [&self.db.token_userdeviceid, &self.db.spentrefresh_userdeviceid] {
+		if map.exists(presented).await.present()?.is_some() {
+			return Ok(presented.into());
+		}
+	}
+
+	Ok(refresh_token_key(presented))
+}
+
+fn is_imported_refresh_token(presented: &str) -> bool {
+	IMPORTED_REFRESH_TOKEN_PREFIXES
+		.iter()
+		.any(|prefix| presented.starts_with(prefix))
+}
+
+/// The key a refresh token is stored under, unless an early import kept it as
+/// issued.
+///
+/// An importer stores a token of Synapse or Matrix Authentication Service
+/// behind `REFRESH_TOKEN_PREFIX`, so bearer authentication refuses it, while
+/// its client still presents it as issued. Any other token is its own key.
+fn refresh_token_key(presented: &str) -> Cow<'_, str> {
+	if !is_imported_refresh_token(presented) {
+		return presented.into();
+	}
+
+	format!("{REFRESH_TOKEN_PREFIX}{presented}").into()
 }
 
 /// Removes a device for an external provisioner unless it holds an access
@@ -1133,9 +1188,23 @@ pub enum RefreshToken {
 /// whose successor no longer resolves is unknown, as is anything else.
 #[implement(super::Service)]
 pub async fn classify_refresh_token(&self, presented: &str) -> RefreshToken {
+	let Ok(key) = self.stored_refresh_token(presented).await else {
+		return RefreshToken::Unknown;
+	};
+
+	self.classify_stored_refresh_token(&key).await
+}
+
+/// Classifies a refresh token by the key it is stored under.
+///
+/// The caller resolves that key first, so a failed lookup there is its own to
+/// report.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn classify_stored_refresh_token(&self, key: &str) -> RefreshToken {
 	// The current refresh token resolves and matches the device's active
 	// pointer (an access token resolves but will not match).
-	if let Ok((user_id, device_id, expires_at)) = self.find_from_token(presented).await {
+	if let Ok((user_id, device_id, expires_at)) = self.find_from_token(key).await {
 		let current: Option<String> = self
 			.db
 			.userdeviceid_refresh
@@ -1144,7 +1213,7 @@ pub async fn classify_refresh_token(&self, presented: &str) -> RefreshToken {
 			.deserialized()
 			.ok();
 
-		if current.as_deref() == Some(presented) {
+		if current.as_deref() == Some(key) {
 			return RefreshToken::Current { user_id, device_id, expires_at };
 		}
 	}
@@ -1154,7 +1223,7 @@ pub async fn classify_refresh_token(&self, presented: &str) -> RefreshToken {
 	let Ok((user_id, device_id, successor, spent_at)) = self
 		.db
 		.spentrefresh_userdeviceid
-		.get(presented)
+		.get(key)
 		.await
 		.deserialized::<(OwnedUserId, OwnedDeviceId, String, u64)>()
 	else {

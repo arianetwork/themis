@@ -19,7 +19,7 @@ use ruma::{
 	room_version_rules::RedactionRules,
 };
 use tuwunel_core::{
-	Result, err, implement,
+	Error, Result, at, err, error, implement,
 	utils::{
 		BoolExt, OptionExt,
 		result::{LogErr, NotFound},
@@ -32,8 +32,7 @@ use tuwunel_matrix::{
 	pdu::{PRIVATE_UNSIGNED, PduCount, PduEvent, RawPduId},
 };
 
-pub(super) use self::pending::Arrival;
-use self::pending::Held;
+pub(super) use self::pending::{Arrival, Held};
 use super::{Position, Rewrite};
 use crate::{
 	integrity::leading_json,
@@ -43,6 +42,7 @@ use crate::{
 		search::stored_indexed_text,
 		short::ShortRoomId,
 		state::Joins,
+		state_accessor::RedactionBy,
 		threads::{RedactedRoot, ReplyRoot, roots_once_redacted, thread_bundle_mut, thread_root},
 		timeline::RoomMutexGuard,
 	},
@@ -61,8 +61,8 @@ pub(super) struct Redaction {
 	/// pending row.
 	accepted: Option<Accepted>,
 
-	/// The redacted form of a state event held outside the timeline, which
-	/// replaces the held copy.
+	/// The redacted form of a target held outside the timeline, which replaces
+	/// the held copy.
 	held: Option<Held>,
 }
 
@@ -205,6 +205,74 @@ pub(super) async fn prepare_redaction(
 		.await
 }
 
+/// Reads what a backfilled redaction does to `target`, an event already in the
+/// timeline, before the redaction takes its count.
+///
+/// Returns `None` when its sender may not redact the event, by the federation
+/// rule and the room's current state, or when the event is redacted already:
+/// the redaction it records stands. A row that is missing or does not decode is
+/// passed over, as no retry would mend it. A transient storage fault reading it
+/// or the room's power levels is an error, so the redaction is offered again.
+/// The caller holds the room's state lock, the event's guard and the insert
+/// lock.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip(self, reason))]
+pub(super) async fn prepare_late_redaction(
+	&self,
+	target: OwnedEventId,
+	reason: &PduEvent,
+	shortroomid: ShortRoomId,
+) -> Result<Option<Redaction>> {
+	let room_id = reason.room_id();
+	let event = self.get_non_outlier_pdu(&target).await;
+
+	#[cfg(test)]
+	let event = self.redaction_target.read_io(event);
+
+	let event = match event {
+		| Err(error) if error.is_transient_io() => return Err(error),
+		| event => event.ok(),
+	};
+
+	let Some(event) = event.filter(|event| !event.is_redacted()) else {
+		return Ok(None);
+	};
+
+	let power_levels = self
+		.services
+		.state_accessor
+		.read_power_levels(room_id)
+		.await;
+
+	#[cfg(test)]
+	let power_levels =
+		power_levels.map(|(levels, read)| (levels, self.power_levels.read_io(read)));
+
+	// A transient read fault must not let default levels decide a redaction.
+	let power_levels = match power_levels {
+		| Ok((_, Err(error))) | Err(error) if error.is_transient_io() => return Err(error),
+		| power_levels => power_levels.map(at!(0)),
+	};
+
+	let asked = RedactionBy {
+		target: Some(&event),
+		sender: reason.sender(),
+		room_id,
+		federation: true,
+	};
+
+	let may_redact = self
+		.services
+		.state_accessor
+		.may_redact_under(Some(power_levels), asked)
+		.await?;
+
+	may_redact
+		.then_async(|| self.prepare_target(target, reason, shortroomid, TargetContext::default()))
+		.map(Option::transpose)
+		.await
+}
+
 /// Applies a redaction without appending the redaction event, in a write of
 /// its own.
 ///
@@ -250,7 +318,7 @@ pub(crate) async fn redact_pdu<E: Event + Send + Sync>(
 /// Reads the redaction `reason` of `target` before the redaction's write.
 ///
 /// A target with no accepted PDU ID gets the withheld sticky redaction marker
-/// and a pending row, and a state event held there is redacted where it is. A
+/// and a pending row, and a copy held there is redacted where it is. A
 /// failed read of the ID, of the target's row or room version, or of whether
 /// its original is retained fails the redaction before anything is staged. For
 /// an accepted target this reads the refund of its unread counts, its thread
@@ -291,14 +359,17 @@ async fn prepare_target(
 		});
 	};
 
-	let pdu = self
-		.get_pdu_json_from_id(&pdu_id)
-		.await
-		.map_err(|e| {
-			err!(Database(error!(?pdu_id, ?target, ?e, "PDU ID points to invalid PDU.")))
-		})?;
+	let pdu = self.get_pdu_json_from_id(&pdu_id).await;
 
-	let retains = self.services.retention.retains(&target).await?;
+	#[cfg(test)]
+	let pdu = self.target_row.read_io(pdu);
+
+	let pdu = pdu.map_err(|e| unreadable(&pdu_id, &target, e))?;
+
+	// A row that records a redaction is no original.
+	let retains =
+		recorded_redaction(&pdu).is_none() && self.services.retention.retains(&target).await?;
+
 	let room_id: &RoomId = pdu.get("room_id").try_into()?;
 	let room_version_id = self
 		.services
@@ -342,6 +413,20 @@ async fn prepare_target(
 		accepted: Some(accepted),
 		held: None,
 	})
+}
+
+/// Logs the failure to read a redaction's accepted target and returns its error.
+///
+/// A transient storage fault stays one, so that backfill offers the redaction
+/// again.
+fn unreadable(pdu_id: &RawPduId, target: &EventId, e: Error) -> Error {
+	if e.is_transient_io() {
+		error!(?pdu_id, ?target, %e, "Redaction target could not be read.");
+
+		return e;
+	}
+
+	err!(Database(error!(?pdu_id, ?target, ?e, "PDU ID points to invalid PDU.")))
 }
 
 /// Returns the notification counter pairs the redaction's refund locks.
@@ -403,14 +488,14 @@ pub(super) async fn stage_redaction<E: Event + Send + Sync>(
 		root,
 	} = accepted;
 
-	let pdu = match self.pdu_json_in(&txn, &pdu_id).await {
-		| Ok(pdu) => pdu,
-		| Err(e) => {
-			let error =
-				err!(Database(error!(?pdu_id, ?target, ?e, "PDU ID points to invalid PDU.")));
+	let pdu = self.pdu_json_in(&txn, &pdu_id).await;
 
-			return (txn, Err(error));
-		},
+	#[cfg(test)]
+	let pdu = self.staged_target_row.read_io(pdu);
+
+	let pdu = match pdu {
+		| Ok(pdu) => pdu,
+		| Err(e) => return (txn, Err(unreadable(&pdu_id, &target, e))),
 	};
 
 	// Read before redaction strips `m.relates_to` and the indexed words.
@@ -450,8 +535,8 @@ pub(super) async fn stage_redaction<E: Event + Send + Sync>(
 }
 
 /// Stages the withheld sticky redaction marker of a target outside the
-/// timeline, the redaction's pending row, and the redacted form of a state event
-/// held there.
+/// timeline, the redaction's pending row, and the redacted form of a copy held
+/// there.
 ///
 /// The marker refuses the target's promotion should it arrive later as a
 /// withheld sticky event. Should the target be placed, its write weighs the
@@ -470,9 +555,9 @@ fn stage_unknown<E: Event>(
 		.sticky
 		.mark_redacted(&mut txn, shortroomid, target);
 
-	if let Some(held) = held {
-		self.stage_held(&mut txn, target, &held);
-	}
+	let txn = held
+		.into_iter()
+		.fold(txn, |txn, held| self.stage_held(txn, target, &held));
 
 	self.stage_pending(txn, reason.room_id(), target, reason.event_id())
 }
@@ -725,28 +810,31 @@ async fn precedes_checked(
 	Ok(precedes)
 }
 
-fn event_type(pdu: &CanonicalJsonObject) -> Option<TimelineEventType> {
+fn event_type(pdu: &CanonicalJsonObject) -> Option<&str> {
 	pdu.get("type")
 		.and_then(CanonicalJsonValue::as_str)
-		.map(TimelineEventType::from)
 }
 
-/// Whether a stored event in the room is of a type a redaction can apply to.
+/// Whether a stored event in the room could have been redacted without a
+/// record.
 ///
-/// This server and the implementations it migrates from refuse to redact a
-/// create or server ACL event whatever the sender's power, so no such row was
-/// redacted.
+/// Older versions of this server and the implementations it migrates from
+/// refuse to redact a server ACL whatever the sender's power. This version
+/// records a redaction as it applies it, so no such row lacks its record.
 fn restorable(pdu: &CanonicalJsonObject, room_id: &RoomId) -> bool {
+	redactable(pdu, room_id) && event_type(pdu) != Some("m.room.server_acl")
+}
+
+/// Whether a stored event in the room is of a type a redaction applies to.
+///
+/// A create event is never redacted, whatever the sender's power.
+fn redactable(pdu: &CanonicalJsonObject, room_id: &RoomId) -> bool {
 	let in_room = pdu
 		.get("room_id")
 		.and_then(CanonicalJsonValue::as_str)
 		.is_some_and(|id| id == room_id.as_str());
 
-	let redactable = event_type(pdu).is_none_or(|kind| {
-		!matches!(kind, TimelineEventType::RoomCreate | TimelineEventType::RoomServerAcl)
-	});
-
-	in_room && redactable
+	in_room && event_type(pdu) != Some("m.room.create")
 }
 
 fn recorded_redaction(pdu: &CanonicalJsonObject) -> Option<&CanonicalJsonValue> {

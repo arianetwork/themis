@@ -669,7 +669,7 @@ pub struct Redaction {
 /// Adds optional edit and reference summaries to events served to clients.
 /// Both are off by default; most clients build these themselves, so enable
 /// one only for a client that relies on it. Thread summaries are always
-/// bundled; only the search limit below applies to them.
+/// bundled; only their own search limit applies to them.
 #[expect(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[config_example_generator(
@@ -681,11 +681,17 @@ pub struct Relations {
 	/// Bundles the latest message edit under
 	/// [MSC3925](https://github.com/matrix-org/matrix-spec-proposals/pull/3925).
 	///
-	/// Client read endpoints fold the most recent `m.replace` relation into
-	/// `unsigned.m.relations` as the full replacement event. This is opt-in
-	/// and disabled by default because it adds a typed index seek per served
-	/// event and a server-authoritative summary most clients reconstruct
-	/// locally.
+	/// Client read endpoints fold an event's newest valid edit into
+	/// `unsigned.m.relations` as the full replacement event. An edit the
+	/// requester may not see is passed over for the one before it.
+	///
+	/// This is opt-in and disabled by default because most clients
+	/// reconstruct the summary locally. Each served event costs one typed
+	/// index seek. An event with edits also costs a read of the edit, of the
+	/// requester's ignore list, and of the state the edit is visible in.
+	///
+	/// A sync timeline that is not `limited` folds none in and costs no seek,
+	/// since later edits arrive as events of their own.
 	///
 	/// reloadable: yes
 	/// default: false
@@ -693,21 +699,54 @@ pub struct Relations {
 	#[serde(default)]
 	pub bundle_edits: bool,
 
+	/// Limits index rows read to find the edit bundled on an event.
+	///
+	/// Rows are read from the newest on, each naming one edit, until one is
+	/// valid and visible to the requester; edits that are neither spend the
+	/// limit too, and beyond it no edit is bundled. Zero bundles none.
+	///
+	/// reloadable: yes
+	/// default: 1024
+	#[serde(default = "default_edit_search_limit")]
+	pub edit_search_limit: usize,
+
 	/// Bundles reference relations under
 	/// [MSC2675](https://github.com/matrix-org/matrix-spec-proposals/pull/2675)
 	/// and
 	/// [MSC3267](https://github.com/matrix-org/matrix-spec-proposals/pull/3267).
 	///
-	/// Client read endpoints fold `m.reference` relations into
-	/// `unsigned.m.relations` as `{ chunk: [{ event_id }, ...] }`. This is
-	/// disabled by default and adds read-time work when enabled; clients can
-	/// resolve references for polls, beacons, and verification directly.
+	/// Client read endpoints fold every `m.reference` relation the requester
+	/// may see into `unsigned.m.relations` as
+	/// `{ chunk: [{ event_id }, ...] }`. An event with more of them than
+	/// `reference_search_limit` gets no list at all.
+	///
+	/// This is disabled by default because no common client reads the list;
+	/// they resolve the references of polls, beacons and verification
+	/// themselves. Each served event costs one typed index seek. An event with
+	/// references also costs a read of the requester's ignore list and, for
+	/// each reference, a read of the event and of the state it is visible in.
+	///
+	/// A sync timeline that is not `limited` gets no list and costs no seek,
+	/// since later references arrive as events of their own.
 	///
 	/// reloadable: yes
 	/// default: false
 	/// legacy: bundle_reference_relations
 	#[serde(default)]
 	pub bundle_references: bool,
+
+	/// Limits the references bundled on an event.
+	///
+	/// An event with more index rows than this gets no list rather than a cut
+	/// one; clients page through `/relations` instead. References the requester
+	/// may not see count too, since the rows are counted before any is loaded.
+	/// To bundle every list, set it higher than any event has references. Zero
+	/// bundles none.
+	///
+	/// reloadable: yes
+	/// default: 1024
+	#[serde(default = "default_reference_search_limit")]
+	pub reference_search_limit: usize,
 
 	/// Limits relation rows read to rebuild one thread summary for a
 	/// requester.
@@ -796,7 +835,9 @@ impl Default for Relations {
 	fn default() -> Self {
 		Self {
 			bundle_edits: false,
+			edit_search_limit: default_edit_search_limit(),
 			bundle_references: false,
+			reference_search_limit: default_reference_search_limit(),
 			thread_summary_search_limit: default_thread_summary_search_limit(),
 		}
 	}
@@ -844,6 +885,10 @@ fn default_max_attempts_per_request() -> usize { 3 }
 fn default_request_timeout() -> u64 { 30 }
 
 fn default_thread_latest_reply_search_limit() -> usize { 1024 }
+
+fn default_edit_search_limit() -> usize { 1024 }
+
+fn default_reference_search_limit() -> usize { 1024 }
 
 fn default_thread_summary_search_limit() -> usize { 1024 }
 

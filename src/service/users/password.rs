@@ -7,15 +7,16 @@ use tuwunel_core::{
 	smallstr::SmallString,
 	utils::{
 		hash::{
-			can_upgrade_bcrypt_password, is_bcrypt_hash, password as hash_password,
-			verify_bcrypt_password, verify_password,
+			can_upgrade_bcrypt_password, is_bcrypt_hash, is_keyed_argon2_hash,
+			password as hash_password, verify_bcrypt_password, verify_keyed_password,
+			verify_password,
 		},
 		result::NotFound,
 	},
 	warn,
 };
 
-use super::{PASSWORD_SENTINEL, is_password_hash};
+use super::{PASSWORD_SENTINEL, is_password_hash, refuse_sentinel};
 use crate::login_ratelimit::Reservation;
 
 type Secret = SmallString<[u8; 32]>;
@@ -115,6 +116,31 @@ pub async fn password_login_reserved(
 	Ok((user_id, hash))
 }
 
+/// Refuses a password that a person may not choose.
+///
+/// Such a password has fewer characters than `password_min_length`, or is the
+/// reserved sentinel. A route asks before it spends a registration token or an
+/// emailed proof. What an administrator or a bridge sets is not checked.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+pub fn check_chosen_password(&self, password: &str) -> Result {
+	refuse_sentinel(Some(password))?;
+
+	let min = self
+		.services
+		.config
+		.authentication
+		.password_min_length;
+
+	if password.chars().take(min).count().lt(&min) {
+		return Err!(Request(WeakPassword(
+			"The password must be at least {min} characters long."
+		)));
+	}
+
+	Ok(())
+}
+
 /// Lowercases a user ID's localpart, keeping its server name.
 ///
 /// Builds the ID whole, since a historical localpart may itself start with `@`
@@ -138,12 +164,13 @@ pub fn lowercase_localpart(user_id: &UserId) -> Result<Cow<'_, UserId>, IdParseE
 
 /// Verifies a plaintext password against the account's stored hash.
 ///
-/// A bcrypt hash, imported from Synapse, is replaced with an Argon2id hash once
-/// it verifies. It stays if the password is not ASCII or reaches 72 bytes with
-/// the pepper, since others would then match it too, or if the password is the
-/// reserved sentinel, whose hash would read as the sentinel itself. Returns the
-/// hash the password verified against, or the Argon2id hash written in its
-/// place; a browser session binds to it.
+/// An imported hash, either bcrypt or Argon2 keyed with a secret, is replaced
+/// with an unkeyed Argon2id hash once it verifies. It stays if the password is
+/// the reserved sentinel, whose hash would read as the sentinel itself. A
+/// bcrypt hash also stays if the password is not ASCII or reaches 72 bytes with
+/// the pepper, since others would then match it too. Returns the hash the
+/// password verified against, or the Argon2id hash written in its place; a
+/// browser session binds to it.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip_all, fields(%user_id))]
 pub(crate) async fn verify_and_upgrade_password(
@@ -152,6 +179,24 @@ pub(crate) async fn verify_and_upgrade_password(
 	password: &str,
 	hash: String,
 ) -> Result<String> {
+	if is_keyed_argon2_hash(&hash) {
+		let secret = self
+			.services
+			.config
+			.authentication
+			.imported_argon2_secret
+			.as_deref()
+			.unwrap_or_default();
+
+		verify_keyed_password(password, &hash, secret.as_bytes())?;
+
+		let hash = self
+			.upgrade_imported_hash(user_id, password, hash)
+			.await;
+
+		return Ok(hash);
+	}
+
 	if !is_bcrypt_hash(&hash) {
 		return verify_password(password, &hash).map(|()| hash);
 	}
@@ -211,7 +256,7 @@ async fn upgrade_imported_hash(
 	password: &str,
 	verified_hash: String,
 ) -> String {
-	// Kept as bcrypt, since an Argon2id hash of the sentinel is repaired into it.
+	// Kept as imported, since an Argon2id hash of the sentinel is repaired into it.
 	if password == PASSWORD_SENTINEL {
 		return verified_hash;
 	}

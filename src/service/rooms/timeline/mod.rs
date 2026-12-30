@@ -120,6 +120,30 @@ pub struct Service {
 	#[cfg(test)]
 	pub(crate) redaction_target: Fault,
 
+	/// Interrupts a backfilled redaction's read of the room's power levels.
+	#[cfg(test)]
+	pub(crate) power_levels: Fault,
+
+	/// Interrupts a redaction's read of its target's row before its write.
+	#[cfg(test)]
+	pub(crate) target_row: Fault,
+
+	/// Interrupts a redaction's read of its target's row through its write.
+	#[cfg(test)]
+	pub(crate) staged_target_row: Fault,
+
+	/// Interrupts the scan of the redactions pending for an event.
+	#[cfg(test)]
+	pub(crate) pending_rows: Fault,
+
+	/// Interrupts the read of the copy of an event held outside the timeline.
+	#[cfg(test)]
+	pub(crate) held_copy: Fault,
+
+	/// Interrupts an arriving event's read of a redaction pending for it.
+	#[cfg(test)]
+	pub(crate) pending_reason: Fault,
+
 	/// Fails the decisive read of whether an event is already accepted.
 	#[cfg(test)]
 	pub(crate) event_mapping: Fault,
@@ -168,15 +192,10 @@ pub(crate) struct ExtractRelatesTo {
 	pub(crate) relates_to: Relation,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct ExtractEventId {
-	event_id: OwnedEventId,
-}
-
 /// A message's `body`.
 ///
-/// A missing or null `body` is none: such a message can hold no command, so
-/// it is passed over rather than refused as malformed.
+/// A missing or null `body` is none. The event is already stored when this is
+/// read, so a message without a text body is passed over, never refused.
 #[derive(Deserialize)]
 struct MessageBody<'a> {
 	#[serde(borrow)]
@@ -236,6 +255,18 @@ impl crate::Service for Service {
 			mutex_event: EventMutexMap::new(),
 			#[cfg(test)]
 			redaction_target: Fault::default(),
+			#[cfg(test)]
+			power_levels: Fault::default(),
+			#[cfg(test)]
+			target_row: Fault::default(),
+			#[cfg(test)]
+			staged_target_row: Fault::default(),
+			#[cfg(test)]
+			pending_reason: Fault::default(),
+			#[cfg(test)]
+			pending_rows: Fault::default(),
+			#[cfg(test)]
+			held_copy: Fault::default(),
 			#[cfg(test)]
 			event_mapping: Fault::default(),
 			#[cfg(test)]
@@ -460,7 +491,10 @@ pub(super) fn stage_json(
 ///
 /// An accepted event keeps its copy, and so does any stored event whose new
 /// copy had to be redacted. A copy whose content matches its hash replaces an
-/// outlier, such as one stored from knock state without a hash check.
+/// outlier, such as one stored from knock state without a hash check. A
+/// pending redaction applies to the stored copy. If that check fails, the join
+/// goes on, and the incoming copy is stored only when the held copy is known to
+/// be whole or absent.
 #[implement(Service)]
 #[tracing::instrument(skip(self, pdu), level = "debug")]
 pub async fn add_verified_outlier(
@@ -477,8 +511,20 @@ pub async fn add_verified_outlier(
 		| Verified::Signatures => self.pdu_exists(event_id).await,
 	};
 
-	if !kept {
-		self.add_pdu_outlier(event_id, pdu);
+	if kept {
+		return;
+	}
+
+	if let Err(error) = self.store_held(event_id, pdu).await {
+		warn!(%event_id, %error, "Pending redaction not applied to a held event");
+
+		if self
+			.held_redaction(event_id)
+			.await
+			.is_ok_and(|held| held.is_none())
+		{
+			self.add_pdu_outlier(event_id, pdu);
+		}
 	}
 }
 
@@ -487,7 +533,8 @@ pub async fn add_verified_outlier(
 ///
 /// The lookup and the write run under the event's evaluation guard, released
 /// on return, so a copy another path accepted first gains no outlier row after
-/// its promotion deleted the last one. A failed lookup writes nothing.
+/// its promotion deleted the last one. A redaction pending for the event is
+/// applied to the stored copy. A failed lookup writes nothing.
 #[implement(Service)]
 pub async fn add_outlier_unless_accepted(
 	&self,
@@ -497,7 +544,7 @@ pub async fn add_outlier_unless_accepted(
 	let (_event, placed) = self.lock_event(event_id).await?;
 
 	if placed.is_none() {
-		self.add_pdu_outlier(event_id, pdu);
+		self.store_held(event_id, pdu).await?;
 		trace!("Added pdu as outlier.");
 	}
 

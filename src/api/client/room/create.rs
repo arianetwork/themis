@@ -14,8 +14,7 @@ use ruma::{
 		},
 	},
 	events::{
-		StateEventType, TimelineEventType,
-		ignored_user_list::IgnoredUserListEventContent,
+		AnyInitialStateEvent, StateEventType, TimelineEventType,
 		room::{
 			canonical_alias::RoomCanonicalAliasEventContent,
 			create::{PreviousRoom, RoomCreateEventContent},
@@ -35,18 +34,17 @@ use ruma::{
 };
 use serde::Deserialize;
 use serde_json::{
-	Value as JsonValue, json,
+	Value as JsonValue, from_value, json,
 	value::{RawValue as RawJsonValue, to_raw_value},
 };
 use tuwunel_core::{
 	Err, Error, Result, debug_info, debug_warn, err, info,
-	utils::{
-		BoolExt, IterStream, ReadyExt, json::serialized_len, option::OptionExt, result::FlatOk,
-	},
+	utils::{BoolExt, IterStream, json::serialized_len, option::OptionExt, result::FlatOk},
 	warn,
 };
 use tuwunel_matrix::{
 	StateKey,
+	event::{MESSAGE_TYPE, check_message_content},
 	pdu::{Content, PduBuilder},
 	room_version,
 };
@@ -55,10 +53,12 @@ use tuwunel_service::{
 	appservice::RegistrationInfo,
 	profile::check_member_content,
 	rooms::{alias::Reservation, state::RoomMutexGuard},
-	users::is_ignored,
 };
 
-use crate::{Ruma, utils::invite_check};
+use crate::{
+	Ruma,
+	utils::{invite_check, validate_server_acl},
+};
 
 pub(crate) async fn create_room_route(
 	State(services): State<crate::State>,
@@ -69,6 +69,7 @@ pub(crate) async fn create_room_route(
 	let initial_events = parse_initial_state(&body)?;
 
 	check_initial_member_content(&services, &initial_events)?;
+	check_initial_server_acl(&services, &initial_events)?;
 
 	if initial_events.iter().any(is_member_invite) {
 		invite_check(&services, body.sender_user(), None).await?;
@@ -301,8 +302,7 @@ async fn apply_power_levels_pdu(
 	room_id: &RoomId,
 	state_lock: &RoomMutexGuard,
 ) -> Result {
-	let users =
-		build_power_levels_users(services, body, preset, version_rules, sender_user).await;
+	let users = build_power_levels_users(body, preset, version_rules, sender_user);
 
 	let default_override = services
 		.config
@@ -335,8 +335,7 @@ async fn apply_power_levels_pdu(
 		.map(|_| ())
 }
 
-async fn build_power_levels_users(
-	services: &Services,
+fn build_power_levels_users(
 	body: &Ruma<create_room::v3::Request>,
 	preset: &RoomPreset,
 	version_rules: &RoomVersionRules,
@@ -358,11 +357,8 @@ async fn build_power_levels_users(
 		return seed;
 	}
 
-	let ignored = services.users.ignored_users(sender_user).await;
-
 	body.invite
 		.iter()
-		.filter(|invite| invite_allowed(ignored.as_ref(), invite))
 		.fold(seed, |mut users, invite| {
 			users.insert(invite.clone(), int!(100));
 			users
@@ -616,12 +612,9 @@ async fn process_invites(
 	room_id: &RoomId,
 ) {
 	// 8. Events implied by invite (and TODO: invite_3pid)
-	let ignored = services.users.ignored_users(sender_user).await;
-
 	body.invite
 		.iter()
 		.stream()
-		.ready_filter(|user_id| invite_allowed(ignored.as_ref(), user_id))
 		.for_each(async |user_id| {
 			if let Err(e) = services
 				.membership
@@ -633,16 +626,6 @@ async fn process_invites(
 			}
 		})
 		.await;
-}
-
-/// Gate an invitee against the sender's own ignore list.
-///
-/// The invitee's own invite permission is not consulted here: `local_invite`
-/// is the authoritative check and refuses a blocked invite the same way any
-/// other failed invite is handled, while an ignored one proceeds and is
-/// withheld from the invitee afterwards.
-fn invite_allowed(ignored: Option<&IgnoredUserListEventContent>, invitee: &UserId) -> bool {
-	!is_ignored(ignored, invitee)
 }
 
 async fn copy_creator_predecessor_push_rule(
@@ -690,6 +673,9 @@ async fn create_create_event(
 					))))
 				})?;
 
+			// The sender is the creator, so a client's `creator` means nothing here.
+			content.remove("creator");
+
 			if !services.config.rooms.federate_by_default
 				&& (!services.config.federation.enable || !content.contains_key("m.federate"))
 			{
@@ -724,22 +710,22 @@ async fn create_create_event(
 		.authorization
 		.additional_room_creators
 	{
-		let mut additional_creators = body
-			.creation_content
-			.as_ref()
-			.and_then(|c| {
-				c.deserialize_as_unchecked::<CreationContent>()
-					.ok()
-			})
-			.unwrap_or_default()
-			.additional_creators;
+		let listed: Vec<OwnedUserId> = create_content
+			.get("additional_creators")
+			.map(|creators| from_value(creators.clone().into()))
+			.transpose()
+			.map_err(|e| err!(Request(InvalidParam("Invalid additional_creators: {e}"))))?
+			.unwrap_or_default();
 
-		if *preset == RoomPreset::TrustedPrivateChat {
-			additional_creators.extend(body.invite.clone());
-		}
+		let invited = body
+			.invite
+			.iter()
+			.filter(|_| *preset == RoomPreset::TrustedPrivateChat)
+			.cloned();
 
-		let additional_creators = additional_creators
+		let additional_creators = listed
 			.into_iter()
+			.chain(invited)
 			.sorted()
 			.dedup()
 			.collect_vec();
@@ -823,6 +809,8 @@ async fn create_create_event_legacy(
 							err!(Request(BadJson(debug_error!("Invalid creation content: {e}"))))
 						})?,
 				);
+			} else {
+				content.remove("creator");
 			}
 
 			if !services.config.rooms.federate_by_default
@@ -977,10 +965,6 @@ async fn room_alias_check(
 			"Room alias contained `:` which is not allowed. Please note that this expects a \
 			 localpart, not the full room alias.",
 		)));
-	} else if room_alias_name.contains(char::is_whitespace) {
-		return Err!(Request(InvalidParam(
-			"Room alias contained spaces which is not a valid room alias.",
-		)));
 	}
 
 	// check if room alias is forbidden
@@ -1103,16 +1087,29 @@ async fn can_publish_directory_check(
 fn parse_initial_state(body: &Ruma<create_room::v3::Request>) -> Result<Vec<InitialEvent>> {
 	body.initial_state
 		.iter()
-		.map(|state| {
-			state
-				.deserialize_as_unchecked()
-				.map_err(|e| err!(Request(BadJson("Invalid initial state event: {e}"))))
-		})
+		.map(parse_initial_event)
 		.filter_ok(|event: &InitialEvent| {
 			body.name.is_none() || event.event_type != StateEventType::RoomName
 		})
 		.filter_ok(|event| body.topic.is_none() || event.event_type != StateEventType::RoomTopic)
 		.collect::<Result<Vec<_>>>()
+}
+
+fn parse_initial_event(state: &Raw<AnyInitialStateEvent>) -> Result<InitialEvent> {
+	let event: InitialEvent = state
+		.deserialize_as_unchecked()
+		.map_err(|e| err!(Request(BadJson("Invalid initial state event: {e}"))))?;
+
+	event
+		.content
+		.deserialize()
+		.map_err(|e| err!(Request(BadJson("Invalid content in an initial state event: {e}"))))?;
+
+	if event.event_type.to_cow_str() == MESSAGE_TYPE {
+		check_message_content(event.content.json())?;
+	}
+
+	Ok(event)
 }
 
 fn check_initial_member_content(services: &Services, initial_events: &[InitialEvent]) -> Result {
@@ -1142,6 +1139,16 @@ fn check_initial_member_content(services: &Services, initial_events: &[InitialEv
 				.and_then(CanonicalJsonValue::as_str);
 
 			check_member_content(max_bytes, serialized_len(&content)?, displayname, avatar_url)
+		})
+}
+
+fn check_initial_server_acl(services: &Services, initial_events: &[InitialEvent]) -> Result {
+	initial_events
+		.iter()
+		.filter(|event| event.event_type == StateEventType::RoomServerAcl)
+		.filter(|event| !is_empty_content(event))
+		.try_for_each(|event| {
+			validate_server_acl(services.globals.server_name(), event.content.json())
 		})
 }
 

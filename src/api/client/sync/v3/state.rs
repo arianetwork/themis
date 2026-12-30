@@ -7,10 +7,9 @@ use futures::{
 use ruma::{
 	OwnedEventId, OwnedUserId, RoomId, UserId,
 	events::{
-		AnySyncEphemeralRoomEvent, StateEventType, SyncEphemeralRoomEvent,
+		AnySyncEphemeralRoomEvent, StateEventType,
 		TimelineEventType::*,
 		room::member::{MembershipState, RoomMemberEventContent},
-		typing::TypingEventContent,
 	},
 	serde::Raw,
 };
@@ -21,7 +20,7 @@ use tuwunel_core::{
 	result::FlatOk,
 	utils::{
 		BoolExt, IterStream, ReadyExt, TryFutureExtExt,
-		future::OptionStream,
+		future::{OptionFutureExt, OptionStream},
 		option::OptionExt,
 		result::NotFound,
 		stream::{BroadbandExt, TryBroadbandExt, TryReadyExt},
@@ -30,6 +29,7 @@ use tuwunel_core::{
 };
 use tuwunel_matrix::{
 	Event,
+	event::Matches,
 	pdu::{PduCount, PduEvent},
 };
 use tuwunel_service::{
@@ -44,6 +44,7 @@ use tuwunel_service::{
 use super::{
 	super::{TimelineWindow, joined_since, load_sticky_events},
 	Params, StateChangeParams, StateChanges,
+	ephemeral::{gather_receipt_events, shows_receipts},
 	joined::RoomMetadata,
 	left::log_horizon_error,
 	missing_room_state,
@@ -57,13 +58,21 @@ pub(super) struct UserMetadata {
 }
 
 pub(super) async fn gather_room_metadata(
-	Params {
-		services, requester, since, next_batch, ..
+	params @ Params {
+		services,
+		requester,
+		since,
+		next_batch,
+		full_state,
+		..
 	}: Params<'_>,
 	room_id: &RoomId,
 	window: &TimelineWindow,
-	include_state: bool,
+	read_sticky: bool,
 ) -> Result<RoomMetadata> {
+	// MSC4354: a sticky event brings its sender's membership along.
+	let include_state = read_sticky || full_state;
+
 	let since_shortstatehash = include_state.then_async(|| {
 		services
 			.timeline
@@ -89,11 +98,9 @@ pub(super) async fn gather_room_metadata(
 	let encrypted_room =
 		include_state.then_async(|| services.state_accessor.is_encrypted_room(room_id));
 
-	// MSC4354: a sticky event is a timeline event, so an unchanged timeline holds
-	// none past an initial sync; a fresh join is owed every unexpired one.
+	// MSC4354: a fresh join is owed every unexpired sticky event.
 	let now = now_millis();
 	let timeline_changed = window.last_count.into_unsigned().gt(&since);
-	let read_sticky = timeline_changed || since == 0;
 	let load_sticky =
 		|since| load_sticky_events(services, requester, room_id, since, next_batch, now);
 
@@ -110,17 +117,7 @@ pub(super) async fn gather_room_metadata(
 			(joined, sticky_pdus)
 		});
 
-	let receipt_events = services
-		.read_receipt
-		.readreceipts_since(room_id, since, Some(next_batch))
-		.filter_map(async |(read_user, _, edu)| {
-			services
-				.users
-				.user_is_ignored(read_user, requester.user_id)
-				.await
-				.or_some((read_user.to_owned(), edu))
-		})
-		.collect::<Vec<(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)>>();
+	let receipt_events = gather_receipt_events(params, room_id);
 
 	let (
 		(since_shortstatehash, horizon_shortstatehash, current_shortstatehash),
@@ -253,9 +250,15 @@ pub(super) async fn gather_user_metadata(
 		.pusher
 		.thread_last_notification_reads(sender_user, room_id);
 
-	let last_privateread_update = services
-		.read_receipt
-		.last_privateread_update(sender_user, room_id);
+	let ephemeral = &filter.room.ephemeral;
+	let shows_private = shows_receipts(ephemeral, room_id) && ephemeral.matches(sender_user);
+	let last_privateread_update = shows_private
+		.then_async(|| {
+			services
+				.read_receipt
+				.last_privateread_update(sender_user, room_id)
+		})
+		.unwrap_or_default();
 
 	let ((last_privateread_update, last_notification_read, thread_last_reads), witness) = join(
 		join3(last_privateread_update, last_notification_read, thread_last_reads),
@@ -516,19 +519,4 @@ async fn filter_hero<Pdu: Event>(
 			.await;
 
 	is_hero.then(|| user_id.to_owned())
-}
-
-pub(super) async fn typings_event_for_user(
-	services: &Services,
-	room_id: &RoomId,
-	sender_user: &UserId,
-) -> Result<SyncEphemeralRoomEvent<TypingEventContent>> {
-	Ok(SyncEphemeralRoomEvent {
-		content: TypingEventContent {
-			user_ids: services
-				.typing
-				.typing_users_for_user(room_id, sender_user)
-				.await?,
-		},
-	})
 }

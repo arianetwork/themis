@@ -8,19 +8,18 @@ use ruma::{
 		get_state_events, send_state_event,
 	},
 	events::{
-		AnyStateEventContent, StateEventType,
+		AnyStateEvent, AnyStateEventContent, StateEventType,
 		invite_permission_config::InvitePermission,
 		room::{
 			canonical_alias::RoomCanonicalAliasEventContent,
 			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
 			join_rules::{JoinRule, RoomJoinRulesEventContent},
 			member::{MembershipState, RoomMemberEventContent},
-			server_acl::RoomServerAclEventContent,
 		},
 	},
 	serde::Raw,
 };
-use serde_json::{json, value::to_raw_value};
+use serde_json::value::to_raw_value;
 use tuwunel_core::{
 	Err, Result, err,
 	result::NotFound,
@@ -28,6 +27,7 @@ use tuwunel_core::{
 };
 use tuwunel_matrix::{
 	Event,
+	event::{MESSAGE_TYPE, check_message_content},
 	pdu::{Content, PduBuilder, PduEvent},
 };
 use tuwunel_service::{
@@ -36,7 +36,9 @@ use tuwunel_service::{
 };
 
 use crate::{
-	Ruma, RumaInline, RumaResponse, notice::check_notice_rejection, utils::invite_check,
+	Ruma, RumaInline, RumaResponse,
+	notice::check_notice_rejection,
+	utils::{invite_check, validate_server_acl},
 	with_membership,
 };
 
@@ -136,9 +138,7 @@ pub(crate) async fn get_state_events_for_key_route(
 		.user_can_see_state_events(sender_user, &body.room_id)
 		.await
 	{
-		return Err!(Request(NotFound(debug_warn!(
-			"You don't have permission to view the room state."
-		))));
+		return Err!(Request(Forbidden("You don't have permission to view the room state.")));
 	}
 
 	let failed = |e| {
@@ -149,17 +149,14 @@ pub(crate) async fn get_state_events_for_key_route(
 		))))
 	};
 
+	let forbidden =
+		|| err!(Request(Forbidden("You don't have permission to view the room state.")));
+
 	let state = services
 		.state_accessor
 		.user_visible_state(sender_user, &body.room_id, None)
 		.map_err(failed)
-		.map(|result| {
-			result?.ok_or_else(|| {
-				err!(Request(NotFound(debug_warn!(
-					"You don't have permission to view the room state."
-				))))
-			})
-		})
+		.map(|result| result?.ok_or_else(forbidden))
 		.await?;
 
 	let event = services
@@ -169,22 +166,11 @@ pub(crate) async fn get_state_events_for_key_route(
 		.map_ok(|event| event.served_unfolded_to(Some(requester)))
 		.await?;
 
+	let content = || to_raw_value(&event.get_content_as_value());
 	let event_or_content = match body.format {
-		| StateEventFormat::Event => json!({
-			"content": event.content(),
-			"event_id": event.event_id(),
-			"origin_server_ts": event.origin_server_ts(),
-			"room_id": event.room_id(),
-			"sender": event.sender(),
-			"state_key": event.state_key(),
-			"type": event.kind(),
-			"unsigned": event.unsigned(),
-		}),
-
-		| _ => event.get_content_as_value(),
+		| StateEventFormat::Event => Raw::<AnyStateEvent>::into_json(event.into_format()),
+		| _ => content().expect("serializable JSON value"),
 	};
-
-	let event_or_content = to_raw_value(&event_or_content).expect("serializable JSON value");
 
 	Ok(get_state_event_for_key::v3::Response::new(event_or_content))
 }
@@ -215,6 +201,7 @@ async fn send_state_event_for_key_helper(
 	state_key: &str,
 	timestamp: Option<MilliSecondsSinceUnixEpoch>,
 ) -> Result<OwnedEventId> {
+	let content = canonical_content(json)?;
 	let vetted =
 		allowed_to_send_state_event(services, sender, room_id, event_type, state_key, json)
 			.await?;
@@ -230,7 +217,7 @@ async fn send_state_event_for_key_helper(
 	let state_lock = services.state.mutex.lock(room_id).await;
 
 	if *event_type == StateEventType::RoomMember {
-		check_member_content_size(services, sender, room_id, state_key, json).await?;
+		check_member_content_size(services, sender, room_id, state_key, &content).await?;
 	}
 
 	services
@@ -264,17 +251,13 @@ async fn send_state_event_for_key_helper(
 
 	if let Some(current) = current
 		&& current.sender() == sender
+		&& is_duplicate_state(event_type, sender, &content, &current)
+		&& services
+			.state_cache
+			.is_joined(sender, room_id)
+			.await
 	{
-		let content = json.deserialize_as_unchecked::<CanonicalJsonObject>()?;
-
-		if is_duplicate_state(event_type, sender, &content, &current)?
-			&& services
-				.state_cache
-				.is_joined(sender, room_id)
-				.await
-		{
-			return Ok(current.event_id().to_owned());
-		}
+		return Ok(current.event_id().to_owned());
 	}
 
 	let local = Local {
@@ -291,6 +274,16 @@ async fn send_state_event_for_key_helper(
 		.await
 }
 
+/// Reads the content of a client's state event as the canonical JSON it is
+/// signed in.
+///
+/// Read before any rule for the event's type, so a number canonical JSON cannot
+/// hold has the one code everywhere.
+pub(crate) fn canonical_content(json: &Raw<AnyStateEventContent>) -> Result<CanonicalJsonObject> {
+	json.deserialize_as_unchecked()
+		.map_err(|e| err!(Request(BadJson("Invalid state event content: {e}"))))
+}
+
 /// Refuses a client's member event that is over the configured budget, or that
 /// newly stores a display name or avatar URL past its limit.
 ///
@@ -303,14 +296,10 @@ pub(crate) async fn check_member_content_size(
 	sender: &UserId,
 	room_id: &RoomId,
 	state_key: &str,
-	json: &Raw<AnyStateEventContent>,
+	content: &CanonicalJsonObject,
 ) -> Result {
-	let content = json
-		.deserialize_as_unchecked::<CanonicalJsonObject>()
-		.map_err(|e| err!(Request(BadJson("Invalid member event content: {e}"))))?;
-
 	let max_bytes = services.config.profile.member_event_max_bytes;
-	let length = serialized_len(&content)?;
+	let length = serialized_len(content)?;
 
 	// A non-string value is not bounded here; the typed content rejects it.
 	let string_field = |field: &str| {
@@ -338,7 +327,7 @@ pub(crate) async fn check_member_content_size(
 		.await;
 
 	// The owner re-sending its own stored content stores nothing new.
-	if sender.as_str() == state_key && stored.as_ref() == Some(&content) {
+	if sender.as_str() == state_key && stored.as_ref() == Some(content) {
 		return Ok(());
 	}
 
@@ -364,6 +353,8 @@ fn state_dedup_eligible(
 /// Whether an incoming state event is a content-identical resend by its own
 /// author.
 ///
+/// Current content that is not an object is no duplicate of one.
+///
 /// The caller's guard returns before `tuwunel_matrix::room::state::resolution::auth_check` runs, so every
 /// conjunct gating that early return must be a version-invariant fact that can
 /// only suppress a dedup, never permit one. Membership class qualifies; power
@@ -375,14 +366,13 @@ fn is_duplicate_state(
 	sender: &UserId,
 	content: &CanonicalJsonObject,
 	current: &PduEvent,
-) -> Result<bool> {
-	if matches!(event_type, StateEventType::RoomMember) || current.sender() != sender {
-		return Ok(false);
-	}
-
-	let current_content = current.content.deserialize()?;
-
-	Ok(current_content == *content)
+) -> bool {
+	!matches!(event_type, StateEventType::RoomMember)
+		&& current.sender() == sender
+		&& current
+			.content
+			.deserialize()
+			.is_ok_and(|current| current == *content)
 }
 
 /// Applies the server's policy for sending a state event, before the room
@@ -390,8 +380,8 @@ fn is_duplicate_state(
 ///
 /// Refuses what room auth alone would allow but this server forbids: changes
 /// to `m.room.create`, a server ACL that would lock this server out, admin
-/// room exposure, foreign aliases, and membership changes the sender is
-/// barred from. A self-join of a sender already in the room comes back as
+/// room exposure, foreign aliases, a message without its required text, and
+/// membership changes the sender is barred from. A self-join of a sender already in the room comes back as
 /// [`Vetted::WhileJoined`]; the caller confirms membership under the room's
 /// lock.
 pub(crate) async fn allowed_to_send_state_event(
@@ -413,7 +403,8 @@ pub(crate) async fn allowed_to_send_state_event(
 			?room_id,
 			"You cannot update m.room.create after a room has been created."
 		)))),
-		| StateEventType::RoomServerAcl => validate_server_acl(services, room_id, json),
+		| StateEventType::RoomServerAcl =>
+			validate_server_acl(services.globals.server_name(), json.json()),
 		| StateEventType::RoomEncryption => validate_encryption(services),
 		| StateEventType::RoomJoinRules => validate_join_rules(services, room_id, json).await,
 		| StateEventType::RoomHistoryVisibility =>
@@ -422,6 +413,7 @@ pub(crate) async fn allowed_to_send_state_event(
 			validate_canonical_alias(services, room_id, json).await,
 		| StateEventType::RoomMember =>
 			return validate_member(services, sender, room_id, state_key, json, suspended).await,
+		| _ if event_type.to_cow_str() == MESSAGE_TYPE => check_message_content(json.json()),
 		| _ => Ok(()),
 	}
 	.map(|()| Vetted::Settled)
@@ -434,58 +426,6 @@ fn validate_encryption(services: &Services) -> Result {
 		.allow
 		.then_some(())
 		.ok_or_else(|| err!(Request(Forbidden("Encryption is disabled on this homeserver."))))
-}
-
-fn validate_server_acl(
-	services: &Services,
-	room_id: &RoomId,
-	json: &Raw<AnyStateEventContent>,
-) -> Result {
-	let acl_content = json
-		.deserialize_as_unchecked::<RoomServerAclEventContent>()
-		.map_err(|e| {
-			err!(Request(BadJson(debug_warn!("Room server ACL event is invalid: {e}"))))
-		})?;
-
-	if acl_content.allow_is_empty() {
-		return Err!(Request(BadJson(debug_warn!(
-			?room_id,
-			"Sending an ACL event with an empty allow key will permanently brick the room for \
-			 non-tuwunel's as this equates to no servers being allowed to participate in this \
-			 room."
-		))));
-	}
-
-	if acl_content.deny_contains("*") && acl_content.allow_contains("*") {
-		return Err!(Request(BadJson(debug_warn!(
-			?room_id,
-			"Sending an ACL event with a deny and allow key value of \"*\" will permanently \
-			 brick the room for non-tuwunel's as this equates to no servers being allowed to \
-			 participate in this room."
-		))));
-	}
-
-	let server_name = services.globals.server_name();
-	let self_allowed =
-		acl_content.is_allowed(server_name) || acl_content.allow_contains(server_name.as_str());
-
-	if acl_content.deny_contains("*") && !self_allowed {
-		return Err!(Request(BadJson(debug_warn!(
-			?room_id,
-			"Sending an ACL event with a deny key value of \"*\" and without your own server \
-			 name in the allow key will result in you being unable to participate in this room."
-		))));
-	}
-
-	if !acl_content.allow_contains("*") && !self_allowed {
-		return Err!(Request(BadJson(debug_warn!(
-			?room_id,
-			"Sending an ACL event for an allow key without \"*\" and without your own server \
-			 name in the allow key will result in you being unable to participate in this room."
-		))));
-	}
-
-	Ok(())
 }
 
 async fn validate_join_rules(
@@ -670,7 +610,7 @@ async fn validate_member(
 #[cfg(test)]
 mod tests {
 	use ruma::user_id;
-	use serde_json::{Value as JsonValue, from_str, from_value};
+	use serde_json::{Value as JsonValue, from_str, from_value, json};
 
 	use super::*;
 
@@ -704,15 +644,12 @@ mod tests {
 		)
 		.expect("canonical content");
 
-		assert!(
-			is_duplicate_state(
-				&StateEventType::RoomHistoryVisibility,
-				sender,
-				&content,
-				&current,
-			)
-			.expect("comparison")
-		);
+		assert!(is_duplicate_state(
+			&StateEventType::RoomHistoryVisibility,
+			sender,
+			&content,
+			&current,
+		));
 	}
 
 	#[test]
@@ -722,15 +659,12 @@ mod tests {
 		let content =
 			from_str(r#"{ "history_visibility": "world_readable" }"#).expect("canonical content");
 
-		assert!(
-			!is_duplicate_state(
-				&StateEventType::RoomHistoryVisibility,
-				sender,
-				&content,
-				&current,
-			)
-			.expect("comparison")
-		);
+		assert!(!is_duplicate_state(
+			&StateEventType::RoomHistoryVisibility,
+			sender,
+			&content,
+			&current,
+		));
 	}
 
 	#[test]
@@ -741,15 +675,12 @@ mod tests {
 		let content =
 			from_str(r#"{ "history_visibility": "shared" }"#).expect("canonical content");
 
-		assert!(
-			!is_duplicate_state(
-				&StateEventType::RoomHistoryVisibility,
-				user_id!("@bob:example.com"),
-				&content,
-				&current,
-			)
-			.expect("comparison")
-		);
+		assert!(!is_duplicate_state(
+			&StateEventType::RoomHistoryVisibility,
+			user_id!("@bob:example.com"),
+			&content,
+			&current,
+		));
 	}
 
 	#[test]
@@ -758,10 +689,7 @@ mod tests {
 		let current = current_state(sender.as_str(), &json!({ "membership": "join" }));
 		let content = from_str(r#"{ "membership": "join" }"#).expect("canonical content");
 
-		assert!(
-			!is_duplicate_state(&StateEventType::RoomMember, sender, &content, &current)
-				.expect("comparison")
-		);
+		assert!(!is_duplicate_state(&StateEventType::RoomMember, sender, &content, &current));
 	}
 
 	#[test]

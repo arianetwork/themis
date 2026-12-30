@@ -7,18 +7,21 @@ use futures::{
 	stream::empty,
 };
 use ruma::{
-	EventId, OwnedUserId, UserId,
+	EventId, OwnedEventId, OwnedUserId, UserId,
 	api::Direction,
 	events::{
-		ignored_user_list::IgnoredUserListEventContent, reaction::ReactionEventContent,
-		relation::RelationType,
+		ignored_user_list::IgnoredUserListEventContent, relation::RelationType,
+		room::encrypted::Relation,
 	},
 };
+use serde::Deserialize;
+use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
 	Result,
 	arrayvec::ArrayVec,
 	implement, is_equal_to,
 	utils::{
+		json::object_from_str,
 		result::NotFound,
 		stream::{ReadyExt, TryIgnore, TryReadyExt, TryWidebandExt},
 		u64_from_u8,
@@ -29,10 +32,37 @@ use tuwunel_matrix::{
 	Event, Pdu, PduCount, PduId, RawPduId, Requester, event::RelationTypeEqual,
 };
 
-use super::{Service, is_ignored_event};
+use super::{ExtractRelatesTo, Service, is_ignored_event};
 use crate::{integrity::undecodable_as, rooms::short::ShortRoomId};
 
 type StartKey = ArrayVec<u8, 16>;
+
+/// The relation an event declares in its content.
+///
+/// The raw `m.relates_to` stays with it, since some types ask for more than the
+/// properties every relation requires.
+pub(crate) struct Declared<'a> {
+	/// The event's `m.relates_to`, a JSON object.
+	pub(crate) relates_to: &'a str,
+
+	/// The relation's type.
+	pub(crate) rel_type: RelationType,
+
+	/// The event it names in its `event_id`.
+	pub(crate) parent_id: OwnedEventId,
+}
+
+#[derive(Deserialize)]
+struct Content<'a> {
+	#[serde(rename = "m.relates_to", borrow)]
+	relates_to: Option<&'a RawJsonValue>,
+}
+
+#[derive(Deserialize)]
+struct Required {
+	rel_type: RelationType,
+	event_id: OwnedEventId,
+}
 
 /// A `tofrom_relation` row's key: the target's count, then the relating event's.
 ///
@@ -137,57 +167,42 @@ fn relation_key(from: PduCount, to: PduCount) -> Option<RelationKey> {
 		.into()
 }
 
-/// Query relations of an event to determine if matching any of the trailing
-/// arguments. When all criteria are None the mere presence of a relation causes
-/// this function to return true.
+/// Whether `sender` has annotated an event with `key`, in an event of `kind`.
+///
+/// MSC2677: a user annotates an event once with each type and key. An annotation
+/// since redacted no longer counts, and an event this server does not hold has
+/// none.
 #[implement(Service)]
-pub async fn event_has_relation(
+#[tracing::instrument(skip(self), level = "debug")]
+pub async fn has_annotation(
 	&self,
 	event_id: &EventId,
-	user_id: Option<&UserId>,
-	rel_type: Option<&RelationType>,
-	key: Option<&str>,
+	sender: &UserId,
+	kind: &str,
+	key: &str,
 ) -> bool {
-	let Ok(pdu_id) = self.services.timeline.get_pdu_id(event_id).await else {
+	let Ok(target) = self
+		.services
+		.timeline
+		.get_pdu_id(event_id)
+		.map_ok(PduId::from)
+		.await
+	else {
 		return false;
 	};
 
-	self.has_relation(pdu_id.into(), user_id, rel_type, key)
+	self.get_relations(target.shortroomid, target.count, None, Direction::Forward, None)
+		.ready_any(|(_, pdu)| {
+			pdu.sender() == sender && pdu.kind().to_cow_str() == kind && annotates(&pdu, key)
+		})
 		.await
 }
 
-/// Query relations of an event by PduId to determine if matching any of the
-/// trailing arguments. When all criteria are None the mere presence of a
-/// relation causes this function to return true.
-#[implement(Service)]
-pub async fn has_relation(
-	&self,
-	target: PduId,
-	user_id: Option<&UserId>,
-	rel_type: Option<&RelationType>,
-	key: Option<&str>,
-) -> bool {
-	self.get_relations(target.shortroomid, target.count, None, Direction::Forward, None)
-		.ready_filter(|(_, pdu)| user_id.is_none_or(is_equal_to!(pdu.sender())))
-		.ready_filter(|(_, pdu)| {
-			debug_assert!(
-				key.is_none() || rel_type.is_none_or(is_equal_to!(&RelationType::Annotation)),
-				"key argument only applies to Annotation type relations."
-			);
-
-			// When key is supplied we don't need to double-parse the content here and
-			// below.
-			key.is_some() || rel_type.is_none_or(|rel_type| rel_type.relation_type_equal(&pdu))
+fn annotates(pdu: &Pdu, key: &str) -> bool {
+	pdu.get_content()
+		.is_ok_and(|ExtractRelatesTo { relates_to }| {
+			matches!(relates_to, Relation::Annotation(annotation) if annotation.key == key)
 		})
-		.ready_filter(|(_, pdu)| {
-			key.is_none_or(|key| {
-				pdu.get_content()
-					.map(|content: ReactionEventContent| content.relates_to.key == key)
-					.unwrap_or(false)
-			})
-		})
-		.ready_any(|_| true)
-		.await
 }
 
 /// MSC3440 `related_by_*`: whether any event relates to `target` with a
@@ -219,8 +234,9 @@ pub async fn has_incoming_relation(
 ///
 /// MSC2675: a redacted child no longer relates to the target, and a child from
 /// a sender the requester ignores is never sent to them, so both are skipped.
-/// The walk stops at `to` before skipping anything, so an event there bounds
-/// the walk whether or not it is shown.
+/// So is an event declaring no relation, such as a plain reply, for which older
+/// releases stored a row. The walk stops at `to` before skipping anything, so an
+/// event there bounds the walk whether or not it is shown.
 #[implement(Service)]
 pub fn requester_relations<'a>(
 	&'a self,
@@ -236,7 +252,23 @@ pub fn requester_relations<'a>(
 ) -> impl Stream<Item = (PduCount, Pdu)> + Send + 'a {
 	self.get_relations(shortroomid, target, from, dir, Some(requester))
 		.ready_take_while(move |(count, _)| to.is_none_or(|to| count.is_before(to, dir)))
-		.ready_filter(move |(_, pdu)| !pdu.is_redacted() && !is_ignored_event(ignored, pdu))
+		.ready_filter(move |(_, pdu)| {
+			!pdu.is_redacted() && declared(pdu).is_some() && !is_ignored_event(ignored, pdu)
+		})
+}
+
+/// Reads the relation an event declares, `None` when it relates to nothing.
+///
+/// MSC2674: a relation is an `m.relates_to` object with both a `rel_type` and an
+/// `event_id`; one lacking either is ignored. A plain reply names its target in
+/// `m.in_reply_to` and is no relation. The append records exactly the events
+/// this reads a relation from.
+pub(crate) fn declared(pdu: &Pdu) -> Option<Declared<'_>> {
+	let Content { relates_to } = object_from_str(pdu.content().get())?;
+	let relates_to = relates_to?.get();
+	let Required { rel_type, event_id: parent_id } = object_from_str(relates_to)?;
+
+	Some(Declared { relates_to, rel_type, parent_id })
 }
 
 /// Walks related events in the requested direction, dropping read failures.

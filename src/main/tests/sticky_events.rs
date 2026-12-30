@@ -10,8 +10,9 @@
 //! visibility hides, transaction replay, both membership types (the legacy call
 //! member and MSC4143's `rtc.member`), delayed sends fired by action and by
 //! timer, ignored senders, lazy members, expiry and redaction, an erased
-//! sender, a sticky thread root's bundle, a forbidden server's sender, and a
-//! withheld event weighed again.
+//! sender, a sticky thread root's bundle, a forbidden server's sender, a
+//! withheld event weighed again, the names Matrix 1.20 released, and an
+//! event first received as older history.
 
 use std::time::Duration;
 
@@ -32,9 +33,14 @@ use tuwunel_matrix::{event::Sticky, pdu::PduBuilder};
 use tuwunel_service::Services;
 
 use self::{
+	backfilled::older_history_reaches_the_section,
 	client::{Client, accepted, field, poll_until, register},
 	federation::send,
 	fixture::boot,
+	long::long_duration_is_signed_as_asked,
+	released::{
+		released_name_alone_is_sticky, released_parameter_is_accepted, signed_with_both_names,
+	},
 	require::require,
 	served::{
 		erased_sender_leaves_the_section, forbidden_server_leaves_the_section,
@@ -65,6 +71,9 @@ mod sign_pdu;
 #[path = "fixture/timeline.rs"]
 mod timeline;
 
+#[path = "sliding_sync/forget.rs"]
+mod forget;
+
 #[path = "client/get.rs"]
 mod get;
 
@@ -86,6 +95,18 @@ mod require;
 
 #[path = "client/sync.rs"]
 mod sync;
+
+#[path = "sticky_events/backfilled.rs"]
+mod backfilled;
+
+#[path = "fixture/latest.rs"]
+mod latest;
+
+#[path = "sticky_events/long.rs"]
+mod long;
+
+#[path = "sticky_events/released.rs"]
+mod released;
 
 #[path = "sticky_events/served.rs"]
 mod served;
@@ -190,6 +211,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	let hidden = alice.send_text(&room, "hidden", "before").await?;
 	let early = alice.send_sticky(&room, "early").await?;
 
+	signed_with_both_names(services, &early).await?;
 	bob.act(&room, "join").await?;
 
 	let last = alice.send_text(&room, "last", "after").await?;
@@ -214,6 +236,10 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	erased_sender_leaves_the_section(services, base, &alice, &room).await?;
 	sticky_root_bundles_only_seen_replies(services, base, &alice, &bob, &bob_id, &room).await?;
 	forbidden_server_leaves_the_section(services, &alice, &bob, &room).await?;
+	released_name_alone_is_sticky(services, base, &alice, &room).await?;
+	released_parameter_is_accepted(services, &alice, &room).await?;
+	long_duration_is_signed_as_asked(services, &alice, &room).await?;
+	older_history_reaches_the_section(services, base, &alice, &alice_id).await?;
 
 	let withheld = Withheld {
 		services,
@@ -918,7 +944,7 @@ async fn lapsed_and_redacted_events_lose_stickiness(
 #[implement(Withheld, params = "<'_>")]
 #[tracing::instrument(level = "debug", skip_all)]
 async fn waits_for_its_sender(&self, room: &RoomId) -> Result {
-	let Self { services, alice, carol, carol_id, .. } = self;
+	let Self { services, base, alice, carol, carol_id } = self;
 
 	carol.act(room, "join").await?;
 
@@ -930,7 +956,7 @@ async fn waits_for_its_sender(&self, room: &RoomId) -> Result {
 	alice.act_on(room, "ban", carol_id).await?;
 
 	for (event_id, pdu) in [&kept, &redacted] {
-		self.deliver(event_id, pdu.clone()).await?;
+		deliver(services, base, event_id, pdu.clone()).await?;
 
 		let withheld = services
 			.pdu_metadata
@@ -1071,16 +1097,20 @@ fn sticky_text(key: &str) -> Result<PduBuilder> {
 ///
 /// The transaction takes the path a peer's push takes, and must come back with
 /// no error recorded for the event; a withheld event is not an error there.
-#[implement(Withheld, params = "<'_>")]
 #[tracing::instrument(level = "debug", skip_all)]
-async fn deliver(&self, event_id: &EventId, pdu: Box<RawJsonValue>) -> Result {
-	let origin = self.services.globals.server_name().to_owned();
+async fn deliver(
+	services: &Services,
+	base: &str,
+	event_id: &EventId,
+	pdu: Box<RawJsonValue>,
+) -> Result {
+	let origin = services.globals.server_name().to_owned();
 	let now = MilliSecondsSinceUnixEpoch::now();
 	let mut request = TransactionRequest::new(TransactionId::new(), origin, now); // non_exhaustive
 
 	request.pdus = vec![pdu];
 
-	let (status, body) = send(self.services, self.base, request).await?;
+	let (status, body) = send(services, base, request).await?;
 	let body: Value = serde_json::from_str(&body)?;
 
 	require(status == 200, "the federation ingest refused the transaction")?;

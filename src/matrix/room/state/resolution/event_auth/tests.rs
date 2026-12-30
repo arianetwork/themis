@@ -1,6 +1,7 @@
 use std::io::Error as IoError;
 
 use ruma::{
+	RoomVersionId,
 	api::error::ErrorKind::InvalidParam,
 	events::{
 		StateEventType, TimelineEventType,
@@ -15,7 +16,7 @@ use ruma::{
 	room_version_rules::{AuthorizationRules, RoomVersionRules},
 	uint, user_id,
 };
-use serde_json::{json, value::to_raw_value as to_raw_json_value};
+use serde_json::{Value as JsonValue, json, value::to_raw_value as to_raw_json_value};
 
 mod room_power_levels;
 
@@ -33,7 +34,7 @@ use super::{
 		to_hydra_pdu_event, to_init_pdu_event, to_pdu_event, zara,
 	},
 };
-use crate::{Event, EventHash, PduEvent, StateKey};
+use crate::{Event, EventHash, PduEvent, StateKey, room_version::from_create_event};
 
 #[test]
 fn auth_outcome_preserves_denial_wire_mapping() {
@@ -348,6 +349,87 @@ fn valid_room_create() {
 	let event =
 		room_create_hydra_pdu_event("CREATE", alice(), to_raw_json_value(&content).unwrap());
 	check_room_create(&RoomCreateEvent::new(event), &AuthorizationRules::V12).unwrap();
+}
+
+/// Room version 12 requires `additional_creators` to be an array of user IDs.
+///
+/// Earlier versions ignore the field, and reading an event's own version never
+/// depends on it.
+#[test]
+fn additional_creators_count_from_version_12() {
+	for creators in [json!("@bob:foo"), json!([5]), json!(["bob"]), json!(null)] {
+		let event = create_event_naming("11", &creators);
+
+		assert_eq!(from_create_event(&event).unwrap(), RoomVersionId::V11, "{creators}");
+		check_room_create(&RoomCreateEvent::new(event), &AuthorizationRules::V11).unwrap();
+
+		let event = create_event_naming("12", &creators);
+
+		assert_eq!(from_create_event(&event).unwrap(), RoomVersionId::V12, "{creators}");
+
+		let error = check_room_create(&RoomCreateEvent::new(event), &AuthorizationRules::V12)
+			.unwrap_err();
+
+		assert_eq!(error.kind(), InvalidParam, "{creators}: {error}");
+	}
+}
+
+/// A create event of version 11 or 12 with this `additional_creators`.
+fn create_event_naming(version: &str, creators: &JsonValue) -> PduEvent {
+	let content = json!({ "room_version": version, "additional_creators": creators });
+	let content = to_raw_json_value(&content).unwrap();
+
+	match version {
+		| "12" => room_create_hydra_pdu_event("CREATE", alice(), content),
+		| _ =>
+			to_init_pdu_event("CREATE", alice(), TimelineEventType::RoomCreate, Some(""), content),
+	}
+}
+
+/// Room version 12 refuses additional creator IDs longer than 255 bytes.
+///
+/// Earlier versions ignore the field.
+#[test]
+fn additional_creators_are_at_most_255_bytes() {
+	let check = |version: &str, rules: &AuthorizationRules, length: usize| {
+		let affixes = "@é:foo".len();
+		let creator = format!("@é{}:foo", "x".repeat(length - affixes));
+
+		assert_eq!(creator.len(), length);
+
+		let event = create_event_naming(version, &json!(["@bob:foo", creator]));
+
+		check_room_create(&RoomCreateEvent::new(event), rules)
+	};
+
+	check("12", &AuthorizationRules::V12, 255).unwrap();
+	check("11", &AuthorizationRules::V11, 256).unwrap();
+
+	let refused = check("12", &AuthorizationRules::V12, 256).unwrap_err();
+
+	assert_eq!(refused.kind(), InvalidParam);
+}
+
+#[test]
+fn a_create_event_names_its_version_or_none() {
+	let version = |content| {
+		let content = to_raw_json_value(&content).unwrap();
+		let event = to_init_pdu_event(
+			"CREATE",
+			alice(),
+			TimelineEventType::RoomCreate,
+			Some(""),
+			content,
+		);
+
+		from_create_event(&event)
+	};
+
+	assert_eq!(version(json!({})).unwrap(), RoomVersionId::V1);
+	assert_eq!(version(json!({ "room_version": "9" })).unwrap(), RoomVersionId::V9);
+
+	version(json!({ "room_version": null })).unwrap_err();
+	version(json!({ "room_version": 9 })).unwrap_err();
 }
 
 #[test]
@@ -784,6 +866,7 @@ async fn auth_event_in_different_room() {
 		redacts: None,
 		unsigned: None,
 		sticky: None,
+		sticky_unstable: None,
 		auth_events: vec![event_id("CREATE"), event_id("IMA")].into(),
 		prev_events: vec![event_id("IMA")].into(),
 		depth: uint!(0),
@@ -925,6 +1008,7 @@ async fn rejected_auth_event() {
 		redacts: None,
 		unsigned: None,
 		sticky: None,
+		sticky_unstable: None,
 		auth_events: vec![event_id("CREATE"), event_id("IMA")].into(),
 		prev_events: vec![event_id("IMA")].into(),
 		depth: uint!(0),
@@ -1015,6 +1099,7 @@ async fn event_without_room_id() {
 		redacts: None,
 		unsigned: None,
 		sticky: None,
+		sticky_unstable: None,
 		auth_events: [
 			owned_event_id!("$CREATE"),
 			owned_event_id!("$IMA"),

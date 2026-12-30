@@ -1,4 +1,7 @@
-use futures::{FutureExt, StreamExt, TryFutureExt, future::join5};
+use futures::{
+	FutureExt, StreamExt, TryFutureExt,
+	future::{join, join4, join5},
+};
 use ruma::{
 	RoomId, api::federation::space::SpaceHierarchyParentSummary as ParentSummary,
 	events::space::child::HierarchySpaceChildEvent, room::RoomSummary, serde::Raw,
@@ -10,6 +13,9 @@ use tuwunel_core::{
 use tuwunel_matrix::Event;
 
 use super::{Accessibility, Cached, Identifier, cache::Provenance};
+
+type Children = Vec<Raw<HierarchySpaceChildEvent>>;
+type ChildOrder = (Option<HierarchySpaceChildEvent>, Option<String>);
 
 /// Gets the summary of a space using solely local information.
 #[implement(super::Service)]
@@ -45,7 +51,12 @@ pub(super) async fn get_summary_and_children_local(
 		{
 			debug!(?current_room, ?expires, "cache hit");
 			let accessible = self
-				.is_accessible_child(current_room, &cached.summary.join_rule, sender)
+				.is_accessible_child(
+					current_room,
+					&cached.summary.join_rule,
+					cached.summary.world_readable,
+					sender,
+				)
 				.await;
 
 			#[cfg(test)]
@@ -88,10 +99,11 @@ pub(super) async fn get_summary_and_children_local(
 		return Err!(Request(NotFound("Space room not found locally.")));
 	}
 
-	let children_state: Vec<_> = self
+	let children_state = self
 		.get_space_child_events(current_room)
 		.map(Event::into_format)
 		.collect()
+		.map(sort_children)
 		.await;
 
 	let summary = self
@@ -109,21 +121,46 @@ pub(super) async fn get_summary_and_children_local(
 	summary
 }
 
+/// Orders a space's children as the spec orders them.
+///
+/// Children with a valid `order` come first, by that order; ties, and the
+/// children without one, go by `origin_server_ts` and then `state_key`. A child
+/// that does not deserialize sorts before all of them, by its raw state key.
+pub(super) fn sort_children(mut children: Children) -> Children {
+	children.sort_by_cached_key(child_order);
+	children
+}
+
+/// Keys a child by the child itself, or by its raw state key when it does not
+/// deserialize.
+fn child_order(child: &Raw<HierarchySpaceChildEvent>) -> ChildOrder {
+	match child.deserialize() {
+		| Ok(child) => (Some(child), None),
+		| Err(_) => (None, child.get_field("state_key").ok().flatten()),
+	}
+}
+
 #[implement(super::Service)]
 pub(super) async fn get_room_summary(
 	&self,
 	room_id: &RoomId,
-	children_state: Vec<Raw<HierarchySpaceChildEvent>>,
+	children_state: Children,
 	sender: &Identifier<'_>,
 ) -> Result<Accessibility, Error> {
 	let join_rule = self
 		.services
 		.state_accessor
-		.get_join_rules(room_id)
-		.await;
+		.get_join_rules(room_id);
+
+	let world_readable = self
+		.services
+		.state_accessor
+		.is_world_readable(room_id);
+
+	let (join_rule, world_readable) = join(join_rule, world_readable).await;
 
 	let is_accessible_child = self
-		.is_accessible_child(room_id, &join_rule.clone().into(), sender)
+		.is_accessible_child(room_id, &join_rule.clone().into(), world_readable, sender)
 		.await;
 
 	if !is_accessible_child {
@@ -164,12 +201,7 @@ pub(super) async fn get_room_summary(
 	let (canonical_alias, name, topic, avatar_url, room_type) =
 		join5(canonical_alias, name, topic, avatar_url, room_type).await;
 
-	// Two rounds overlay in the layout; one ten-way join holds every read at once.
-	let world_readable = self
-		.services
-		.state_accessor
-		.is_world_readable(room_id);
-
+	// Two rounds overlay in the layout; one nine-way join holds every read at once.
 	let guest_can_join = self
 		.services
 		.state_accessor
@@ -189,8 +221,8 @@ pub(super) async fn get_room_summary(
 		.get_room_encryption(room_id)
 		.ok();
 
-	let (world_readable, guest_can_join, num_joined_members, room_version, encryption) =
-		join5(world_readable, guest_can_join, num_joined_members, room_version, encryption).await;
+	let (guest_can_join, num_joined_members, room_version, encryption) =
+		join4(guest_can_join, num_joined_members, room_version, encryption).await;
 
 	let summary = ParentSummary {
 		children_state,

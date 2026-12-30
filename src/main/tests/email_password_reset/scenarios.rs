@@ -24,6 +24,7 @@ use super::{
 		request_password_token, request_token_failure, reset_password, view_confirmation,
 	},
 	jwt::mint,
+	locked::refuse_while_locked,
 	requests::{asks_for_a_proof, dropped_send_is_not_sent, offers_email, repeats_without_mail},
 };
 
@@ -32,6 +33,7 @@ const A_NEW_PASSWORD: &str = "email-reset-a-new-password";
 const A_UNCONFIRMED_PASSWORD: &str = "email-reset-a-unconfirmed-password";
 const A_UNKNOWN_PASSWORD: &str = "email-reset-a-unknown-password";
 const A_REFUSED_PASSWORD: &str = "email-reset-a-refused-password";
+const A_SHORT_PASSWORD: &str = "seven77";
 const A_EXPIRED_PASSWORD: &str = "email-reset-a-expired-password";
 const A_WRONG_SECRET_PASSWORD: &str = "email-reset-a-wrong-secret-password";
 const A_UNBOUND_PASSWORD: &str = "email-reset-a-unbound-password";
@@ -44,7 +46,7 @@ const A_NON_EMAIL_SECRET: &str = "email-reset-non-email-secret";
 const A_NON_EMAIL_PASSWORD: &str = "email-reset-non-email-password";
 const B_FINAL_PASSWORD: &str = "email-reset-b-final-password";
 const B_FINAL_SECRET: &str = "email-reset-b-final-secret";
-const A_EMAIL: &str = "strass-reset@example.org";
+pub(super) const A_EMAIL: &str = "strass-reset@example.org";
 pub(super) const A_EMAIL_VARIANT: &str = "Straß-Reset@Example.Org";
 const A_INITIAL_TOKENS: [&str; 2] = [
 	"email-reset-user-a-device-token-one-0001",
@@ -67,14 +69,14 @@ pub(super) const CLIENT_SECRET: &str = "email-reset-client-secret";
 pub(super) const JWT_SECRET: &str = "email-reset-jwt-secret";
 
 #[derive(Clone, Copy)]
-struct Phase<'a> {
-	services: &'a Services,
-	client: &'a Client,
-	base: &'a str,
+pub(super) struct Phase<'a> {
+	pub(super) services: &'a Services,
+	pub(super) client: &'a Client,
+	pub(super) base: &'a str,
 	state: &'a RestartState,
-	user_a: &'a UserId,
-	user_b: &'a UserId,
-	substitution: Substitution<'a>,
+	pub(super) user_a: &'a UserId,
+	pub(super) user_b: &'a UserId,
+	pub(super) substitution: Substitution<'a>,
 }
 
 pub(super) async fn first_phase(
@@ -285,6 +287,8 @@ pub(super) async fn second_phase(
 
 	refuse_without_password_login(phase).await?;
 
+	refuse_short_password(phase).await?;
+
 	complete_persisted_reset(phase).await?;
 
 	reject_unbound_reset(phase).await?;
@@ -294,6 +298,8 @@ pub(super) async fn second_phase(
 	verify_device_modes(phase).await?;
 
 	verify_authenticated_changes(phase).await?;
+
+	refuse_while_locked(phase).await?;
 
 	state.deactivated_sid = reject_deactivated_reset(phase).await?;
 
@@ -472,6 +478,24 @@ async fn refuse_without_password_login(phase: Phase<'_>) -> Result {
 	let body: Value = serde_json::from_str(&body)?;
 
 	assert_eq!(body["errcode"], "M_FORBIDDEN", "{body}");
+
+	verify_restart_state(phase).await
+}
+
+/// A password that is too short is refused and leaves the proof valid.
+///
+/// The same proof resets the password in the next step, once a longer one is
+/// sent.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn refuse_short_password(phase: Phase<'_>) -> Result {
+	let reset = persisted_reset(phase, A_SHORT_PASSWORD);
+	let (status, body) = reset_password(phase.client, phase.base, reset).await?;
+
+	assert_eq!(status, 400, "reset to a short password: {body}");
+
+	let body: Value = serde_json::from_str(&body)?;
+
+	assert_eq!(body["errcode"], "M_WEAK_PASSWORD", "{body}");
 
 	verify_restart_state(phase).await
 }
@@ -1004,7 +1028,11 @@ async fn reject_deactivated_reset(phase: Phase<'_>) -> Result<String> {
 	Ok(pending.sid)
 }
 
-async fn create_devices(services: &Services, user_id: &UserId, tokens: &[&str]) -> Result {
+pub(super) async fn create_devices(
+	services: &Services,
+	user_id: &UserId,
+	tokens: &[&str],
+) -> Result {
 	for &token in tokens {
 		let new_device = NewDevice {
 			access_token: Some(token),
@@ -1103,7 +1131,7 @@ async fn concurrent_completion(
 	assert_password(services, user_id, REPLAY_PASSWORD, false).await
 }
 
-async fn assert_password(
+pub(super) async fn assert_password(
 	services: &Services,
 	user_id: &UserId,
 	password: &str,

@@ -744,6 +744,32 @@
 #
 #imported_bcrypt_pepper =
 
+# The `secret` of a Matrix Authentication Service Argon2id password
+# scheme, for accounts imported with its password hashes.
+#
+# A hash the import marked with a `keyid` parameter is checked with the
+# secret. A successful check replaces it with an Argon2id hash, which uses
+# no secret. The imported hash stays if the new one cannot be made, or if
+# the password is `*`. Keep this set while any account still has a hash
+# keyed with it, or its owner may be unable to sign in. Leave this unset if
+# the scheme had no secret.
+#
+# reloadable: yes
+#
+#imported_argon2_secret =
+
+# Sets the fewest characters a password may have when a person chooses it.
+#
+# Applies when people register, on the built-in sign-up page too, and when
+# they change or reset their own password. A shorter one is refused with
+# `M_WEAK_PASSWORD`. Existing passwords keep working. Passwords set by an
+# administrator, by a bridge or in `emergency_password` are not checked.
+# Set to 0 to accept any length.
+#
+# reloadable: yes
+#
+#password_min_length = 8
+
 
 ################################################################################
 # Password hashing cost
@@ -5821,36 +5847,73 @@
 # Adds optional edit and reference summaries to events served to clients.
 # Both are off by default; most clients build these themselves, so enable
 # one only for a client that relies on it. Thread summaries are always
-# bundled; only the search limit below applies to them.
+# bundled; only their own search limit applies to them.
 #
 #[global.rooms.relations]
 
 # Bundles the latest message edit under
 # [MSC3925](https://github.com/matrix-org/matrix-spec-proposals/pull/3925).
 #
-# Client read endpoints fold the most recent `m.replace` relation into
-# `unsigned.m.relations` as the full replacement event. This is opt-in
-# and disabled by default because it adds a typed index seek per served
-# event and a server-authoritative summary most clients reconstruct
-# locally.
+# Client read endpoints fold an event's newest valid edit into
+# `unsigned.m.relations` as the full replacement event. An edit the
+# requester may not see is passed over for the one before it.
+#
+# This is opt-in and disabled by default because most clients
+# reconstruct the summary locally. Each served event costs one typed
+# index seek. An event with edits also costs a read of the edit, of the
+# requester's ignore list, and of the state the edit is visible in.
+#
+# A sync timeline that is not `limited` folds none in and costs no seek,
+# since later edits arrive as events of their own.
 #
 # reloadable: yes
 #
 #bundle_edits = false
+
+# Limits index rows read to find the edit bundled on an event.
+#
+# Rows are read from the newest on, each naming one edit, until one is
+# valid and visible to the requester; edits that are neither spend the
+# limit too, and beyond it no edit is bundled. Zero bundles none.
+#
+# reloadable: yes
+#
+#edit_search_limit = 1024
 
 # Bundles reference relations under
 # [MSC2675](https://github.com/matrix-org/matrix-spec-proposals/pull/2675)
 # and
 # [MSC3267](https://github.com/matrix-org/matrix-spec-proposals/pull/3267).
 #
-# Client read endpoints fold `m.reference` relations into
-# `unsigned.m.relations` as `{ chunk: [{ event_id }, ...] }`. This is
-# disabled by default and adds read-time work when enabled; clients can
-# resolve references for polls, beacons, and verification directly.
+# Client read endpoints fold every `m.reference` relation the requester
+# may see into `unsigned.m.relations` as
+# `{ chunk: [{ event_id }, ...] }`. An event with more of them than
+# `reference_search_limit` gets no list at all.
+#
+# This is disabled by default because no common client reads the list;
+# they resolve the references of polls, beacons and verification
+# themselves. Each served event costs one typed index seek. An event with
+# references also costs a read of the requester's ignore list and, for
+# each reference, a read of the event and of the state it is visible in.
+#
+# A sync timeline that is not `limited` gets no list and costs no seek,
+# since later references arrive as events of their own.
 #
 # reloadable: yes
 #
 #bundle_references = false
+
+# Limits the references bundled on an event.
+#
+# An event with more index rows than this gets no list rather than a cut
+# one; clients page through `/relations` instead. References the requester
+# may not see count too, since the rows are counted before any is loaded.
+# To bundle every list, set it higher than any event has references. Zero
+# bundles none.
+#
+# reloadable: yes
+#
+#reference_search_limit = 1024
 
 # Limits relation rows read to rebuild one thread summary for a
 # requester.

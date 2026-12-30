@@ -85,8 +85,8 @@ pub(crate) use self::{
 	exchange::{exchange, listen},
 	faults::{Fault, failed_read},
 	federation::{
-		alice_join, asked, loopback, member_event, public_room, public_room_created, receive,
-		timeline_room,
+		Followed, alice_join, asked, followed_room, loopback, member_event, public_room,
+		public_room_created, receive, timeline_room, timeline_room_of, v12_create,
 	},
 	pusher::{badges, http_pusher, put_pusher, queue_prefix},
 	reopen::{open_server, readonly_server},
@@ -979,6 +979,26 @@ pub(crate) async fn send(
 		.timeline
 		.build_and_append_pdu(builder, sender, room, state_lock)
 		.await
+}
+
+/// Maps `root` to a position in `room` that holds no event, and returns that
+/// position.
+///
+/// A reply naming it as its thread's root is stored, then fails its thread
+/// effect.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn damage_root(
+	services: &Services,
+	room: &RoomId,
+	root: &EventId,
+) -> Result<RawPduId> {
+	let shortroomid = services.short.get_shortroomid(room).await?;
+	let count = PduCount::Normal(u64::MAX >> 1);
+	let root_id: RawPduId = PduId { shortroomid, count }.into();
+
+	services.db["eventid_pduid"].insert(root.as_bytes(), root_id.as_bytes());
+
+	Ok(root_id)
 }
 
 /// Sends a redaction and returns the redaction event's ID.

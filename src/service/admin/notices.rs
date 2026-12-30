@@ -1,6 +1,6 @@
 use futures::FutureExt;
 use ruma::{OwnedUserId, RoomId, UserId, events::room::message::RoomMessageEventContent};
-use tuwunel_core::{Result, implement, utils::MutexMapGuard};
+use tuwunel_core::{Result, implement, utils::MutexMapGuard, warn};
 
 /// Locks a user's server notices against another one sent to them.
 ///
@@ -44,22 +44,19 @@ pub async fn notice(&self, body: &str) {
 #[implement(super::Service)]
 pub async fn send_text(&self, body: &str) { self.send_message(text_markdown(body)).await.ok(); }
 
-/// Sends a markdown report to the configured report room, falling back to
-/// the admin room, as the server user.
-#[implement(super::Service)]
-pub async fn send_report(&self, body: &str) {
-	self.send_report_content(text_markdown(body))
-		.await;
-}
-
-/// Sends prepared report content to the configured report room.
+/// Sends a user's report to the configured report room.
 ///
 /// Falls back to the admin room and sends as the server user. The supplied
 /// plaintext and formatted bodies are passed through without Markdown parsing.
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip_all)]
-pub async fn send_report_content(&self, content: RoomMessageEventContent) {
-	let Ok(room_id) = self.get_report_room().await else {
+pub async fn send_report(&self, content: RoomMessageEventContent) {
+	let room_id = self
+		.get_report_room()
+		.await
+		.inspect_err(|error| warn!(%error, "No room can take a user's report."));
+
+	let Ok(room_id) = room_id else {
 		return;
 	};
 

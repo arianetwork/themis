@@ -4,15 +4,15 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 241. Passing: **85.5%**
-  - ✅ `pass`: 206
-  - 🟨 `some`: 12
+- Test groups: 241. Passing: **86.3%**
+  - ✅ `pass`: 208
+  - 🟨 `some`: 10
   - 🟥 `fail`: 23
   - ⬛ `skip`: 0
 
-- Subtests: 731. Passing: **81.9%**
-  - ✅ `pass`: 599
-  - 🟥 `fail`: 106
+- Subtests: 731. Passing: **82.9%**
+  - ✅ `pass`: 606
+  - 🟥 `fail`: 99
   - ⬛ `skip`: 26
 
 ## All Top-Level Tests
@@ -35,7 +35,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 6/0/0 | `CannotSendNonLeaveViaSendLeaveV2` |
 | ✅ | 5/0/0 | `ChangePassword` |
 | ✅ | 2/0/0 | `ChangePasswordPushers` |
-| 🟨 | 1/4/0 | `ClientSpacesSummary` |
+| ✅ | 5/0/0 | `ClientSpacesSummary` |
 | ✅ | – | `ClientSpacesSummaryJoinRules` |
 | ✅ | – | `ComplementCanCreateValidV12Rooms` |
 | ✅ | – | `Content` |
@@ -213,7 +213,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 2/0/0 | `RoomSummaryAllowedRoomIDs` |
 | 🟥 | 0/1/16 | `RoomVersion1` |
 | ✅ | 6/0/0 | `RoomVersion10` |
-| 🟨 | 13/3/0 | `RoomVersion11` |
+| ✅ | 16/0/0 | `RoomVersion11` |
 | ✅ | 3/0/0 | `RoomVersion12` |
 | 🟥 | 0/1/0 | `RoomVersion2` |
 | ✅ | 6/0/2 | `RoomVersion3` |

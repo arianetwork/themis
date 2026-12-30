@@ -17,6 +17,8 @@ use super::{
 	Accessibility::{Accessible, Inaccessible},
 	Identifier,
 	cache::Provenance,
+	links_a_room,
+	local::sort_children,
 };
 use crate::federation::feds::{Fault, Opts, OutcomeExt, Record};
 
@@ -94,8 +96,24 @@ pub(super) async fn get_summary_and_children_federation<'a>(
 			.await;
 	}
 
+	let children_state = room
+		.children_state
+		.into_iter()
+		.filter(links_a_room)
+		.collect();
+
+	let room = ParentSummary {
+		children_state: sort_children(children_state),
+		..room
+	};
+
 	let accessible = self
-		.is_accessible_child(current_room, &room.summary.join_rule, sender)
+		.is_accessible_child(
+			current_room,
+			&room.summary.join_rule,
+			room.summary.world_readable,
+			sender,
+		)
 		.await;
 
 	let inaccessible_children: Vec<_> = inaccessible_children

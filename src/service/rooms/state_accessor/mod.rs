@@ -22,7 +22,6 @@ use ruma::{
 		room::{
 			avatar::RoomAvatarEventContent,
 			canonical_alias::RoomCanonicalAliasEventContent,
-			create::RoomCreateEventContent,
 			encryption::RoomEncryptionEventContent,
 			guest_access::{GuestAccess, RoomGuestAccessEventContent},
 			history_visibility::HistoryVisibility,
@@ -35,6 +34,7 @@ use ruma::{
 	},
 	room::RoomType,
 };
+use serde::Deserialize;
 use tuwunel_core::{
 	Result, err, implement,
 	utils::{BoolExt, OptionExt},
@@ -44,6 +44,7 @@ use tuwunel_matrix::{
 	room_version::rules as room_version_rules,
 };
 
+pub(crate) use self::user_can::RedactionBy;
 pub use self::view::StateView;
 use crate::rooms::{short::ShortStateHash, state_compressor::CompressedState, timeline::Mapped};
 
@@ -53,6 +54,12 @@ use crate::rooms::{short::ShortStateHash, state_compressor::CompressedState, tim
 /// callers use one interpretation of current and historical room state.
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
+}
+
+#[derive(Deserialize)]
+struct CreateRoomType {
+	#[serde(rename = "type")]
+	room_type: Option<RoomType>,
 }
 
 #[async_trait]
@@ -158,6 +165,27 @@ impl Service {
 			})
 	}
 
+	/// Reads the room's primary canonical alias, keeping none apart from a
+	/// failed read.
+	///
+	/// `None` when the room has no such alias or the event's content is invalid.
+	/// An event the state names but storage lacks is an error.
+	#[tracing::instrument(level = "trace", skip_all)]
+	pub(crate) async fn read_canonical_alias(
+		&self,
+		room_id: &RoomId,
+	) -> Result<Option<OwnedRoomAliasId>> {
+		let snapshot = self
+			.services
+			.state
+			.get_room_shortstatehash(room_id)
+			.await?;
+
+		self.try_state_get_content(snapshot, &StateEventType::RoomCanonicalAlias, "")
+			.map_ok(|content: Option<RoomCanonicalAliasEventContent>| content?.alias)
+			.await
+	}
+
 	/// Returns the room's current plain-text topic.
 	///
 	/// Rich-topic plain text takes precedence over the legacy field. Missing,
@@ -183,15 +211,13 @@ impl Service {
 
 	/// Returns the room type declared by the current create event.
 	///
-	/// A missing create event, invalid content, or absent room type is returned as
+	/// A missing create event, or a type that is absent or invalid, is returned as
 	/// an error; ordinary rooms therefore do not yield a synthetic type.
 	pub async fn get_room_type(&self, room_id: &RoomId) -> Result<RoomType> {
 		self.room_state_get_content(room_id, &StateEventType::RoomCreate, "")
 			.await
-			.and_then(|content: RoomCreateEventContent| {
-				content
-					.room_type
-					.ok_or_else(|| err!(Request(NotFound("No type found in event content"))))
+			.and_then(|CreateRoomType { room_type }| {
+				room_type.ok_or_else(|| err!(Request(NotFound("No type found in event content"))))
 			})
 	}
 
@@ -249,6 +275,48 @@ pub async fn get_power_levels_at(&self, snapshot: ShortStateHash) -> Result<Room
 
 	let (create, power_levels) = try_join(create, power_levels).await?;
 
+	effective_power_levels(&create, power_levels)
+}
+
+/// Returns the room's effective power levels and any error reading its
+/// `m.room.power_levels` event.
+///
+/// An absent event, and one with invalid content, counts as read. One the state
+/// names but storage lacks does not, and gives the room version's defaults as
+/// [`Service::get_power_levels`] does.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub(crate) async fn read_power_levels(
+	&self,
+	room_id: &RoomId,
+) -> Result<(RoomPowerLevels, Result)> {
+	let snapshot = self
+		.services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await?;
+
+	let create = self
+		.state_get(snapshot, &StateEventType::RoomCreate, "")
+		.map_ok(RoomCreateEvent::new);
+
+	let power_levels = self
+		.try_state_get_content(snapshot, &StateEventType::RoomPowerLevels, "")
+		.map(Ok);
+
+	let (create, power_levels) = try_join(create, power_levels).await?;
+	let (power_levels, read) = match power_levels {
+		| Ok(power_levels) => (power_levels, Ok(())),
+		| Err(error) => (None, Err(error)),
+	};
+
+	effective_power_levels(&create, power_levels).map(|levels| (levels, read))
+}
+
+fn effective_power_levels(
+	create: &RoomCreateEvent<Pdu>,
+	power_levels: Option<RoomPowerLevelsEventContent>,
+) -> Result<RoomPowerLevels> {
 	let room_version = create.room_version()?;
 	let rules = room_version_rules(&room_version)?;
 	let creators = create.creators(&rules.authorization)?;

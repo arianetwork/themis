@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use axum::extract::State;
 use futures::{StreamExt, TryFutureExt, pin_mut};
 use ruma::{
@@ -13,19 +11,17 @@ use ruma::{
 };
 use serde::Deserialize;
 use tuwunel_core::{
-	Err, Result, debug_error, debug_info, info,
-	utils::{ReadyExt, html::escape, string::single_line},
+	Err, Result, debug_error, info,
+	utils::{BoolExt, string::single_line},
 };
 use tuwunel_matrix::{Event, pdu::PduEvent};
 use tuwunel_service::Services;
 
-use super::REASON_MAX_LEN;
+use super::{excerpt, report_message, shown_reason};
 use crate::{ClientIp, Ruma};
 
 #[cfg(test)]
 mod tests;
-
-const DETAIL_MAX_CHARS: usize = 500;
 
 struct Report<'a> {
 	reporter: &'a UserId,
@@ -54,28 +50,22 @@ pub(crate) async fn report_event_route(
 	body: Ruma<report_content::v3::Request>,
 ) -> Result<report_content::v3::Response> {
 	let sender_user = body.sender_user();
-	let reason = body.reason.as_deref().unwrap_or("");
+	let reason = shown_reason(body.reason.as_deref().unwrap_or(""));
 
 	info!(
-		"Received event report by user {sender_user} for room {} and event ID {}, with reason: \
-		 \"{}\"",
-		body.room_id, body.event_id, reason,
+		%sender_user,
+		room_id = %excerpt(body.room_id.as_str()),
+		event_id = %excerpt(body.event_id.as_str()),
+		%reason,
+		"Received event report"
 	);
 
-	// check if we know about the reported event ID or if it's invalid
-	let Ok(pdu) = services.timeline.get_pdu(&body.event_id).await else {
-		return Err!(Request(NotFound("Event ID is not known to us or Event ID is invalid")));
+	let Some(pdu) = reportable_event(&services, sender_user, &body.room_id, &body.event_id).await
+	else {
+		return Err!(Request(NotFound(
+			"The event was not found or you are not joined to the room."
+		)));
 	};
-
-	is_event_report_valid(
-		&services,
-		&pdu.event_id,
-		&body.room_id,
-		sender_user,
-		body.reason.as_ref(),
-		&pdu,
-	)
-	.await?;
 
 	let room_type = services
 		.state_accessor
@@ -104,7 +94,7 @@ pub(crate) async fn report_event_route(
 
 		format_report(&Report {
 			reporter: sender_user,
-			reason,
+			reason: &reason,
 			event_id: &pdu.event_id,
 			room_id: &pdu.room_id,
 			room_type,
@@ -115,52 +105,31 @@ pub(crate) async fn report_event_route(
 		})
 	};
 
-	services.admin.send_report_content(report).await;
+	services.admin.send_report(report).await;
 
 	Ok(report_content::v3::Response {})
 }
 
-/// in the following order:
+/// Returns the event if the user may report it: it is in the room they name,
+/// and they have joined that room.
 ///
-/// check if the room ID from the URI matches the PDU's room ID
-/// check if report reasoning is less than or equal to 750 characters
-/// check if reporting user is in the reporting room
-async fn is_event_report_valid(
+/// Membership comes first, so the time an outsider waits does not depend on
+/// whether this server holds the event.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn reportable_event(
 	services: &Services,
-	event_id: &EventId,
+	user_id: &UserId,
 	room_id: &RoomId,
-	sender_user: &UserId,
-	reason: Option<&String>,
-	pdu: &PduEvent,
-) -> Result {
-	debug_info!(
-		"Checking if report from user {sender_user} for event {event_id} in room {room_id} is \
-		 valid"
-	);
-
-	if room_id != pdu.room_id {
-		return Err!(Request(NotFound("Event ID does not belong to the reported room",)));
-	}
-
-	if reason
-		.as_ref()
-		.is_some_and(|s| s.len() > REASON_MAX_LEN)
-	{
-		return Err!(Request(InvalidParam(
-			"Reason too long, should be {REASON_MAX_LEN} characters or fewer"
-		)));
-	}
-
-	if !services
+	event_id: &EventId,
+) -> Option<PduEvent> {
+	services
 		.state_cache
-		.room_members(room_id)
-		.ready_any(|user_id| user_id == sender_user)
+		.is_joined(user_id, room_id)
 		.await
-	{
-		return Err!(Request(NotFound("You are not in the room you are reporting.",)));
-	}
-
-	Ok(())
+		.then_async(async || services.timeline.get_pdu(event_id).await.ok())
+		.await
+		.flatten()
+		.filter(|pdu| pdu.room_id == room_id)
 }
 
 fn format_report(report: &Report<'_>) -> RoomMessageEventContent {
@@ -175,11 +144,8 @@ fn format_report(report: &Report<'_>) -> RoomMessageEventContent {
 		("", "")
 	};
 
-	let body = format!(
-		"@room Event report received from {}\nReport Reason: {}\n\nEvent ID: {}\nRoom ID: \
-		 {}\nRoom Type: {}\nRoom Alias: {}\nSent By: {}\nMessage: {}{}{}",
-		single_line(report.reporter.as_str()),
-		single_line(report.reason),
+	let details = format_args!(
+		"Event ID: {}\nRoom ID: {}\nRoom Type: {}\nRoom Alias: {}\nSent By: {}\nMessage: {}{}{}",
 		event_id,
 		single_line(report.room_id.as_str()),
 		excerpt(report.room_type),
@@ -190,16 +156,5 @@ fn format_report(report: &Report<'_>) -> RoomMessageEventContent {
 		redact_id,
 	);
 
-	let html = escape(&body).replace('\n', "<br>");
-
-	RoomMessageEventContent::text_html(body, html)
-}
-
-fn excerpt(value: &str) -> Cow<'_, str> {
-	let text = value
-		.char_indices()
-		.nth(DETAIL_MAX_CHARS)
-		.map_or(value, |(end, _)| value.split_at(end).0);
-
-	single_line(text)
+	report_message("Event", report.reporter, report.reason, details)
 }
