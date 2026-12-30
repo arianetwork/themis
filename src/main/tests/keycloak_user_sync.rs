@@ -23,7 +23,6 @@ mod plain_stub;
 mod sso;
 
 use std::{
-	collections::HashMap,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -35,11 +34,11 @@ use axum::{
 	routing::{get, post, put},
 };
 use reqwest::{Client, StatusCode, header::AUTHORIZATION, redirect::Policy};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tuwunel_core::Result;
 
 use self::{
+	client::register,
 	confirm::{confirmation, press, sent_on},
 	fixture::boot,
 	plain_stub::{loopback, serve},
@@ -56,16 +55,12 @@ const DESTINATION: &str = "https://client.example";
 const ADMIN_CLIENT_ID: &str = "tuwunel-admin-sync";
 const ADMIN_CLIENT_SECRET: &str = "admin-sync-secret";
 const ADMIN_TOKEN: &str = "keycloak-admin-access-token";
+const MATRIX_ADMIN_TOKEN: &str = "keycloak-sync-matrix-admin-access-token-01";
 
 #[derive(Clone, Default)]
 struct KeycloakMockState {
 	issuer: String,
 	admin_updates: Arc<Mutex<Vec<(String, bool)>>>,
-}
-
-#[derive(Deserialize)]
-struct UserEnabledPayload {
-	enabled: bool,
 }
 
 fn keycloak_router(state: KeycloakMockState) -> Router {
@@ -121,7 +116,7 @@ async fn mock_admin_update_user(
 	State(state): State<KeycloakMockState>,
 	Path(sub): Path<String>,
 	headers: HeaderMap,
-	Json(payload): Json<UserEnabledPayload>,
+	Json(payload): Json<Value>,
 ) -> AxumStatusCode {
 	let auth = headers
 		.get(AUTHORIZATION)
@@ -132,17 +127,21 @@ async fn mock_admin_update_user(
 		return AxumStatusCode::UNAUTHORIZED;
 	}
 
+	let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) else {
+		return AxumStatusCode::BAD_REQUEST;
+	};
+
 	state
 		.admin_updates
 		.lock()
 		.expect("admin_updates mutex")
-		.push((sub, payload.enabled));
+		.push((sub, enabled));
 
 	AxumStatusCode::NO_CONTENT
 }
 
-/// Verifies that deactivating and reactivating an SSO-linked user forwards
-/// `{"enabled": false}` and `{"enabled": true}` to Keycloak's Admin API.
+/// Verifies that deactivating and reactivating an SSO-linked user via Admin API
+/// forwards `{"enabled": false}` and `{"enabled": true}` to Keycloak's Admin API.
 #[test]
 fn keycloak_user_deactivation_and_reactivation_sync() -> Result {
 	let (listener, base_issuer) = loopback()?;
@@ -173,6 +172,10 @@ fn keycloak_user_deactivation_and_reactivation_sync() -> Result {
 
 		let _stand_in = serve(services, listener, keycloak_router(mock_state))?;
 
+		// Register a Matrix server admin to invoke Synapse Admin API endpoints.
+		let admin_user = register(services, "kc-sync-admin", MATRIX_ADMIN_TOKEN).await?;
+		services.admin.make_user_admin(&admin_user).await?;
+
 		// 1. Complete SSO sign-in so the local Matrix account is linked to Keycloak `sub`.
 		let keycloak_sub = "kc-uuid-1234";
 		let grant = authorize(&client, base, IDP, DESTINATION).await?;
@@ -195,20 +198,21 @@ fn keycloak_user_deactivation_and_reactivation_sync() -> Result {
 		let user_id_str = login_res["user_id"]
 			.as_str()
 			.expect("user_id in login response");
-		let user_access_token = login_res["access_token"]
-			.as_str()
-			.expect("access_token in login response");
 		let user_id: tuwunel_core::ruma::OwnedUserId = user_id_str.try_into()?;
 
-		// 2. Deactivate user via Matrix Client-Server API -> expects Keycloak `enabled: false`.
+		// 2. Deactivate user via Synapse Admin API v1 -> expects Keycloak `enabled: false`.
 		let deactivate_res = client
-			.post(format!("{base}/_matrix/client/v3/account/deactivate"))
-			.bearer_auth(user_access_token)
-			.json(&json!({}))
+			.post(format!("{base}/_synapse/admin/v1/deactivate/{user_id}"))
+			.bearer_auth(MATRIX_ADMIN_TOKEN)
+			.json(&json!({ "erase": false }))
 			.send()
 			.await?;
 
-		assert_eq!(deactivate_res.status(), StatusCode::OK, "account/deactivate succeeded");
+		assert_eq!(
+			deactivate_res.status(),
+			StatusCode::OK,
+			"admin deactivate endpoint succeeded"
+		);
 		assert!(services.users.is_deactivated(&user_id).await?, "local account deactivated");
 
 		{
@@ -220,9 +224,20 @@ fn keycloak_user_deactivation_and_reactivation_sync() -> Result {
 			);
 		}
 
-		// 3. Reactivate user -> expects Keycloak `enabled: true`.
-		let reactivated = services.users.reactivate_account(&user_id).await?;
-		assert!(reactivated, "local account reactivated");
+		// 3. Reactivate user via Synapse Admin API v2 -> expects Keycloak `enabled: true`.
+		let reactivate_res = client
+			.put(format!("{base}/_synapse/admin/v2/users/{user_id}"))
+			.bearer_auth(MATRIX_ADMIN_TOKEN)
+			.json(&json!({ "deactivated": false }))
+			.send()
+			.await?;
+
+		assert_eq!(
+			reactivate_res.status(),
+			StatusCode::OK,
+			"admin reactivate endpoint succeeded"
+		);
+		assert!(!services.users.is_deactivated(&user_id).await?, "local account reactivated");
 
 		{
 			let recorded = updates.lock().expect("admin_updates mutex");
@@ -233,7 +248,7 @@ fn keycloak_user_deactivation_and_reactivation_sync() -> Result {
 			);
 		}
 
-		let _unused: HashMap<String, String> = HashMap::new();
 		Ok(())
 	})
 }
+
