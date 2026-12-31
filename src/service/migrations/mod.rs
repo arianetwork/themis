@@ -16,7 +16,7 @@ use tuwunel_core::{
 	result::NotFound,
 	smallstr::SmallString,
 	smallvec::SmallVec,
-	utils::{BoolExt, IterStream, ReadyExt, TryReadyExt},
+	utils::{BoolExt, IterStream, ReadyExt, TryReadyExt, u64_from_bytes},
 	warn,
 };
 use tuwunel_database::deserialize_from_slice;
@@ -35,6 +35,7 @@ use self::{
 	import_conduit_knocks::import_conduit_knocks,
 	import_conduit_profiles::migrate as import_conduit_profiles,
 	injectivity::{fix as fix_injectivity, mark_clean as mark_clean_injectivity},
+	manifold::has_row,
 	markers::{
 		Marker, check_unknown as check_unknown_markers, loose_present, present as stamped,
 		remove as remove_marker, remove_each as remove_markers, stamp as stamp_marker,
@@ -66,6 +67,7 @@ use crate::{
 };
 
 mod account_status;
+mod clear;
 mod clear_servername_status;
 mod clear_state_local_error_memos;
 mod conduit;
@@ -77,6 +79,7 @@ mod fix_referencedevents_missing_sep;
 mod import_conduit_knocks;
 mod import_conduit_profiles;
 pub(crate) mod injectivity;
+pub mod manifold;
 pub(crate) mod markers;
 mod migrate_media;
 mod migrate_profile_keys;
@@ -192,6 +195,9 @@ const FOREIGN_LINEAGE_MARKER: &[u8] = b"populate_userroomid_leftstate_table";
 
 /// Inline budget for a local user id assembled from a foreign localpart.
 type UserIdBuf = SmallString<[u8; 48]>;
+
+/// Inline budget for the server name a database's stamp records.
+type ServerNameBuf = SmallString<[u8; 48]>;
 
 type Stamps = SmallVec<[Stamp; 1]>;
 
@@ -338,7 +344,16 @@ pub(crate) async fn migrations(services: &Services) -> Result {
 		sleep(FORCE_MIGRATION_DELAY).await;
 	}
 
+	// Computed before check_server_name backfills SERVER_NAME_KEY, which would
+	// otherwise mask a Conduit-lineage database (it carries no foreign marker).
+	let foreign_lineage = is_foreign_lineage(services).await?;
+
+	// Precedes every early return below, so no start restamps a newer database.
+	check_newer_version(services, foreign_lineage).await?;
+
 	if !services.config.database_migrations {
+		check_owner(services).await?;
+
 		if !marker_present(services, CLEAR_STATE_LOCAL_ERROR_MEMOS).await? {
 			return Err!(Config(
 				"database_migrations",
@@ -359,11 +374,7 @@ pub(crate) async fn migrations(services: &Services) -> Result {
 		return fresh(services).await;
 	}
 
-	// Computed before check_server_name backfills SERVER_NAME_KEY, which would
-	// otherwise mask a Conduit-lineage database (it carries no foreign marker).
-	let foreign_lineage = is_foreign_lineage(services).await?;
-
-	check_database_version(services, foreign_lineage).await?;
+	check_supported_version(services).await?;
 	check_server_name(services).await?;
 
 	services.server.check_running()?;
@@ -372,7 +383,7 @@ pub(crate) async fn migrations(services: &Services) -> Result {
 	// that can still refuse this database.
 	fix_injectivity(services).await;
 
-	let migrated = migrate(services, foreign_lineage).await;
+	let migrated = migrate(services).await;
 
 	services.server.progress.end();
 
@@ -402,25 +413,93 @@ async fn is_foreign_lineage(services: &Services) -> Result<bool> {
 	loose_present(db, FOREIGN_LINEAGE_MARKER).await
 }
 
-/// Gate the discovered schema version before migrations and the server_name
-/// backfill run. The integer is comparable only within tuwunel's own lineage; a
-/// foreign database (Conduit and forks) numbers schema on a colliding ladder
-/// and is recognized as foreign by [`is_foreign_lineage`], so its number is not
-/// gated. Within our lineage a version below 13 is refused as unmigratable and
-/// one above this build as too new to open safely; force_migration overrides
-/// the latter for a deliberate downgrade.
-async fn check_database_version(services: &Services, foreign_lineage: bool) -> Result {
-	let discovered = services.globals.db.database_version().await;
-
-	if discovered < 13 {
-		return Err!(Database("Database schema version {discovered} is no longer supported"));
-	}
+/// Refuses a database of this build's lineage recorded above its schema version.
+///
+/// The number is comparable only within tuwunel's own lineage: a foreign
+/// database numbers its schema on a colliding ladder, so
+/// [`is_foreign_lineage`] exempts it. The check runs ahead of every early
+/// return, so neither a start that skips migrations nor one that finds no users
+/// restamps a newer database; force_migration overrides it for a deliberate
+/// downgrade.
+async fn check_newer_version(services: &Services, foreign_lineage: bool) -> Result {
+	let discovered = recorded_version(services).await?;
 
 	if discovered > DATABASE_VERSION && !foreign_lineage && !services.config.force_migration {
 		return Err!(Database(
 			"Database schema version {discovered} is newer than this build supports \
 			 ({DATABASE_VERSION}). Upgrade tuwunel to a build supporting this database."
 		));
+	}
+
+	Ok(())
+}
+
+/// The schema version a database records; zero when no start has stamped one.
+///
+/// Only a missing record is zero. A failed read, or a record that is not eight
+/// bytes, is an error, so neither passes for an old or an unstamped database.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn recorded_version(services: &Services) -> Result<u64> {
+	let record = services
+		.globals
+		.db
+		.database_version_record()
+		.map(NotFound::present)
+		.await?;
+
+	record.as_deref().map_or(Ok(0), |version| {
+		u64_from_bytes(version)
+			.map_err(|error| err!(Database("Database schema version does not decode: {error}")))
+	})
+}
+
+/// Refuses a database whose stamp names another server, by the stamp alone.
+///
+/// It writes nothing, so a start that skips migrations, a read-only one
+/// included, runs it. A database without a stamp passes: only the backfill can
+/// prove its owner, and only a start that migrates runs that.
+async fn check_owner(services: &Services) -> Result {
+	stamped_owner(services)
+		.await?
+		.map_or(Ok(()), |existing| check_owned(&existing, &services.server.name))
+}
+
+/// The server name a database's stamp records.
+///
+/// Only a missing record is `None`. A failed read, or a stamp that does not
+/// decode, is an error, so neither passes for an unstamped database.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn stamped_owner(services: &Services) -> Result<Option<ServerNameBuf>> {
+	services.db["global"]
+		.get(SERVER_NAME_KEY)
+		.await
+		.present()?
+		.as_deref()
+		.map(deserialize_from_slice)
+		.transpose()
+}
+
+fn check_owned(existing: &str, server_name: &ServerName) -> Result {
+	if server_name != existing {
+		return Err!(Database(
+			"Database belongs to {existing}; configured server name is {server_name}. Cannot \
+			 reuse."
+		));
+	}
+
+	Ok(())
+}
+
+/// Refuses a database recorded below the oldest schema version this build
+/// migrates from.
+///
+/// It runs after the fresh test, since a database no start has stamped reads as
+/// version zero.
+async fn check_supported_version(services: &Services) -> Result {
+	let discovered = recorded_version(services).await?;
+
+	if discovered < 13 {
+		return Err!(Database("Database schema version {discovered} is no longer supported"));
 	}
 
 	Ok(())
@@ -433,25 +512,9 @@ async fn check_database_version(services: &Services, foreign_lineage: bool) -> R
 /// any user from the configured server. Only a missing marker is backfilled;
 /// a failed read or a marker that does not decode refuses the start.
 async fn check_server_name(services: &Services) -> Result {
-	let server_name = &services.server.name;
-
-	let stamp = services.db["global"]
-		.get(SERVER_NAME_KEY)
-		.await
-		.present()?;
-
-	let existing: Option<&str> = stamp
-		.as_deref()
-		.map(deserialize_from_slice)
-		.transpose()?;
-
-	match existing {
+	match stamped_owner(services).await? {
 		| None => backfill_server_name(services).await,
-		| Some(existing) if existing.eq(server_name) => Ok(()),
-		| Some(existing) => Err!(Database(
-			"Database belongs to {existing}; configured server name is {server_name}. Cannot \
-			 reuse."
-		)),
+		| Some(existing) => check_owned(&existing, &services.server.name),
 	}
 }
 
@@ -474,8 +537,36 @@ async fn backfill_server_name(services: &Services) -> Result {
 			))
 		})?;
 
+	// Ahead of the name, so a start that ends between the two writes leaves a
+	// database the next start still accepts.
+	stamp_foreign_version(services).await?;
+
 	services.db["global"].insert(SERVER_NAME_KEY, server_name.as_str());
 	info!(%server_name, "Stamped server_name marker on upgraded database");
+
+	Ok(())
+}
+
+/// Claims this build's schema version on a foreign database numbered above it.
+///
+/// Once the server name is stamped, a database without a lineage key reads as
+/// this build's own, and a version above this build's would refuse every later
+/// start. The step markers still decide what runs.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn stamp_foreign_version(services: &Services) -> Result {
+	let discovered = recorded_version(services).await?;
+
+	if discovered > DATABASE_VERSION {
+		services
+			.globals
+			.db
+			.bump_database_version(DATABASE_VERSION);
+
+		info!(
+			"Database: stamped schema version {DATABASE_VERSION} over a higher discovered \
+			 version {discovered} (foreign import)."
+		);
+	}
 
 	Ok(())
 }
@@ -512,27 +603,45 @@ pub(crate) async fn fresh(services: &Services) -> Result {
 	Ok(())
 }
 
+/// Reports whether a database holds nothing a migration could act on.
+///
+/// Fresh needs no users, no room pointer, no legacy snapshot, and no other
+/// server's name stamped: a database without users that still holds state takes
+/// the migrations, and one another server owns meets the server name check.
+///
+/// # Errors
+///
+/// When a column or the stamp fails to read.
+#[cfg_attr(
+	not(test),
+	expect(
+		dead_code,
+		reason = "startup decides by it once the state migration joins the ladder"
+	)
+)]
+pub(crate) async fn is_fresh(services: &Services) -> Result<bool> {
+	if has_row(services, "userid_password").await?
+		|| has_row(services, "roomid_shortstatehash").await?
+		|| has_row(services, "shortstatehash_statediff").await?
+	{
+		return Ok(false);
+	}
+
+	let fresh = stamped_owner(services)
+		.await?
+		.is_none_or(|owner| services.server.name == *owner);
+
+	Ok(fresh)
+}
+
 /// Apply any migrations
-pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Result {
+pub(crate) async fn migrate(services: &Services) -> Result {
 	let db = &services.db;
 
 	services.server.check_running()?;
 
 	let target_version = DATABASE_VERSION;
 	let discovered = services.globals.db.database_version().await;
-
-	// Claim our schema version up front when importing a foreign database
-	// numbered above ours (e.g. Conduit at 18). Stamping only at the end would
-	// leave an aborted import unbootable: the server_name backfill has already
-	// run, so a restart no longer sees the database as foreign and the version
-	// gate refuses it. The per-step markers below remain the real idempotency
-	// gates, so an aborted import still resumes where it left off.
-	if foreign_lineage && discovered > target_version {
-		services
-			.globals
-			.db
-			.bump_database_version(target_version);
-	}
 
 	migrate_media(services).await?;
 
@@ -595,12 +704,7 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 
 	run_once(services, MIGRATE_PROFILE_KEYS, migrate_profile_keys).await?;
 
-	run_once(services, REBUILD_THREAD_SUMMARIES, async |services: &Services| {
-		rebuild_thread_summaries(services).await;
-
-		Ok(())
-	})
-	.await?;
+	run_once(services, REBUILD_THREAD_SUMMARIES, rebuild_thread_summaries).await?;
 
 	if pending(services, CLEAR_SERVERNAME_STATUS).await? {
 		clear_servername_status(services).await?;
@@ -647,9 +751,8 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 
 	services.server.check_running()?;
 
-	// A newer same-lineage database was already refused; stamping ours is safe. A
-	// foreign import above our version was already stamped down before the import
-	// ran, so this is a no-op for it.
+	// A newer database of ours was refused, so this lowers a version only under
+	// force_migration, or on a foreign database that already carried our name stamp.
 	services
 		.globals
 		.db
@@ -687,15 +790,21 @@ async fn seed_pushkeysender_pusher(services: &Services) -> Result {
 /// Rebuilds every stored thread summary, logging how many roots changed.
 ///
 /// Failed roots are logged rather than returned, so a caller stamps its marker
-/// either way.
-async fn rebuild_thread_summaries(services: &Services) {
-	let (changed, failed) = services.threads.rebuild_thread_summaries().await;
+/// over them; a failed scan of the roots fails the step, which runs again on the
+/// next boot.
+async fn rebuild_thread_summaries(services: &Services) -> Result {
+	let (changed, failed) = services
+		.threads
+		.rebuild_thread_summaries()
+		.await?;
 
 	if failed == 0 {
 		info!(roots = changed, "Rebuilt thread summaries.");
 	} else {
 		warn!(roots = changed, failed, "Rebuilt thread summaries with failed roots.");
 	}
+
+	Ok(())
 }
 
 /// Runs a pass whose work may wait on a condition outside the database.

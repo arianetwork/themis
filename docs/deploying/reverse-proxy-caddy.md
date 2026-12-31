@@ -33,22 +33,56 @@ your.server.name, your.server.name:8448 {
 
 ### Client IP source
 
-By default, password attempts and email verification requests take the
-address of the connecting peer, which is Caddy rather than the real client.
-Through the `localhost:8008` target above or the Unix socket, those requests
-are therefore not limited per client address. Other uses, such as registration
-logs, scan common forwarding headers before the peer address. If Caddy is the
-only way clients can reach Tuwunel, set
-`ip_source = "rightmost_x_forwarded_for"` in `tuwunel.toml` (or
-`TUWUNEL_IP_SOURCE=rightmost_x_forwarded_for` in Docker). This makes Tuwunel
-trust the `X-Forwarded-For` header that Caddy's `reverse_proxy` directive
-already sets, for all of these uses. The same value applies to the Unix-socket
-`reverse_proxy` target.
+Tuwunel limits how often one client IP address (the network address someone
+connects from) can try a password or request a verification email. By
+default, Tuwunel behind Caddy sees Caddy's address for these limits, not the
+client's. What that does depends on how Caddy connects:
 
-The setting only takes effect at startup, so restart Tuwunel after changing
-it.
+- With the `localhost:8008` target above or the Unix socket, those requests are
+  not limited per client address.
+- From another address, such as a separate container, all your users share one
+  limit.
 
-That's it! Just start and enable the service and you're set.
+If Caddy is the only way clients can reach Tuwunel, tell Tuwunel to read the
+client's address from the `X-Forwarded-For` header. Caddy's `reverse_proxy`
+directive already sets that header.
+
+> [!WARNING]
+> Do not set this if clients can also reach Tuwunel without going through
+> Caddy. With the setting on, a password attempt or verification email request
+> without the header is refused, and a client that connects directly can fake
+> the header.
+
+1. Add the setting in one of these two places. The same value works for the
+   Unix-socket `reverse_proxy` target.
+   - In [`tuwunel.toml`](generic.md#creating-the-tuwunel-configuration-file),
+     set `ip_source = "rightmost_x_forwarded_for"` in the `[global.http]`
+     section.
+   - In Docker, set the environment variable
+     `TUWUNEL_HTTP__IP_SOURCE=rightmost_x_forwarded_for`.
+2. Restart Tuwunel, because the setting only takes effect at startup. With the
+   packaged system service, run `sudo systemctl restart tuwunel`. With Docker
+   Compose, run `docker compose up -d` to recreate the container with the new
+   variable.
+
+Once [Caddy is running](#start-caddy), sign in with a password to check that
+sign-in works. If it fails with `Can't extract authentication rate-limit IP`,
+the request reached Tuwunel without a valid address in that header. Check that
+your client connects through Caddy and not straight to Tuwunel.
+
+The setting can also change the client address Tuwunel uses elsewhere, such as
+in registration logs. Those uses read common forwarding headers even without
+it. With the setting on:
+
+- When Caddy connects over `localhost` or the Unix socket, they keep reading
+  those headers.
+- When Caddy connects from another address, they follow the setting, unless
+  `ip_source_trusted_subnets` in `[global.http]` covers Caddy's address. Leave
+  Caddy's address out of that list so the setting applies to them.
+
+### Start Caddy
+
+Start the Caddy service and set it to start at boot:
 
 ```bash
 sudo systemctl enable --now caddy

@@ -2,14 +2,27 @@
 //!
 //! Strict streams preserve snapshot and reverse-mapping errors, and the listings
 //! of one type's state keys with their IDs yield each failure beside the entries
-//! that resolved. The remaining collection streams are intentionally best effort
-//! and omit unresolved entries.
+//! that resolved. The keyed streams keep an entry whose state key does not
+//! resolve, beside no key. The remaining collection streams are intentionally
+//! best effort and omit unresolved entries.
 
-use std::{ops::Deref, sync::Arc};
+#[cfg(test)]
+mod tests;
+
+use std::{
+	collections::HashMap,
+	convert::identity,
+	ops::{
+		Bound::{self, Excluded, Unbounded},
+		Deref,
+	},
+	sync::Arc,
+};
 
 use futures::{
-	FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future::try_join, pin_mut,
-	stream::empty,
+	FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt,
+	future::{ready, try_join},
+	stream::{empty, unfold},
 };
 use ruma::{
 	OwnedEventId, UserId,
@@ -27,7 +40,8 @@ use tuwunel_core::{
 	utils::{
 		result::{FlatOk, NotFound},
 		stream::{
-			BroadbandExt, IterStream, ReadyExt, TryBroadbandExt, TryIgnore, TryReadyExt, TryTools,
+			BroadbandExt, IterStream, ReadyExt, TryIgnore, TryReadyExt, TryTools,
+			automatic_amplification,
 		},
 	},
 };
@@ -35,11 +49,22 @@ use tuwunel_matrix::{Event, EventTypeExt, Pdu, StateKey, TypeStateKey};
 
 use crate::rooms::{
 	short::{ShortEventId, ShortStateHash, ShortStateKey},
-	state_compressor::{CompressedState, compress_state_event, parse_compressed_state_event},
+	state_compressor::{
+		CompressedState, CompressedStateEvent, compress_state_event, parse_compressed_state_event,
+	},
 	timeline::Mapped,
 };
 
 type Listing = ((Vec<StateKey>, Vec<ShortEventId>), Vec<Error>);
+
+/// How many of each event's occurrences a read leaves out.
+type Omitted = HashMap<ShortEventId, usize>;
+
+/// A snapshot entry beside its key, `None` where the key does not resolve.
+type KeyedEntry = (Option<TypeStateKey>, ShortEventId);
+
+/// Snapshot entries whose state keys one read resolves.
+type Batch = Vec<(ShortStateKey, ShortEventId)>;
 
 /// Reports whether a user was joined in a selected state snapshot.
 ///
@@ -224,72 +249,8 @@ pub async fn state_contains(
 	event_type: &StateEventType,
 	state_key: &str,
 ) -> bool {
-	let Ok(shortstatekey) = self
-		.services
-		.short
-		.get_shortstatekey(event_type, state_key)
-		.await
-	else {
-		return false;
-	};
-
-	self.state_contains_shortstatekey(shortstatehash, shortstatekey)
-		.await
-}
-
-/// Reports whether a state snapshot contains any event of one type.
-///
-/// Snapshot and state-key mapping errors are omitted by the underlying
-/// best-effort stream and can therefore produce `false`.
-#[implement(super::Service)]
-pub async fn state_contains_type(
-	&self,
-	shortstatehash: ShortStateHash,
-	event_type: &StateEventType,
-) -> bool {
-	let state_keys = self.state_keys(shortstatehash, event_type);
-
-	pin_mut!(state_keys);
-	state_keys.next().await.is_some()
-}
-
-/// Reports whether a snapshot contains a short state key.
-///
-/// The compressed snapshot is searched across every short event ID for the
-/// key. Failure to load the snapshot is treated as absence.
-#[implement(super::Service)]
-pub async fn state_contains_shortstatekey(
-	&self,
-	shortstatehash: ShortStateHash,
-	shortstatekey: ShortStateKey,
-) -> bool {
-	self.state_shortid_at(shortstatehash, shortstatekey)
+	self.state_find_shortid(shortstatehash, event_type, state_key)
 		.map(|found| found.flat_ok().is_some())
-		.await
-}
-
-/// Finds a short state key's event in a snapshot.
-///
-/// Returns `None` when the snapshot does not hold the key; a failure loading
-/// the snapshot is an error.
-#[implement(super::Service)]
-async fn state_shortid_at(
-	&self,
-	shortstatehash: ShortStateHash,
-	shortstatekey: ShortStateKey,
-) -> Result<Option<ShortEventId>> {
-	let start = compress_state_event(shortstatekey, 0);
-	let end = compress_state_event(shortstatekey, u64::MAX);
-
-	self.load_full_state(shortstatehash)
-		.map_ok(|full_state| {
-			full_state
-				.range(start..=end)
-				.next()
-				.copied()
-				.map(parse_compressed_state_event)
-				.map(at!(1))
-		})
 		.await
 }
 
@@ -376,6 +337,31 @@ async fn state_find_shortid(
 	};
 
 	self.state_shortid_at(shortstatehash, shortstatekey)
+		.await
+}
+
+/// Finds a short state key's event in a snapshot.
+///
+/// Returns `None` when the snapshot does not hold the key; a failure loading
+/// the snapshot is an error.
+#[implement(super::Service)]
+async fn state_shortid_at(
+	&self,
+	shortstatehash: ShortStateHash,
+	shortstatekey: ShortStateKey,
+) -> Result<Option<ShortEventId>> {
+	let start = compress_state_event(shortstatekey, 0);
+	let end = compress_state_event(shortstatekey, u64::MAX);
+
+	self.load_full_state(shortstatehash)
+		.map_ok(|full_state| {
+			full_state
+				.range(start..=end)
+				.next()
+				.copied()
+				.map(parse_compressed_state_event)
+				.map(at!(1))
+		})
 		.await
 }
 
@@ -484,19 +470,6 @@ pub fn state_keys<'a>(
 		})
 }
 
-/// Streams state entries removed between two snapshots.
-///
-/// Entries present in the first hash and absent from the second are returned.
-/// Failure to load either snapshot produces an empty stream.
-#[implement(super::Service)]
-#[inline]
-pub fn state_removed(
-	&self,
-	shortstatehash: pair_of!(ShortStateHash),
-) -> impl Stream<Item = (ShortStateKey, ShortEventId)> + Send + '_ {
-	self.state_added((shortstatehash.1, shortstatehash.0))
-}
-
 /// Streams state entries added between two snapshots.
 ///
 /// Entries absent from the first hash and present in the second are returned.
@@ -546,7 +519,8 @@ pub(super) fn keyed<E: Event>(pdu: E) -> Option<(TypeStateKey, E)> {
 /// Streams every resolvable PDU from a state snapshot.
 ///
 /// Snapshot, reverse-mapping, and timeline failures are silently skipped. Use
-/// [`Self::state_full_pdus_strict`] when completeness is required.
+/// [`Self::view_full_pdus_strict`] over `StateView::from(shortstatehash)` when
+/// completeness is required.
 #[implement(super::Service)]
 pub fn state_full_pdus(
 	&self,
@@ -577,19 +551,6 @@ where
 				.await
 				.ok()
 		})
-}
-
-/// Streams every PDU in a state snapshot while preserving errors.
-///
-/// Snapshot and reverse-mapping failures are emitted before any partial ID map.
-/// Timeline lookup failures are yielded for their individual entries.
-#[implement(super::Service)]
-pub fn state_full_pdus_strict(
-	&self,
-	shortstatehash: ShortStateHash,
-) -> impl Stream<Item = Result<impl Event>> + Send + '_ {
-	self.state_full_ids_strict(shortstatehash)
-		.broad_and_then(async |(_, event_id)| self.services.timeline.get_pdu(&event_id).await)
 }
 
 /// Streams short state keys and resolvable event IDs from a snapshot.
@@ -671,6 +632,103 @@ where
 		.await
 }
 
+/// Streams the resolvable event IDs of a snapshot, in its order.
+///
+/// Best effort, as [`Self::state_full_ids`] is: a snapshot that fails to load
+/// yields nothing (a debug build panics on it, as `ignore_err` does), and an
+/// entry whose event ID does not resolve is skipped.
+#[implement(super::Service)]
+pub fn state_full_event_ids(
+	&self,
+	shortstatehash: ShortStateHash,
+) -> impl Stream<Item = OwnedEventId> + Send + '_ {
+	let shorteventids = self
+		.state_full_shorteventids(shortstatehash)
+		.ignore_err();
+
+	self.services
+		.short
+		.multi_get_eventid_from_short(shorteventids)
+		.ready_filter_map(Result::ok)
+}
+
+/// Streams the resolvable event IDs of a snapshot without the member events
+/// `omit` selects.
+///
+/// Best effort, as [`Self::state_full_event_ids`] is. Each member cell whose
+/// state key is a user ID `omit` selects removes one occurrence of its event, so
+/// an entry whose key does not resolve stays even when an omitted cell names the
+/// same event.
+#[implement(super::Service)]
+pub fn state_full_event_ids_omitting_members<'a, Omit>(
+	&'a self,
+	shortstatehash: ShortStateHash,
+	omit: Omit,
+) -> impl Stream<Item = OwnedEventId> + Send + 'a
+where
+	Omit: Fn(&UserId) -> bool + Send + 'a,
+{
+	let surviving = move |omitted| {
+		self.state_full_shorteventids(shortstatehash)
+			.ignore_err()
+			.ready_scan(omitted, |omitted, shorteventid| Some(take_kept(omitted, shorteventid)))
+			.ready_filter_map(identity)
+	};
+
+	let kept = self
+		.state_keys_with_shortids(shortstatehash, &StateEventType::RoomMember)
+		.ready_filter_map(Result::ok)
+		.ready_filter(move |(state_key, _)| {
+			<&UserId>::try_from(state_key.as_str()).is_ok_and(&omit)
+		})
+		.map(at!(1))
+		.ready_fold_default(count_omitted)
+		.map(surviving)
+		.flatten_stream();
+
+	self.services
+		.short
+		.multi_get_eventid_from_short(kept)
+		.ready_filter_map(Result::ok)
+}
+
+/// Keeps an entry unless an omitted occurrence of its event remains, which the
+/// entry then uses up.
+fn take_kept(omitted: &mut Omitted, shorteventid: ShortEventId) -> Option<ShortEventId> {
+	let Some(count) = omitted
+		.get_mut(&shorteventid)
+		.filter(|count| **count > 0)
+	else {
+		return Some(shorteventid);
+	};
+
+	*count = count.saturating_sub(1);
+	None
+}
+
+/// Counts one more omitted occurrence of an event.
+fn count_omitted(mut omitted: Omitted, shorteventid: ShortEventId) -> Omitted {
+	omitted
+		.entry(shorteventid)
+		.and_modify(|count| *count = count.saturating_add(1))
+		.or_insert(1);
+
+	omitted
+}
+
+/// Streams every entry's short event ID in a snapshot, in its order.
+///
+/// A snapshot that fails to load is one error item; no entry's state key is
+/// resolved.
+#[implement(super::Service)]
+pub fn state_full_shorteventids(
+	&self,
+	shortstatehash: ShortStateHash,
+) -> impl Stream<Item = Result<ShortEventId>> + Send + '_ {
+	self.state_full_shortids(shortstatehash)
+		.map_ok(at!(1))
+}
+
 /// Streams every compressed `(short state key, short event ID)` pair.
 ///
 /// A snapshot-load failure is yielded as an error. Once loaded, the immutable
@@ -692,6 +750,89 @@ pub fn state_full_shortids(
 		.map_ok(Vec::into_iter)
 		.map_ok(IterStream::try_stream)
 		.try_flatten_stream()
+}
+
+/// Streams every entry of a snapshot beside its key, in the snapshot's order.
+///
+/// A snapshot that fails to load is one error. A key whose reverse mapping
+/// fails is `None` beside its event, never dropped, so the caller chooses its
+/// disposition.
+#[implement(super::Service)]
+pub fn state_full_keyed(
+	&self,
+	shortstatehash: ShortStateHash,
+) -> impl Stream<Item = Result<KeyedEntry>> + Send + '_ {
+	self.load_full_state(shortstatehash)
+		.map_ok(|full_state| {
+			self.keyed_batches(batches(full_state, automatic_amplification()))
+				.map(Ok)
+		})
+		.try_flatten_stream()
+}
+
+/// Streams the entries added between two snapshots beside their keys.
+///
+/// Best effort, as [`Self::state_added`] is; a key whose reverse mapping fails
+/// is `None`.
+#[implement(super::Service)]
+pub fn state_added_keyed(
+	&self,
+	shortstatehash: pair_of!(ShortStateHash),
+) -> impl Stream<Item = KeyedEntry> + Send + '_ {
+	let added = self
+		.state_added(shortstatehash)
+		.ready_chunks(automatic_amplification());
+
+	self.keyed_batches(added)
+}
+
+/// Resolves each batch's state keys in one read, keeping a key that does not
+/// resolve as `None`.
+#[implement(super::Service)]
+fn keyed_batches<'a, Batches>(
+	&'a self,
+	batches: Batches,
+) -> impl Stream<Item = KeyedEntry> + Send + 'a
+where
+	Batches: Stream<Item = Batch> + Send + 'a,
+{
+	let resolve = |batch: Batch| {
+		let shortstatekeys: Vec<_> = batch.iter().map(at!(0)).collect();
+
+		self.services
+			.short
+			.multi_get_statekey_from_short(shortstatekeys.into_iter().stream())
+			.map(Result::ok)
+			.zip(batch.into_iter().map(at!(1)).stream())
+	};
+
+	batches.flat_map(resolve)
+}
+
+/// Copies a snapshot's entries out `len` at a time, one batch per pull, so a
+/// reader never holds a copy of the whole snapshot.
+///
+/// Each batch resumes the set's ordered range after the last entry of the one
+/// before.
+fn batches(full_state: Arc<CompressedState>, len: usize) -> impl Stream<Item = Batch> + Send {
+	unfold(Unbounded, move |from: Bound<CompressedStateEvent>| {
+		let batch: Batch = full_state
+			.range((from, Unbounded))
+			.take(len)
+			.copied()
+			.map(parse_compressed_state_event)
+			.collect();
+
+		let next = batch.last().map(resume_after);
+
+		ready(next.map(|next| (batch, next)))
+	})
+}
+
+fn resume_after(
+	&(shortstatekey, shorteventid): &(ShortStateKey, ShortEventId),
+) -> Bound<CompressedStateEvent> {
+	Excluded(compress_state_event(shortstatekey, shorteventid))
 }
 
 #[implement(super::Service)]

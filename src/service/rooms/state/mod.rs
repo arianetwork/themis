@@ -4,13 +4,14 @@
 //! derived cache effects when state is forced. State snapshots themselves are
 //! encoded and reconstructed by the state compressor service.
 
+pub mod event_row;
 mod fetch_state;
 mod prune;
 mod replay;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, fmt::Write, iter::once, pin::pin, sync::Arc};
+use std::{fmt::Write, iter::once, pin::pin, sync::Arc};
 
 use async_trait::async_trait;
 /// Fetches state events through a held map of short state keys.
@@ -41,7 +42,9 @@ use ruma::{
 use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
-	Err, Error, Result, boxed, err, implement,
+	Err, Error, Result,
+	arrayvec::ArrayVec,
+	boxed, err, implement,
 	result::{AndThenRef, FlatOk, NotFound},
 	smallvec::SmallVec,
 	trace,
@@ -51,24 +54,26 @@ use tuwunel_core::{
 		hash::sha256::Digest,
 		mutex_map::Guard,
 		result::LogErr,
-		stream::{TryBroadbandExt, TryIgnore, WidebandExt, automatic_width},
+		stream::{TryBroadbandExt, TryIgnore, TryTools, WidebandExt, automatic_width},
 	},
 	warn,
 };
 use tuwunel_database::{Deserialized, Ignore, Interfix, Map, Txn};
 use tuwunel_matrix::{
 	Event, PduEvent, RoomVersionRules, StateKey, TypeStateKey,
+	pdu::MAX_AUTH_EVENTS,
 	room::state::resolution::{StateMap, auth_types_for_event},
 	room_version::{self, CreateContent},
 };
 
+use self::event_row::State;
 #[cfg(test)]
 use crate::test_utils::Fault;
 use crate::{
 	globals::Permit,
 	integrity::undecodable,
 	rooms::{
-		short::{ShortEventId, ShortStateHash, ShortStateKey},
+		short::{ShortEventId, ShortStateHash},
 		state_compressor::{
 			CompressedState, CompressedStateEvent, Delta, ShortStateInfo, StateDiff,
 			compress_state_event, state_diff,
@@ -120,6 +125,14 @@ type ForwardExtremities = SmallVec<[OwnedEventId; 1]>;
 ///
 /// A replay usually departs nobody, and rarely more than one.
 type Departed<'a> = SmallVec<[&'a UserId; 1]>;
+
+/// The auth event keys a read finds in the room's snapshot.
+///
+/// An event other than a membership names at most three.
+type AuthKeys = SmallVec<[TypeStateKey; 3]>;
+
+/// The short event IDs beside [`AuthKeys`], at most an event's auth events.
+type AuthShortIds = ArrayVec<ShortEventId, MAX_AUTH_EVENTS>;
 
 /// A local event's state, prepared ahead of the event's write.
 ///
@@ -183,7 +196,7 @@ impl crate::Service for Service {
 	}
 
 	#[tracing::instrument(level = "debug", skip(self))]
-	async fn clear_cache(&self) { self.db.roomid_version.clear().await; }
+	async fn clear_cache(&self) { self.db.roomid_version.clear_logged().await; }
 
 	async fn memory_usage(&self, out: &mut (dyn Write + Send)) -> Result {
 		let mutex = self.mutex.len();
@@ -424,20 +437,26 @@ pub(crate) async fn prepare_event_state(
 	Ok((shorteventid, shortstatehash))
 }
 
-/// Stages an event's association with the snapshot before it.
+/// Stages an event's association with the snapshot before it and, when
+/// recorded, the one after it.
 ///
 /// The caller commits the returned write, so the association becomes visible
-/// together with the write's other staged rows.
+/// together with the write's other staged rows. A row with no after-state is
+/// the bare 8 bytes.
 #[implement(Service)]
 pub(crate) fn stage_event_state(
 	&self,
 	mut txn: Txn,
 	shorteventid: ShortEventId,
-	shortstatehash: ShortStateHash,
+	before: ShortStateHash,
+	after: Option<ShortStateHash>,
 ) -> Txn {
-	let association = &self.db.shorteventid_shortstatehash;
+	txn.insert_raw(
+		&self.db.shorteventid_shortstatehash,
+		shorteventid.to_be_bytes(),
+		State { before, after }.encode(),
+	);
 
-	txn.insert_raw(association, shorteventid.to_be_bytes(), shortstatehash.to_be_bytes());
 	txn
 }
 
@@ -700,7 +719,7 @@ fn stage_state_rows(
 	delta: Option<(ShortStateHash, StateDiff)>,
 ) -> Txn {
 	let txn = match before {
-		| Some(before) => self.stage_event_state(txn, shorteventid, before),
+		| Some(before) => self.stage_event_state(txn, shorteventid, before, None),
 		| None => txn,
 	};
 
@@ -785,8 +804,11 @@ pub fn stage_room_state(
 /// Fetches the auth events required from a room's current state.
 ///
 /// The required state keys are derived from the proposed event and room
-/// authorization rules. A room without current state yields an empty map, and
-/// missing short-key mappings or stored PDUs are omitted.
+/// authorization rules, each read by one point lookup in the room's current
+/// snapshot. A room without current state yields an empty map. A key never
+/// interned, a cell absent from the state, an unmapped event or a missing PDU
+/// is omitted, and any other failed read is an error; an event requiring no key
+/// reads nothing past the pointer.
 #[implement(Service)]
 #[expect(clippy::too_many_arguments)]
 #[tracing::instrument(skip(self, content), level = "debug")]
@@ -812,34 +834,21 @@ where
 		return Ok(StateMap::new());
 	};
 
-	let sauthevents: HashMap<ShortStateKey, TypeStateKey> =
+	let (state_keys, event_ids): (AuthKeys, AuthShortIds) =
 		auth_types_for_event(kind, sender, state_key, content, auth_rules, include_create)?
 			.into_iter()
 			.try_stream()
-			.broad_and_then(async |(event_type, state_key): TypeStateKey| {
+			// Serial, so later reads reuse the snapshot an earlier read loaded.
+			.try_filter_map(async |key: TypeStateKey| {
 				self.services
-					.short
-					.get_shortstatekey(&event_type, &state_key)
+					.state_accessor
+					.state_get_shortid(shortstatehash, &key.0, &key.1)
 					.await
-					.map(|sstatekey| (sstatekey, (event_type, state_key)))
+					.map(|shorteventid| (key, shorteventid))
 					.optional()
 			})
-			.ready_try_filter_map(Result::Ok)
-			.try_collect()
+			.try_unzip()
 			.await?;
-
-	let matching_state: Vec<_> = self
-		.services
-		.state_accessor
-		.state_full_shortids(shortstatehash)
-		.ready_try_filter_map(|(shortstatekey, shorteventid)| {
-			Ok(sauthevents
-				.get(&shortstatekey)
-				.map(move |(ty, sk)| ((ty, sk), shorteventid)))
-		})
-		.try_collect()
-		.await?;
-	let (state_keys, event_ids): (Vec<_>, Vec<_>) = matching_state.into_iter().unzip();
 
 	self.services
 		.short
@@ -851,11 +860,11 @@ where
 				.optional()
 		})
 		.ready_try_filter_map(Result::Ok)
-		.broad_and_then(async |((ty, sk), event_id): ((&_, &_), OwnedEventId)| {
+		.broad_and_then(async |(key, event_id): (TypeStateKey, OwnedEventId)| {
 			self.services
 				.timeline
 				.get_pdu(&event_id)
-				.map_ok(|pdu| ((ty.clone(), sk.clone()), pdu))
+				.map_ok(|pdu| (key, pdu))
 				.await
 				.optional()
 		})
@@ -1282,14 +1291,35 @@ pub async fn pdu_shortstatehash(&self, event_id: &EventId) -> Result<ShortStateH
 /// Returns the state hash recorded for a short event ID.
 ///
 /// This is the direct lookup used after an event ID has already been shortened.
+/// A row that also records the state after the event returns the state before
+/// it.
 pub async fn get_shortstatehash(&self, shorteventid: ShortEventId) -> Result<ShortStateHash> {
-	const BUFSIZE: usize = size_of::<ShortEventId>();
+	self.get_event_state(shorteventid)
+		.map_ok(|state| state.before)
+		.await
+}
+
+/// Returns the states recorded for a short event ID: the one before it and,
+/// when recorded, the one after it.
+///
+/// The row is read once and decoded in place, and a missing row stays not
+/// found, so a caller can tell an event never recorded from a damaged row.
+///
+/// # Errors
+///
+/// Not found when the event has no row. A row is an error unless it is 8 bytes,
+/// or 17 bytes with `0xFF` at offset 8.
+#[implement(Service)]
+pub fn get_event_state(
+	&self,
+	shorteventid: ShortEventId,
+) -> impl Future<Output = Result<State>> + Send {
+	const KEY_LEN: usize = size_of::<ShortEventId>();
 
 	self.db
 		.shorteventid_shortstatehash
-		.aqry::<BUFSIZE, _>(&shorteventid)
-		.await
-		.deserialized()
+		.aqry::<KEY_LEN, _>(&shorteventid)
+		.map(|row| row.and_then_ref(|row| State::decode(row)))
 }
 
 /// Deletes a room's current state-hash mapping and its stored version.

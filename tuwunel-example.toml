@@ -1364,6 +1364,19 @@
 #
 #statekeyshort_capacity = varies by system
 
+# Entry count that sizes the RocksDB block cache pool shared by the
+# `roomcellposition_shorteventid`, `roomgroupcellposition_shorteventid`,
+# `roomposition_changedcells` and `shortstatehash_statemeta` column
+# families: each room's state by version, the cells each version
+# changed, and each version's metadata.
+#
+# The pool's capacity is in bytes, not entries: it is this count times an
+# internal estimate of one entry's key and value size, multiplied by
+# `cache.capacity_modifier` and rounded up to a whole MiB. Scaled by your
+# CPU core count by default.
+#
+#state_capacity = varies by system
+
 # Maximum number of entries in the RocksDB block cache for the
 # `servernameevent_data` column family: outbound federation events
 # (PDUs and EDUs) queued for delivery, keyed by destination server
@@ -1891,6 +1904,28 @@
 # reloadable: yes
 #
 #limit_inbound_federation_key_queries_to_shared_rooms = false
+
+# Lists local accounts whose cross-signing keys nobody can replace.
+#
+# For each full user ID listed, the server refuses any upload that would
+# change a stored master, self-signing or user-signing key, and any
+# approval of a cross-signing reset. The account's password, an
+# appservice's access and an admin's approval do not override this.
+# First-time setup and verifying new devices still work.
+#
+# A user who loses their recovery key stays without a way to reset their
+# identity until the operator removes the ID from this list and reloads
+# the configuration. Key backups and secret storage are not protected: a
+# client may delete both before its reset is refused, and recovery is
+# then lost while the identity remains.
+#
+# An ID of another server is an error. A misspelt name is not detected
+# and protects nobody.
+#
+# reloadable: yes
+# example: ["@alice:example.com"]
+#
+#cross_signing_protected_users = []
 
 
 ################################################################################
@@ -4502,6 +4537,21 @@
 # reloadable: yes
 #
 #suppress_when_active = false
+
+# Clears the sender's unread counts in every thread of a room when they
+# send an event to that room.
+#
+# Set this to false to have a user of this server clear only the timeline
+# the event belongs to: the main timeline, or the one thread it replies
+# in. Unread replies in the other threads then stay unread until the user
+# reads or writes there, or leaves the room. A client without per-thread
+# counts, which includes every sliding sync client, sees those replies in
+# the room's count until then. The server also keeps records for each
+# thread a user has written in, and reads them on every legacy sync.
+#
+# reloadable: yes
+#
+#send_clears_threads = true
 
 # Seconds an unread notification waits before an email pusher mails it.
 #

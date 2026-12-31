@@ -38,6 +38,7 @@ use crate::{
 	test_utils::{fixture, open_server, readonly_server},
 };
 
+mod manifold;
 mod namespace;
 
 type Counts = [u64; SHAPES.len()];
@@ -46,7 +47,7 @@ type Contents = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
 const EVENTS: (&str, &str) = ("eventid_shorteventid", "shorteventid_eventid");
 const STATEKEYS: (&str, &str) = ("statekey_shortstatekey", "shortstatekey_statekey");
 
-// Spans several `CACHE_BATCH` deletion batches.
+// Spans several `KEYS_PER_BATCH` deletion batches.
 const CACHED: RangeInclusive<u64> = 1000..=1199;
 
 const SPACE: &[u8] = b"!space:example.org";
@@ -902,8 +903,6 @@ async fn check_findings_agree_with_verification_on_seeded_damage() -> Result {
 	db["pduid_pdu"].insert(&words(&[77, 5]), b"{}");
 	db["roomid_shortroomid"].insert(b"!unreadable:example.org", [1, 2, 3]);
 	let residue = agreed(services, &[Shape::UnreachableState, Shape::PurgeResidue]).await?;
-	let sample =
-		|shape, identity: &[u8], reason| Sample { shape, identity: identity.into(), reason };
 
 	assert!(uncertain(&residue, Shape::PurgeResidue), "purge residue is unproven");
 	assert_eq!(
@@ -1003,6 +1002,10 @@ async fn check_findings_agree_with_verification_on_seeded_damage() -> Result {
 	}
 
 	Ok(())
+}
+
+fn sample(shape: Shape, identity: &[u8], reason: Reason) -> Sample {
+	Sample { shape, identity: identity.into(), reason }
 }
 
 #[tokio::test]

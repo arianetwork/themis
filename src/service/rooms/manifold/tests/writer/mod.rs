@@ -1,0 +1,158 @@
+//! The writer tests share these helpers.
+//!
+//! They write an oracle's versions through the manifold's row emitter and
+//! check them through its reads.
+
+use futures::future::lazy;
+use ruma::{RoomId, events::StateEventType};
+use tuwunel_core::{Error, Result, itertools::Itertools};
+use tuwunel_database::Txn;
+use tuwunel_matrix::ShortEventId;
+
+use super::{
+	oracle::{Edit, Oracle, STATE_KEYS, TYPES},
+	reads_match,
+};
+use crate::{
+	Services,
+	rooms::manifold::{At, Change, Put, Row, Service, Version, version_rows},
+	test_utils::ExpectedRow,
+};
+
+const MAIN: &str = "roomcellposition_shorteventid";
+const SIDE: &str = "roomgroupcellposition_shorteventid";
+const INDEX: &str = "roomposition_changedcells";
+const META: &str = "shortstatehash_statemeta";
+
+/// Writes a version's rows in one write of its own.
+///
+/// The rows come from the writer's emitter, so a read of them checks it.
+pub(crate) fn write_rows(services: &Services, room_id: &RoomId, at: At, changes: &[Change]) {
+	let rows = version_rows(room_id, at, changes);
+
+	services
+		.manifold
+		.stage_rows(services.db.txn(), rows)
+		.execute();
+}
+
+/// Asserts every version an oracle holds resolves and reads as the oracle says.
+///
+/// Each handle's meta row resolves as the oracle places it, and every read of
+/// it, of every type and of every cell the oracle can name, matches.
+pub(crate) async fn assert_versions(manifold: &Service, oracle: &Oracle) -> Result {
+	let room_id = oracle.room_id();
+
+	for handle in oracle.handles() {
+		let resolved = manifold.resolve(handle).await?;
+
+		assert_eq!(resolved, Some(version(oracle, handle)), "{room_id}'s {handle} resolves");
+
+		let cells = TYPES.into_iter().cartesian_product(STATE_KEYS);
+
+		reads_match(manifold, oracle, handle, cells).await?;
+	}
+
+	Ok(())
+}
+
+/// Returns the version an oracle expects a handle to resolve to.
+///
+/// The oracle derives it from its own history, not from the stored meta row.
+pub(crate) fn version(oracle: &Oracle, handle: u64) -> Version {
+	Version {
+		room_id: oracle.room_id().to_owned(),
+		at: oracle.at(handle),
+	}
+}
+
+/// Points a room's state at a handle, under its state lock.
+///
+/// The pointer is written alone, whatever rows the handle names.
+pub(crate) async fn point(services: &Services, room_id: &RoomId, handle: u64) {
+	let state_lock = services.state.mutex.lock(room_id).await;
+
+	services
+		.state
+		.set_room_state(room_id, handle, &state_lock);
+}
+
+/// Lists the rows a version writes, with their maps' names, for a batch probe.
+///
+/// The rows come from the writer's own emitter, so a probe expects exactly what
+/// a stage of the version writes.
+pub(crate) fn expected_rows(room_id: &RoomId, at: At, changes: &[Change]) -> Vec<ExpectedRow> {
+	version_rows(room_id, at, changes)
+		.map(expected)
+		.collect()
+}
+
+/// Draws a position from the global counter for a version a test writes
+/// itself.
+///
+/// A fixture's counter starts low and rows written directly do not move it, so
+/// a later stage would otherwise draw positions below the test's versions.
+pub(crate) fn position(services: &Services) -> u64 { *services.globals.next_count() }
+
+/// Commits a write on its first poll.
+///
+/// The probe helpers arm their watchers before they poll the write, so its
+/// commit notifies them.
+pub(crate) fn executed(txn: Txn) -> impl Future<Output = Result> {
+	lazy(|_| {
+		txn.execute();
+
+		Ok(())
+	})
+}
+
+/// Reads one cell at a stored handle.
+///
+/// An absent cell reads as `None`; a handle with no meta row panics, and a
+/// failed read is an error.
+pub(crate) async fn get(
+	manifold: &Service,
+	handle: u64,
+	kind: &str,
+	state_key: &str,
+) -> Result<Option<ShortEventId>> {
+	let version = resolved(manifold, handle).await?;
+
+	manifold
+		.version_get(&version, &StateEventType::from(kind), state_key)
+		.await
+}
+
+/// Resolves a stored handle, which must have a meta row.
+///
+/// A failed read is an error; a handle with no meta row panics, since the test
+/// wrote the version it names.
+pub(crate) async fn resolved(manifold: &Service, handle: u64) -> Result<Version> {
+	let version = manifold.resolve(handle).await?;
+
+	Ok(version.expect("the handle has a meta row"))
+}
+
+pub(crate) fn chain_of(mut oracle: Oracle, position: u64, edits: &[Edit]) -> Oracle {
+	oracle.chain(position, edits);
+	oracle
+}
+
+pub(crate) fn side_of(mut oracle: Oracle, position: u64, parent: u64, edits: &[Edit]) -> Oracle {
+	oracle.side(position, parent, edits);
+	oracle
+}
+
+pub(crate) fn is_inconsistent(error: &Error) -> bool {
+	matches!(error, Error::InconsistentRoomState(..))
+}
+
+fn expected(put: Put) -> ExpectedRow {
+	match put {
+		| Put::Main(Row { key, value }) => (MAIN, key, Some(value.to_vec())),
+		| Put::Side(Row { key, value }) => (SIDE, key, Some(value.to_vec())),
+		| Put::Index(Row { key, value }) => (INDEX, key, Some(value.to_vec())),
+		| Put::Meta(Row { key, value }) => (META, key, Some(value.to_vec())),
+		| Put::Tail(Row { key, value }) => (META, key, Some(value.to_vec())),
+	}
+}

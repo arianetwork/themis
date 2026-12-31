@@ -4,16 +4,19 @@ mod evict;
 mod push;
 
 use std::{
-	iter::once,
+	iter::{from_fn, once},
 	pin::pin,
-	sync::{Arc, OnceLock},
+	sync::{
+		Arc, OnceLock, Weak,
+		atomic::{AtomicU64, Ordering},
+	},
 	task::{Wake, Waker},
 	time::Duration,
 };
 
 use ruma::{
-	DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId,
-	RoomId, UserId,
+	CanonicalJsonObject, DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
+	OwnedRoomId, OwnedUserId, RoomId, UserId,
 	api::push_gateway::send_event_notification::v1::NotificationPriority,
 	device_id, event_id,
 	events::{
@@ -28,8 +31,9 @@ use ruma::{
 	push::{Action, HighlightTweakValue, RuleKind, Ruleset, SoundTweakValue, Tweak},
 	room_id, user_id,
 };
-use serde_json::{from_value, json, to_value};
-use tokio::time::timeout;
+use serde::Deserialize;
+use serde_json::{Value as JsonValue, from_value, json, to_value};
+use tokio::{sync::oneshot::channel, time::timeout};
 use tuwunel_core::{Result, config::Figment};
 use tuwunel_database::{
 	Deserialized, Ignore, IgnoreAll, Interfix, Json, SEP, deserialize_from_slice,
@@ -41,7 +45,10 @@ use super::{Data, ExtractRelatesTo, Notified, notification::UNTHREADED, send::pr
 use crate::{
 	Services,
 	rooms::read_receipt::PrivateRead,
-	test_utils::{Redaction, alice, fixture, invite, poll_once, redact, released_after, send},
+	test_utils::{
+		Redaction, alice, fixture, invite, pdu_json, poll_once, redact, released_after, send,
+		with_state_key,
+	},
 };
 
 /// The pushkey these tests queue suppressed pushes under.
@@ -49,6 +56,9 @@ const PUSHKEY: &str = "pushkey";
 
 /// Long enough for an append, short enough to fail a deadlock quickly.
 const APPEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Enough commits for some lookup to straddle one.
+const READ_ROUNDS: usize = 5_000;
 
 /// What a watcher saw when the write carrying its key first notified it.
 #[derive(Debug)]
@@ -399,6 +409,69 @@ async fn an_append_resets_its_senders_counts_in_the_events_write() -> Result {
 	Ok(())
 }
 
+/// With `push.send_clears_threads` off, a local user's reply resets its thread
+/// alone, while a leave, a knock or a remote user's reply resets every thread.
+///
+/// The user's stamp for the thread is what the narrower reset leaves. A remote
+/// user's would never be deleted, and one outside the room has no thread to read.
+#[tokio::test]
+async fn a_remote_or_departing_sender_leaves_no_thread_stamp() -> Result {
+	let config = Figment::new().merge(("push.send_clears_threads", false));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let (room, local) = (room_id!("!reply:localhost"), alice());
+	let remote = user_id!("@remote:example.org");
+
+	invite(services, room, local, user_id!("@member:localhost")).await?;
+
+	let state_lock = services.state.mutex.lock(room).await;
+	let root = json!({ "msgtype": "m.text", "body": "Root" });
+	let root = send(services, room, local, root, &state_lock).await?;
+
+	let reply = |event_id: &EventId, sender: &UserId| thread_reply(event_id, room, sender, &root);
+	let member = |event_id: &EventId, membership: &str| {
+		let content = json!({ "membership": membership });
+		let event = pdu_json(event_id, room, local, "m.room.member", &content);
+
+		with_state_key(event, local.as_str())
+	};
+
+	for (sender, event, stamped) in [
+		(local, reply(event_id!("$local:localhost"), local), true),
+		(remote, reply(event_id!("$remote:example.org"), remote), false),
+		(local, member(event_id!("$leave:localhost"), "leave"), false),
+		(local, reply(event_id!("$again:localhost"), local), true),
+		(local, member(event_id!("$knock:localhost"), "knock"), false),
+	] {
+		let json = CanonicalJsonObject::deserialize(&event)?;
+		let pdu: PduEvent = from_value(event)?;
+
+		services
+			.timeline
+			.append_pdu(&pdu, json, once(pdu.event_id.as_ref()), None, &state_lock)
+			.await?;
+
+		let stamps = services
+			.pusher
+			.thread_last_notification_reads(sender, room)
+			.await;
+
+		assert_eq!(stamps.contains_key(&root), stamped, "{sender}'s stamp for the thread");
+	}
+
+	Ok(())
+}
+
+fn thread_reply(event_id: &EventId, room: &RoomId, sender: &UserId, root: &EventId) -> JsonValue {
+	let relation = json!({ "rel_type": "m.thread", "event_id": root });
+	let content = json!({ "msgtype": "m.text", "body": "Reply", "m.relates_to": relation });
+
+	pdu_json(event_id, room, sender, "m.room.message", &content)
+}
+
 /// A reset waits for the notification counter lock, for the whole room or one
 /// thread, and stamps a count taken after it acquired the lock.
 ///
@@ -446,6 +519,146 @@ async fn a_reset_waits_for_the_notification_lock() -> Result {
 	}
 
 	Ok(())
+}
+
+/// A main-timeline read leaves the notifications of the room's threads unread.
+///
+/// A thread's own read covers them, and so does an unthreaded one, also once a
+/// main-timeline read has followed it.
+#[tokio::test]
+async fn a_main_timeline_read_leaves_thread_notifications_unread() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let pusher = &services.pusher;
+	let (user, room, root) = (user(), room(), root_a());
+	let reply = thread_reply(event_id!("$reply:example.org"), room, alice(), root);
+	let reply: PduEvent = from_value(reply)?;
+	let message = pdu("m.room.message")?;
+
+	let position = || *services.globals.next_count();
+	let receipt = async |thread: ReceiptThread| {
+		pusher
+			.reset_notification_counts_for_thread(user, room, None, &thread)
+			.await;
+	};
+
+	let read = async |count: u64| {
+		let message = pusher
+			.notification_read(user, &message, count)
+			.await;
+
+		let reply = pusher
+			.notification_read(user, &reply, count)
+			.await;
+
+		(message, reply)
+	};
+
+	let first = position();
+
+	receipt(ReceiptThread::Unthreaded).await;
+
+	let second = position();
+
+	receipt(ReceiptThread::Main).await;
+
+	let third = position();
+
+	assert_eq!(read(first).await, (true, true), "the unthreaded read covers both");
+	assert_eq!(read(second).await, (true, false), "the main-timeline read covers no thread");
+	assert_eq!(read(third).await, (false, false), "neither is read ahead");
+
+	receipt(ReceiptThread::Thread(root.to_owned())).await;
+
+	assert_eq!(read(third).await, (false, true), "the thread's read covers its reply");
+
+	receipt(ReceiptThread::Unthreaded).await;
+
+	assert_eq!(read(third).await, (true, true), "a later unthreaded read covers both");
+
+	Ok(())
+}
+
+/// A reply its thread's read covers stays read while an unthreaded read, which
+/// deletes that thread's stamp, commits.
+///
+/// Another thread asks over and over whether the reply is read, so that some of
+/// its lookups straddle such a commit.
+#[tokio::test]
+async fn a_read_reply_stays_read_through_an_unthreaded_read() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let reply = thread_reply(event_id!("$reply:example.org"), room(), alice(), root_a());
+	let reply: PduEvent = from_value(reply)?;
+	let position = Arc::new(AtomicU64::new(0));
+	let (started, reading) = channel();
+	let receipt = async |thread: ReceiptThread| {
+		services
+			.pusher
+			.reset_notification_counts_for_thread(user(), room(), None, &thread)
+			.await;
+	};
+
+	receipt(ReceiptThread::Unthreaded).await;
+
+	let reader = services.server.runtime().spawn_blocking({
+		let (services, position) = (services.clone(), Arc::downgrade(&position));
+
+		move || {
+			started.send(()).ok();
+			first_unread(&services, &reply, &position)
+		}
+	});
+
+	reading.await.expect("the reader starts");
+
+	for _ in 0..READ_ROUNDS {
+		let reply_position = *services.globals.next_count();
+
+		receipt(ReceiptThread::Thread(root_a().to_owned())).await;
+		receipt(ReceiptThread::Main).await;
+		position.store(reply_position, Ordering::Release);
+
+		receipt(ReceiptThread::Unthreaded).await;
+	}
+
+	drop(position);
+
+	assert_eq!(reader.await?, None, "a read reply was reported unread at this position");
+
+	Ok(())
+}
+
+/// Asks whether the reply is read until it is not, and returns that position.
+///
+/// The test publishes a position only once the reply is read at it. The search
+/// ends with `None` when the test drops the position, however the test ends.
+fn first_unread(
+	services: &Services,
+	reply: &PduEvent,
+	position: &Weak<AtomicU64>,
+) -> Option<u64> {
+	let published = || {
+		position
+			.upgrade()
+			.map(|position| position.load(Ordering::Acquire))
+	};
+
+	let read = |&position: &u64| {
+		let read = services
+			.pusher
+			.notification_read(user(), reply, position);
+
+		services.server.runtime().block_on(read)
+	};
+
+	from_fn(published).find(|position| !read(position))
 }
 
 /// A self-membership update resets its sender's counts through itself, and

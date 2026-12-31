@@ -1,6 +1,7 @@
 use std::{
 	borrow::Cow,
 	future::Ready,
+	io::{Error as IoError, ErrorKind as IoErrorKind},
 	iter::empty,
 	panic::{AssertUnwindSafe, catch_unwind},
 	pin::Pin,
@@ -35,9 +36,9 @@ use crate::{
 		math::usize_from_f64,
 		set::{
 			difference_sorted_stream2, intersection, intersection_sorted,
-			intersection_sorted_stream2, union_sorted_stream2_by,
+			intersection_sorted_stream2, overlay_sorted_stream2_by, union_sorted_stream2_by,
 		},
-		stream::TryTools,
+		stream::{TryIgnore, TryTools},
 		sys::page_size,
 		time::{now, parse_retry_after, pretty, until, until_token, whole_seconds},
 		two_phase_counter::Counter,
@@ -48,6 +49,10 @@ use crate::{
 type CounterCallback = Box<dyn Fn(u64) -> Result + Send + Sync>;
 
 type Observations<T> = Arc<Mutex<Vec<T>>>;
+
+type OverlayEntry = Result<(&'static str, Option<u8>), &'static str>;
+
+type Overlaid = Result<(&'static str, u8), &'static str>;
 
 #[test]
 fn increment_none() {
@@ -548,6 +553,44 @@ async fn set_union_sorted_stream2_by() {
 	assert_eq!(merged, &[("aaa", 1), ("aaa", 0), ("aaa", 0)]);
 }
 
+#[tokio::test]
+async fn set_overlay_sorted_stream2_by() {
+	let base = [Ok(("a", Some(1))), Ok(("c", Some(1))), Ok(("e", Some(1)))];
+	let top = [Ok(("b", Some(2))), Ok(("c", None)), Ok(("e", Some(2))), Ok(("f", None))];
+
+	assert_eq!(
+		overlaid(base, top).await,
+		[Ok(("a", 1)), Ok(("b", 2)), Ok(("e", 2))],
+		"the top wins an equal key, its absent entry hides the key, and no absent entry is \
+		 yielded",
+	);
+
+	let base = [Ok(("a", Some(1))), Err("base"), Ok(("c", Some(1))), Ok(("e", Some(1)))];
+	let top = [Err("top"), Ok(("b", Some(2))), Ok(("c", None)), Ok(("e", Some(2)))];
+
+	assert_eq!(
+		overlaid(base, top).await,
+		[Err("top"), Ok(("a", 1)), Err("base"), Ok(("b", 2)), Ok(("e", 2))],
+		"an error from either stream passes where it stands",
+	);
+
+	assert_eq!(
+		overlaid([Err("base")], [Err("top")]).await,
+		[Err("base"), Err("top")],
+		"two errors at the heads both pass, the base's first",
+	);
+}
+
+async fn overlaid<Base, Top>(base: Base, top: Top) -> Vec<Overlaid>
+where
+	Base: IntoIterator<Item = OverlayEntry, IntoIter: Send>,
+	Top: IntoIterator<Item = OverlayEntry, IntoIter: Send>,
+{
+	overlay_sorted_stream2_by(base.into_iter().stream(), top.into_iter().stream(), Ord::cmp)
+		.collect()
+		.await
+}
+
 #[test]
 fn page_size_is_nonzero() {
 	let val = page_size().expect("Failed to get system page size");
@@ -796,4 +839,33 @@ fn retry_after_reads_seconds_and_dates_from_now() {
 	assert!(parse("Fri, 31 Dec 9999 23:59:59 GMT").is_some_and(|wait| wait > millennium));
 	assert_eq!(parse("Sun, 06 Nov 1994 08:49:37 GMT"), Some(Duration::ZERO));
 	assert_eq!(parse("soon"), None);
+}
+
+/// Only a record that does not decode is left out; a storage error stays in
+/// its place.
+///
+/// A corrupt block is no transient error, so both kinds are among the items: a
+/// caller must fail on either.
+#[tokio::test]
+async fn ignore_undecodable_keeps_storage_errors() {
+	let undecodable = || Error::SerdeDe("a damaged record".into());
+	let storage = |kind: IoErrorKind| Error::from(IoError::from(kind));
+	let items = [
+		Ok(1),
+		Err(undecodable()),
+		Ok(2),
+		Err(storage(IoErrorKind::InvalidData)),
+		Err(storage(IoErrorKind::Interrupted)),
+		Ok(3),
+	];
+
+	let kept: Vec<_> = items
+		.into_iter()
+		.stream()
+		.ignore_undecodable()
+		.map(|item: Result<u8>| item.map_err(|error| error.is_io()))
+		.collect()
+		.await;
+
+	assert_eq!(kept, [Ok(1), Ok(2), Err(true), Err(true), Ok(3)]);
 }

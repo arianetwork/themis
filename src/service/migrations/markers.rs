@@ -25,6 +25,8 @@ use tuwunel_core::{
 };
 use tuwunel_database::{Database, Handle, Map, Txn, keyval::ValBuf};
 
+#[cfg(test)]
+use super::manifold;
 use super::{
 	ADOPT_ACCOUNT_STATUS, ADOPT_EMAIL_BINDINGS, ADOPT_MODERATION, CLEAR_SERVERNAME_STATUS,
 	CLEAR_STATE_LOCAL_ERROR_MEMOS, FIX_BAD_DOUBLE_SEPARATOR, FIX_HASHED_SENTINEL_PASSWORDS,
@@ -172,6 +174,9 @@ pub(crate) static REGISTRY: &[&Marker] = &[
 	prev_content::MARKER,
 	import_conduit_profiles::MARKER,
 	SEED_PUSHKEYSENDER_PUSHER,
+	// Test builds only: a release that knew it would boot a migrated store it cannot read.
+	#[cfg(test)]
+	manifold::MARKER,
 ];
 
 /// Lists every marker a build without the namespace stamps as a loose `global`
@@ -310,14 +315,6 @@ pub(crate) fn unknown(
 /// # Errors
 ///
 /// Any failed read other than a missing key.
-#[cfg_attr(
-	not(test),
-	expect(
-		dead_code,
-		reason = "the state migration's commit composes it, live once the migration step is \
-		          public"
-	)
-)]
 pub(crate) async fn translate(db: &Database, txn: Txn) -> Result<Txn> {
 	LOOSE
 		.iter()

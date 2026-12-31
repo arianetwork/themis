@@ -3,7 +3,9 @@
 //! The service stores encrypted session keys by user, backup version, room, and session. Backup
 //! metadata and change tags are maintained alongside the key rows for client synchronization.
 
-use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, module_path, sync::Arc};
+use std::{
+	borrow::Cow, cmp::Ordering, collections::BTreeMap, fmt::Debug, module_path, sync::Arc,
+};
 
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, future::try_join};
 use http::StatusCode;
@@ -15,22 +17,25 @@ use ruma::{
 	},
 	serde::Raw,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
 	Err, Result, err, implement,
-	result::NotFound,
+	result::{LogErr, NotFound},
 	utils::{
 		BoolExt, MutexMap,
-		stream::{ReadyExt, TryIgnore, TryReadyExt},
+		stream::{TryIgnore, TryReadyExt},
 	},
+	warn,
 };
-use tuwunel_database::{Deserialized, Ignore, Interfix, Json, Map};
+use tuwunel_database::{Deserialized, Ignore, Interfix, Json, Map, Txn};
 
 type Key<'a> = (&'a RoomId, &'a str, &'a Raw<KeyBackupData>);
+type SessionKey<'a> = (&'a UserId, &'a str, &'a RoomId, &'a str);
 type StoredKey<'a> = (Ignore, Ignore, &'a RoomId, &'a str);
-type StoredKeyVal<'a> = (StoredKey<'a>, Raw<KeyBackupData>);
-type StoredRoomKeyVal<'a> = ((Ignore, Ignore, Ignore, &'a str), Raw<KeyBackupData>);
+type StoredKeyVal<'a> = StoredRow<StoredKey<'a>>;
+type StoredRoomKeyVal<'a> = StoredRow<(Ignore, Ignore, Ignore, &'a str)>;
+type StoredRow<Key> = (Key, Raw<KeyBackupData>);
 type VersionKey<'a> = (&'a UserId, &'a str);
 type Rooms = BTreeMap<OwnedRoomId, RoomKeyBackup>;
 type Sessions = BTreeMap<String, Raw<KeyBackupData>>;
@@ -117,9 +122,8 @@ pub async fn create_backup(
 
 /// Deletes a backup version and its stored session keys; returns whether the user ever had it.
 ///
-/// The metadata goes before the version's key rows are scanned, and unreadable key rows are
-/// skipped. The change tag survives the deletion, so a retry returns true and finishes any
-/// interrupted cleanup.
+/// The metadata goes before the version's key rows are scanned, and a scan that fails is logged. The
+/// change tag survives the deletion, so a retry returns true and finishes any interrupted cleanup.
 #[implement(Service)]
 pub async fn delete_backup(&self, user_id: &UserId, version: &str) -> bool {
 	let _backup_lock = self.mutex.lock(user_id).await;
@@ -130,18 +134,36 @@ pub async fn delete_backup(&self, user_id: &UserId, version: &str) -> bool {
 
 	self.db.backupid_algorithm.del((user_id, version));
 
-	let key = (user_id, version, Interfix);
-
-	self.db
-		.backupkeyid_backup
-		.keys_prefix_raw(&key)
-		.ignore_err()
-		.ready_for_each(|outdated_key| {
-			self.db.backupkeyid_backup.remove(outdated_key);
-		})
-		.await;
+	self.remove_keys(&(user_id, version, Interfix))
+		.await
+		.log_err()
+		.ok();
 
 	existed
+}
+
+/// Removes every session key row under a prefix.
+///
+/// Each row is removed as the scan reaches it, and nothing rolls back.
+///
+/// # Errors
+///
+/// Returns the storage error if the scan fails, with the rows before it removed.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn remove_keys<Prefix>(&self, prefix: &Prefix) -> Result
+where
+	Prefix: Serialize + Debug + Sync,
+{
+	let keys = &self.db.backupkeyid_backup;
+
+	keys.keys_prefix_raw(prefix)
+		.ready_try_for_each(|key| {
+			keys.remove(key);
+
+			Ok(())
+		})
+		.await
 }
 
 /// Replaces a backup version's metadata and advances its change tag.
@@ -457,7 +479,12 @@ pub async fn get_etag(&self, user_id: &UserId, version: &str) -> Result<u64> {
 /// Loads every session key in a backup version, grouped by room.
 ///
 /// Session identifiers map to their raw key backup data within each room. Answers
-/// `M_NOT_FOUND` when the version does not exist. Unreadable rows are omitted.
+/// `M_NOT_FOUND` when the version does not exist. A key that does not decode is logged and left
+/// out.
+///
+/// # Errors
+///
+/// Returns the storage error if the scan fails, rather than part of the keys.
 #[implement(Service)]
 pub async fn get_all(&self, user_id: &UserId, version: &str) -> Result<Rooms> {
 	self.check_backup_exists(user_id, version).await?;
@@ -465,11 +492,8 @@ pub async fn get_all(&self, user_id: &UserId, version: &str) -> Result<Rooms> {
 	let default = || RoomKeyBackup { sessions: BTreeMap::new() };
 	let prefix = (user_id, version, Interfix);
 
-	self.db
-		.backupkeyid_backup
-		.stream_prefix(&prefix)
-		.ignore_err()
-		.ready_fold(BTreeMap::new(), |mut rooms, row: StoredKeyVal<'_>| {
+	self.stored_keys(user_id, version, &prefix)
+		.ready_try_fold(BTreeMap::new(), |mut rooms, row: StoredKeyVal<'_>| {
 			let ((_, _, room_id, session_id), key_backup_data) = row;
 
 			rooms
@@ -478,16 +502,42 @@ pub async fn get_all(&self, user_id: &UserId, version: &str) -> Result<Rooms> {
 				.sessions
 				.insert(session_id.into(), key_backup_data);
 
-			rooms
+			Ok(rooms)
 		})
-		.map(Ok)
 		.await
+}
+
+/// Streams a backup's stored keys under a prefix, leaving out what does not decode.
+///
+/// A key left out is logged. A failed scan is logged and yielded, so a reader fails rather than
+/// answer part of the keys.
+#[implement(Service)]
+fn stored_keys<'a, Key, Prefix>(
+	&'a self,
+	user_id: &'a UserId,
+	version: &'a str,
+	prefix: &Prefix,
+) -> impl Stream<Item = Result<StoredRow<Key>>> + Send + use<'a, Key, Prefix>
+where
+	Key: Deserialize<'a> + Send,
+	Prefix: Serialize + Debug,
+{
+	self.db
+		.backupkeyid_backup
+		.stream_prefix(prefix)
+		.inspect_err(move |error| warn!(%user_id, %version, %error, "Unreadable backup key."))
+		.ignore_undecodable()
 }
 
 /// Loads every backed-up session key for one room.
 ///
 /// The returned map is keyed by session ID and retains each value as raw key backup data. Answers
-/// `M_NOT_FOUND` when the version does not exist. Unreadable rows are omitted.
+/// `M_NOT_FOUND` when the version does not exist. A key that does not decode is logged and left
+/// out.
+///
+/// # Errors
+///
+/// Returns the storage error if the scan fails, rather than part of the keys.
 #[implement(Service)]
 pub async fn get_room(
 	&self,
@@ -499,15 +549,11 @@ pub async fn get_room(
 
 	let prefix = (user_id, version, room_id, Interfix);
 
-	self.db
-		.backupkeyid_backup
-		.stream_prefix(&prefix)
-		.ignore_err()
-		.map(|((.., session_id), key_backup_data): StoredRoomKeyVal<'_>| {
+	self.stored_keys(user_id, version, &prefix)
+		.map_ok(|((.., session_id), key_backup_data): StoredRoomKeyVal<'_>| {
 			(session_id.to_owned(), key_backup_data)
 		})
-		.collect()
-		.map(Ok)
+		.try_collect()
 		.await
 }
 
@@ -534,8 +580,13 @@ pub async fn get_session(
 
 /// Deletes session keys from a backup version.
 ///
-/// The version must exist. Rows whose scan reports an error are skipped. Deletion runs under the
-/// user's backup lock, advances the change tag, and reports a zero remaining count with the new tag.
+/// The version must exist. Deletion runs under the user's backup lock, advances the change tag, and
+/// reports a zero remaining count with the new tag.
+///
+/// # Errors
+///
+/// Returns the storage error if the scan for the keys to delete fails, with the keys and the
+/// change tag kept.
 ///
 /// # Panics
 ///
@@ -546,17 +597,38 @@ pub async fn delete_all_keys(&self, user_id: &UserId, version: &str) -> Result<(
 
 	self.check_backup_exists(user_id, version).await?;
 
-	let key = (user_id, version, Interfix);
-	self.db
-		.backupkeyid_backup
-		.keys_prefix_raw(&key)
-		.ignore_err()
-		.ready_for_each(|outdated_key| self.db.backupkeyid_backup.remove(outdated_key))
-		.await;
+	let removal = self
+		.stage_removal(&(user_id, version, Interfix))
+		.await?;
 
-	let etag = self.bump_etag(user_id, version);
+	let etag = self.commit_change(removal, user_id, version);
 
 	Ok((0, etag))
+}
+
+/// Stages the removal of every session key row under a prefix.
+///
+/// Nothing is removed until the caller executes the write, which can carry the
+/// new change tag too.
+///
+/// # Errors
+///
+/// Returns the storage error if the scan fails, so no row is removed.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn stage_removal<Prefix>(&self, prefix: &Prefix) -> Result<Txn>
+where
+	Prefix: Serialize + Debug + Sync,
+{
+	let keys = &self.db.backupkeyid_backup;
+
+	keys.keys_prefix_raw(prefix)
+		.ready_try_fold(self.services.db.txn(), |mut txn, key| {
+			txn.del_raw(keys, key);
+
+			Ok(txn)
+		})
+		.await
 }
 
 #[implement(Service)]
@@ -572,22 +644,36 @@ async fn check_backup_exists(&self, user_id: &UserId, version: &str) -> Result {
 	try_join(algorithm, etag).await.map(drop)
 }
 
+/// Commits a change to a version's keys with a new change tag, and returns the
+/// tag.
+///
+/// Clients compare tags to see whether a backup changed, so the keys never
+/// change under the old one.
 #[implement(Service)]
-fn bump_etag(&self, user_id: &UserId, version: &str) -> u64 {
+fn commit_change(&self, txn: Txn, user_id: &UserId, version: &str) -> u64 {
 	let etag = self.services.globals.next_count();
 
-	self.db
-		.backupid_etag
-		.put((user_id, version), *etag);
+	self.with_etag(txn, user_id, version, *etag)
+		.execute();
 
 	*etag
 }
 
+#[implement(Service)]
+fn with_etag(&self, mut txn: Txn, user_id: &UserId, version: &str, etag: u64) -> Txn {
+	txn.put(&self.db.backupid_etag, (user_id, version), etag);
+	txn
+}
+
 /// Deletes session keys for one room in a backup version.
 ///
-/// The version must exist. Rows whose scan reports an error are skipped. Deletion runs under the
-/// user's backup lock, advances the change tag, and returns the remaining key count from the
-/// exact-version scan.
+/// The version must exist. Deletion runs under the user's backup lock, advances the change tag, and
+/// returns the remaining key count from the exact-version scan.
+///
+/// # Errors
+///
+/// Returns the storage error if the scan for the keys to delete fails, with the keys and the
+/// change tag kept.
 ///
 /// # Panics
 ///
@@ -603,16 +689,11 @@ pub async fn delete_room_keys(
 
 	self.check_backup_exists(user_id, version).await?;
 
-	let key = (user_id, version, room_id, Interfix);
+	let removal = self
+		.stage_removal(&(user_id, version, room_id, Interfix))
+		.await?;
 
-	self.db
-		.backupkeyid_backup
-		.keys_prefix_raw(&key)
-		.ignore_err()
-		.ready_for_each(|outdated_key| self.db.backupkeyid_backup.remove(outdated_key))
-		.await;
-
-	let etag = self.bump_etag(user_id, version);
+	let etag = self.commit_change(removal, user_id, version);
 	let count = self.count_keys(user_id, version).await;
 
 	Ok((count, etag))
@@ -638,12 +719,15 @@ pub async fn delete_room_key(
 
 	self.check_backup_exists(user_id, version).await?;
 
-	self.db
-		.backupkeyid_backup
-		.del((user_id, version, room_id, session_id));
-
-	let etag = self.bump_etag(user_id, version);
+	let key = (user_id, version, room_id, session_id);
+	let removal = without_key(self.services.db.txn(), &self.db.backupkeyid_backup, key);
+	let etag = self.commit_change(removal, user_id, version);
 	let count = self.count_keys(user_id, version).await;
 
 	Ok((count, etag))
+}
+
+fn without_key(mut txn: Txn, keys: &Arc<Map>, key: SessionKey<'_>) -> Txn {
+	txn.del(keys, key);
+	txn
 }

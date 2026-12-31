@@ -2,10 +2,10 @@
 
 Tuwunel's implementation of this part of Matrix v1.20. The columns are explained on the [compliance page](../spec.md#columns).
 
-| Part | ✅ `yes` | 🟨 `part` | 🟥 `no` | ⬛ `n/a` | ❔ `?` | total | with ⚙️ | with 🤝 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Client-Server API | 335 | 31 | 16 | 100 | 0 | 482 | 54 | 1 |
-| **All** | 335 | 31 | 16 | 100 | 0 | 482 | 54 | 1 |
+| Part | total | ✅ `yes` | 🟨 `part` | 🟥 `no` | ❔ `?` | ⚙️ | 🤝 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Client-Server API | 381 | 336 | 31 | 14 | 0 | 54 | 1 |
+| **All** | 381 | 336 | 31 | 14 | 0 | 54 | 1 |
 
 ## Endpoints
 
@@ -86,7 +86,7 @@ Tuwunel's implementation of this part of Matrix v1.20. The columns are explained
 | ✅&nbsp;◐&nbsp;⚙️ | 100/100 | [<code>GET /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>login/<wbr>sso/<wbr>redirect/<wbr>{idpId}</code>](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3loginssoredirectidpid) | Works. A client's `action=register` reaches the provider only with `forward_action_prompt` on. ⚙️ `identity_provider.forward_action_prompt` |
 | ✅&nbsp;● | 100/100 | [<code>POST /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>logout</code>](https://spec.matrix.org/v1.20/client-server-api/#post_matrixclientv3logout) |  |
 | ✅&nbsp;● | 100/100 | [<code>POST /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>logout/<wbr>all</code>](https://spec.matrix.org/v1.20/client-server-api/#post_matrixclientv3logoutall) |  |
-| ✅&nbsp;◐ | 80/90 | [<code>GET /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>notifications</code>](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3notifications) | A read receipt marks messages after it as `read` too. An invite to a room new to this server is pushed but not listed. |
+| ✅&nbsp;◐ | 80/90 | [<code>GET /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>notifications</code>](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3notifications) | Paging and the `highlight` filter work. A receipt also marks later events `read`. Invites to rooms this server is not in are missing. |
 | ✅&nbsp;● | 90/90 | [<code>GET /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>presence/<wbr>{userId}/<wbr>status</code>](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3presenceuseridstatus) | Works for yourself and people you share a room with. `last_active_ago` is left out while the user is currently active. |
 | ✅&nbsp;● | 80/90 | [<code>PUT /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>presence/<wbr>{userId}/<wbr>status</code>](https://spec.matrix.org/v1.20/client-server-api/#put_matrixclientv3presenceuseridstatus) | Works. With two devices, an old status message from one can replace the newer one. Other servers may hear of a change late. |
 | ✅&nbsp;◐ | 80/100 | [<code>GET /<wbr>_matrix/<wbr>client/<wbr>v3/<wbr>profile/<wbr>{userId}</code>](https://spec.matrix.org/v1.20/client-server-api/#get_matrixclientv3profileuserid) | Works, custom fields included. Fields that a user on another server has removed still show. |
@@ -264,7 +264,7 @@ Tuwunel's implementation of this part of Matrix v1.20. The columns are explained
 | ✅&nbsp;● | 100/100 | [Typing Notifications](https://spec.matrix.org/v1.20/client-server-api/#typing-notifications) |  |
 | ✅&nbsp;◐ | 80/100 | [Receipts](https://spec.matrix.org/v1.20/client-server-api/#receipts) | Public, private and threaded receipts work. A receipt on an older event also clears the unread counts of everything after it. |
 | ✅&nbsp;◐ | 90/100 | [Receipts: Events](https://spec.matrix.org/v1.20/client-server-api/#events-6) | Works. Two public receipts posted at the same moment can both be stored until the next one. |
-| 🟨&nbsp;◐ | 70/100 | [Receipts: Client behaviour](https://spec.matrix.org/v1.20/client-server-api/#client-behaviour-5) | Delivery, privacy and threads work, but a receipt on an older event also clears the unread counts of everything after it. |
+| ✅&nbsp;◐ | 80/100 | [Receipts: Client behaviour](https://spec.matrix.org/v1.20/client-server-api/#client-behaviour-5) | Private and threaded receipts work. A receipt on an older event also clears the unread counts of later events. |
 | ✅&nbsp;◐ | 80/80 | [Receipts: Server behaviour](https://spec.matrix.org/v1.20/client-server-api/#server-behaviour-4) | Works between servers. `/sync` sends each receipt as its own event instead of one per room and thread. |
 | ✅&nbsp;● | 90/90 | [Read and unread markers: Fully read markers](https://spec.matrix.org/v1.20/client-server-api/#fully-read-markers) | Works. The marker only moves forward: a request naming an older event answers 200 and changes nothing. |
 | ✅&nbsp;◐ | 100/100 | [Read and unread markers: Unread markers](https://spec.matrix.org/v1.20/client-server-api/#unread-markers) |  |
@@ -290,7 +290,7 @@ Tuwunel's implementation of this part of Matrix v1.20. The columns are explained
 | ✅&nbsp;◐ | 90/90 | [Push Notifications: Push Rules](https://spec.matrix.org/v1.20/client-server-api/#push-rules) | Works. `sender_notification_permission` knows only the `room` key, so a rule naming another key never matches. |
 | ✅&nbsp;◐ | 100/100 | [Push Notifications: Predefined Rules](https://spec.matrix.org/v1.20/client-server-api/#predefined-rules) |  |
 | ✅&nbsp;● | 100/100 | [Push Notifications: Push Rules: Events](https://spec.matrix.org/v1.20/client-server-api/#push-rules-events) |  |
-| 🟨&nbsp;◐ | 70/90 | [Push Notifications: Client behaviour](https://spec.matrix.org/v1.20/client-server-api/#client-behaviour-12) | Counts and threads work, but a receipt on an older event also clears the unread counts of everything after it. |
+| 🟨&nbsp;◐ | 70/100 | [Push Notifications: Client behaviour](https://spec.matrix.org/v1.20/client-server-api/#client-behaviour-12) | `/sync` counts unread events by thread. A receipt also clears later events, and a room count a redaction brings to zero is not sent. |
 | ✅&nbsp;◐ | 100/100 | [Push Notifications: Server behaviour](https://spec.matrix.org/v1.20/client-server-api/#server-behaviour-9) |  |
 | 🟥&nbsp;● | 0/0 | [Third-party invites](https://spec.matrix.org/v1.20/client-server-api/#third-party-invites) | Not implemented. Inviting by email or phone number is refused with `M_THREEPID_DENIED`. |
 | 🟨&nbsp;◐ | 20/20 | [Third-party invites: Server behaviour](https://spec.matrix.org/v1.20/client-server-api/#server-behaviour-10) | Only signatures on third-party invites are checked. Identity servers are never contacted, so no such invite can be made. |
@@ -303,7 +303,7 @@ Tuwunel's implementation of this part of Matrix v1.20. The columns are explained
 | 🟨&nbsp;◐ | 60/70 | [Guest Access](https://spec.matrix.org/v1.20/client-server-api/#guest-access) | Guests can register and take part, but most endpoints closed to guests stay open, and `guest_access_token` cannot upgrade an account. |
 | ✅&nbsp;◐ | 90/90 | [Guest Access: Client behaviour](https://spec.matrix.org/v1.20/client-server-api/#client-behaviour-15) | Every endpoint on the list works for guests. Guests can also use most of the rest of the API, such as creating rooms. |
 | 🟨&nbsp;● | 40/50 | [Guest Access: Server behaviour](https://spec.matrix.org/v1.20/client-server-api/#server-behaviour-11) | Not every way of joining is checked. Guests already in a room stay when access is withdrawn. |
-| 🟥&nbsp;◐ | 0/0 | [Guest Access: Security considerations](https://spec.matrix.org/v1.20/client-server-api/#security-considerations-10) | Optional: no captcha for guest registration and no stricter rate limits for guests. Guest accounts are off by default. |
+| 🟨&nbsp;◐ | 70/90 | [Guest Access: Security considerations](https://spec.matrix.org/v1.20/client-server-api/#security-considerations-10) | Not every way of joining is checked, and guests stay when access is withdrawn. Most endpoints closed to guests stay open. |
 | ✅&nbsp;◐ | 100/100 | [Room Previews](https://spec.matrix.org/v1.20/client-server-api/#room-previews) | Works for `world_readable` rooms this server is in, through `/events`, `/initialSync` and `/messages`. |
 | 🟨&nbsp;◐ | 70/100 | [Room Previews: Server behaviour](https://spec.matrix.org/v1.20/client-server-api/#server-behaviour-12) | Enforced for live events. History fetched from other servers is judged by the room's current visibility, so too much can show. |
 | ✅&nbsp;◐ | 100/100 | [Room Tagging](https://spec.matrix.org/v1.20/client-server-api/#room-tagging) |  |
@@ -332,7 +332,6 @@ Tuwunel's implementation of this part of Matrix v1.20. The columns are explained
 | 🟨&nbsp;◐ | 40/50 | [Server Notices: Events](https://spec.matrix.org/v1.20/client-server-api/#events-21) | Notices go out as `m.room.message` with whatever `msgtype` the administrator gave. The usage limit notice is never sent. |
 | ✅&nbsp;◐ | 100/100 | [Server Notices: Client behaviour](https://spec.matrix.org/v1.20/client-server-api/#client-behaviour-32) |  |
 | ✅&nbsp;◐&nbsp;⚙️ | 100/100 | [Server Notices: Server behaviour](https://spec.matrix.org/v1.20/client-server-api/#server-behaviour-23) | ⚙️ `admin.room.tag` |
-| 🟥&nbsp;◐ | 0/0 | [Moderation policy lists: `m.ban` recommendation](https://spec.matrix.org/v1.20/client-server-api/#mban-recommendation) | Optional: the server reads no policy lists itself. A connected bot that follows them can make it refuse invites and joins. |
 | ✅&nbsp;● | 90/100 | [Policy Servers](https://spec.matrix.org/v1.20/client-server-api/#policy-servers) | Works. A room with only the older `org.matrix.msc4284.policy` event also counts as using a policy server. |
 | ✅&nbsp;◐ | 100/100 | [Policy Servers: Security considerations](https://spec.matrix.org/v1.20/client-server-api/#security-considerations-18) |  |
 | ✅&nbsp;◐ | 90/90 | [Spaces](https://spec.matrix.org/v1.20/client-server-api/#spaces) | Spaces behave like any other room and can be listed in the directory. Invites by email or phone number do not work. |
@@ -406,7 +405,12 @@ Tuwunel's implementation of this part of Matrix v1.20. The columns are explained
 
 ## Out of scope
 
-These parts of the specification are written for someone else, such as clients, identity servers or push gateways. The server passes the events among them on unchanged.
+These parts of the specification are written for something else, such as clients, identity servers or push gateways. The server passes the events among them on unchanged.
+
+| Part | ✅ `implementable` | ⬛ `not implementable` | total |
+|---|---:|---:|---:|
+| Client-Server API | 381 | 100 | 481 |
+| **All** | 381 | 100 | 481 |
 
 | Part | Note |
 |---|---|

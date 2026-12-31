@@ -10,9 +10,11 @@ mod reopen;
 mod watch;
 
 use std::{
+	any::Any,
 	env::{current_exe, temp_dir, var, var_os},
 	fs::remove_dir_all,
 	iter::once,
+	panic::AssertUnwindSafe,
 	path::{Path, PathBuf},
 	pin::{Pin, pin},
 	process::{Command as StdCommand, ExitStatus},
@@ -25,7 +27,7 @@ use std::{
 	thread::current as current_thread,
 };
 
-use futures::{StreamExt, TryStreamExt, future::ready};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::ready};
 use ruma::{
 	CanonicalJsonObject, DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId,
 	RoomVersionId, ServerName, UserId,
@@ -83,14 +85,17 @@ pub(crate) use self::{
 	config::amend,
 	crash::{Crash, crash_at_write, view},
 	exchange::{exchange, listen},
-	faults::{Fault, failed_read},
+	faults::{Damage, Fault, damage, failed_read},
 	federation::{
 		Followed, alice_join, asked, followed_room, loopback, member_event, public_room,
 		public_room_created, receive, timeline_room, timeline_room_of, v12_create,
 	},
 	pusher::{badges, http_pusher, put_pusher, queue_prefix},
 	reopen::{open_server, readonly_server},
-	watch::{Row as WatchedRow, aggregate_count, joined_position, one_write, readable},
+	watch::{
+		Expected as ExpectedRow, Row as WatchedRow, aggregate_count, expected_at_write,
+		joined_position, one_write, readable,
+	},
 };
 use crate::{
 	Service as _, Services,
@@ -315,6 +320,52 @@ async fn build(config: Figment, path: &Path) -> Result<Fixture> {
 	let services = Services::build(server).await?;
 
 	Ok(Fixture { services })
+}
+
+/// Awaits a fallible future, giving its error or its panic as text.
+///
+/// A case binds the whole result and compares it in one assertion, so a panic
+/// inside fails at that case's assertion with the panic's message.
+pub(crate) async fn caught<T, Fallible>(fallible: Fallible) -> Result<T, String>
+where
+	Fallible: Future<Output = Result<T>>,
+{
+	AssertUnwindSafe(fallible)
+		.catch_unwind()
+		.map(|caught| {
+			caught
+				.map_err(|panic| panicked(&*panic))
+				.and_then(text)
+		})
+		.await
+}
+
+fn panicked(panic: &(dyn Any + Send)) -> String {
+	let message = panic
+		.downcast_ref()
+		.map(String::as_str)
+		.or_else(|| panic.downcast_ref::<&str>().copied())
+		.unwrap_or("no message");
+
+	format!("panicked: {message}")
+}
+
+/// Gives a result its error as text.
+///
+/// The service error has no equality, so a case binds a fallible read's whole
+/// result this way and compares it in one assertion.
+pub(crate) fn text<T>(result: Result<T>) -> Result<T, String> {
+	result.map_err(|error| error.to_string())
+}
+
+/// Reports whether a result [`caught`] gave is an error whose text holds `part`.
+///
+/// [`caught`] gives a panic as text too, so a panic whose message holds `part`
+/// also counts.
+pub(crate) fn refuses<T>(result: &Result<T, String>, part: &str) -> bool {
+	result
+		.as_ref()
+		.is_err_and(|error| error.contains(part))
 }
 
 pub(crate) fn pdu_id(count: u64) -> RawPduId {
