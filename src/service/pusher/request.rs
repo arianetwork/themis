@@ -1,4 +1,4 @@
-use std::{fmt::Debug, mem::swap};
+use std::fmt::Debug;
 
 use bytes::BytesMut;
 use http::Response as HttpResponse;
@@ -13,7 +13,7 @@ use tuwunel_core::{
 };
 use url::Url;
 
-use crate::client::read_response_capped;
+use crate::client::read_http_response;
 
 #[implement(super::Service)]
 #[tracing::instrument(level = "debug", skip_all)]
@@ -64,25 +64,9 @@ where
 
 	let reqwest_request = reqwest::Request::try_from(http_request)?;
 
-	if self
-		.services
+	self.services
 		.client
-		.proxy
-		.resolver_alias(reqwest_request.url())
-	{
-		return Err!(BadServerResponse(
-			"Not allowed to request a locally resolved proxy endpoint"
-		));
-	}
-
-	trace!("Checking request URL for IP");
-	if !self
-		.services
-		.client
-		.valid_cidr_range_url(reqwest_request.url())
-	{
-		return Err!(BadServerResponse("Not allowed to send requests to this IP"));
-	}
+		.check_url_host(reqwest_request.url())?;
 
 	match self
 		.services
@@ -97,32 +81,14 @@ where
 }
 
 #[implement(super::Service)]
-async fn handle_ok<T>(&self, dest: &str, mut response: Response) -> Result<T::IncomingResponse>
+#[tracing::instrument(level = "debug", skip_all)]
+async fn handle_ok<T>(&self, dest: &str, response: Response) -> Result<T::IncomingResponse>
 where
 	T: OutgoingRequest,
 {
-	trace!("Checking response destination's IP");
-	if let Some(remote_addr) = response.remote_addr()
-		&& !self
-			.services
-			.client
-			.valid_cidr_range_ip(remote_addr.ip())
-		&& !self.services.client.proxied(response.url())
-	{
-		return Err!(BadServerResponse("Not allowed to send requests to this IP"));
-	}
-
-	let status = response.status();
-	let mut http_response_builder = HttpResponse::builder()
-		.status(status)
-		.version(response.version());
-
-	swap(
-		response.headers_mut(),
-		http_response_builder
-			.headers_mut()
-			.expect("http::response::Builder is usable"),
-	);
+	self.services
+		.client
+		.check_remote_addr(&response)?;
 
 	let limit = self
 		.services
@@ -131,7 +97,9 @@ where
 		.http
 		.max_response_size;
 
-	let body = read_response_capped(response, limit).await?;
+	let response = read_http_response(response, limit).await?;
+	let status = response.status();
+	let (parts, body) = response.into_parts();
 
 	if !status.is_success() {
 		debug_warn!(body = ?string_from_bytes(&body), "Push gateway response");
@@ -140,18 +108,58 @@ where
 		)));
 	}
 
-	let response = T::IncomingResponse::try_from_http_response(
-		http_response_builder
-			.body(body.as_ref())
-			.expect("reqwest body is valid http body"),
-	);
-
-	response.map_err(|e| {
-		err!(BadServerResponse(warn!("Push gateway {dest} returned invalid response: {e}")))
-	})
+	T::IncomingResponse::try_from_http_response(HttpResponse::from_parts(parts, body.as_ref()))
+		.map_err(|e| {
+			err!(BadServerResponse(warn!("Push gateway {dest} returned invalid response: {e}")))
+		})
 }
 
 fn handler_err<R>(dest: &str, error: ReqwestError) -> Result<R> {
 	warn!(%dest, chain = %error_chain(&error), "Could not send request to pusher");
 	Err(error.into())
+}
+
+#[cfg(test)]
+mod tests {
+	use http::Response as HttpResponse;
+	use reqwest::Response;
+	use ruma::api::{
+		error::ErrorKind,
+		push_gateway::send_event_notification::v1::{Device, Notification, Request},
+	};
+	use tuwunel_core::{Error, Result, config::Figment};
+
+	use crate::test_utils::fixture;
+
+	/// A push gateway is refused at a denied address, and when the address that
+	/// answered is not known.
+	///
+	/// The first is refused by its URL, before anything is sent. The second
+	/// answers as a gateway does, so only the missing address refuses it.
+	#[tokio::test]
+	async fn a_gateway_is_refused_by_its_address() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else {
+			return Ok(());
+		};
+
+		let pusher = &fixture.services.pusher;
+		let device = Device::new("app".to_owned(), "pushkey".to_owned());
+		let request = Request::new(Notification::new(vec![device]));
+		let forbidden = |error: Error| error.kind() == ErrorKind::Forbidden;
+
+		let denied = pusher
+			.send_request("http://127.0.0.1:9", request)
+			.await;
+
+		assert!(denied.is_err_and(forbidden));
+
+		let answer = Response::from(HttpResponse::new(r#"{"rejected":[]}"#));
+		let unknown = pusher
+			.handle_ok::<Request>("http://gateway.example", answer)
+			.await;
+
+		assert!(unknown.is_err_and(forbidden));
+
+		Ok(())
+	}
 }

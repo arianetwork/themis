@@ -23,10 +23,7 @@ use ruma::{
 		GlobalAccountDataEventType,
 		push_rules::{PushRulesEvent, PushRulesEventContent},
 		receipt::ReceiptThread,
-		room::{
-			member::{MembershipState, RoomMemberEventContent},
-			message::RoomMessageEventContent,
-		},
+		room::message::RoomMessageEventContent,
 	},
 	push::{Action, HighlightTweakValue, RuleKind, Ruleset, SoundTweakValue, Tweak},
 	room_id, user_id,
@@ -46,8 +43,8 @@ use crate::{
 	Services,
 	rooms::read_receipt::PrivateRead,
 	test_utils::{
-		Redaction, alice, fixture, invite, pdu_json, poll_once, redact, released_after, send,
-		with_state_key,
+		Redaction, alice, fixture, invite, pdu_json, poll_once, redact, released_after, renamed,
+		send, with_state_key,
 	},
 };
 
@@ -409,14 +406,18 @@ async fn an_append_resets_its_senders_counts_in_the_events_write() -> Result {
 	Ok(())
 }
 
-/// With `push.send_clears_threads` off, a local user's reply resets its thread
-/// alone, while a leave, a knock or a remote user's reply resets every thread.
+/// With `push.send_clears_threads` and `push.send_clears_on_every_event` off, a
+/// local user's reply resets its thread alone, while a leave, a knock or
+/// anything a remote user sends resets every thread.
 ///
 /// The user's stamp for the thread is what the narrower reset leaves. A remote
 /// user's would never be deleted, and one outside the room has no thread to read.
 #[tokio::test]
 async fn a_remote_or_departing_sender_leaves_no_thread_stamp() -> Result {
-	let config = Figment::new().merge(("push.send_clears_threads", false));
+	let config = Figment::new()
+		.merge(("push.send_clears_threads", false))
+		.merge(("push.send_clears_on_every_event", false));
+
 	let Some(fixture) = fixture(config).await? else {
 		return Ok(());
 	};
@@ -432,6 +433,12 @@ async fn a_remote_or_departing_sender_leaves_no_thread_stamp() -> Result {
 	let root = send(services, room, local, root, &state_lock).await?;
 
 	let reply = |event_id: &EventId, sender: &UserId| thread_reply(event_id, room, sender, &root);
+	let reaction = |event_id: &EventId, sender: &UserId| {
+		let relation = json!({ "rel_type": "m.annotation", "event_id": root, "key": "+1" });
+
+		pdu_json(event_id, room, sender, "m.reaction", &json!({ "m.relates_to": relation }))
+	};
+
 	let member = |event_id: &EventId, membership: &str| {
 		let content = json!({ "membership": membership });
 		let event = pdu_json(event_id, room, local, "m.room.member", &content);
@@ -439,8 +446,15 @@ async fn a_remote_or_departing_sender_leaves_no_thread_stamp() -> Result {
 		with_state_key(event, local.as_str())
 	};
 
+	services
+		.pusher
+		.db
+		.roomuserid_lastnotificationread
+		.put((room, remote, &root), 1_u64);
+
 	for (sender, event, stamped) in [
 		(local, reply(event_id!("$local:localhost"), local), true),
+		(remote, reaction(event_id!("$reaction:example.org"), remote), false),
 		(remote, reply(event_id!("$remote:example.org"), remote), false),
 		(local, member(event_id!("$leave:localhost"), "leave"), false),
 		(local, reply(event_id!("$again:localhost"), local), true),
@@ -690,15 +704,9 @@ async fn a_self_membership_update_resets_its_sender_and_counts_nothing() -> Resu
 		.put((sender, room), 3_u64);
 
 	let state_lock = services.state.mutex.lock(room).await;
-	let renamed = RoomMemberEventContent {
-		displayname: Some("Renamed".to_owned()),
-		..RoomMemberEventContent::new(MembershipState::Join)
-	};
-
-	let builder = PduBuilder::state(sender.as_str(), &renamed);
 	let update = services
 		.timeline
-		.build_and_append_pdu(builder, sender, room, &state_lock)
+		.build_and_append_pdu(renamed(sender, Some("Renamed")), sender, room, &state_lock)
 		.await?;
 
 	let count = services

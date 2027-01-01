@@ -20,6 +20,7 @@ pub mod math;
 pub mod mutex;
 pub mod mutex_map;
 pub mod option;
+pub mod page;
 pub mod rand;
 pub mod result;
 pub mod secret;
@@ -30,6 +31,7 @@ pub mod sys;
 #[cfg(test)]
 mod tests;
 pub mod time;
+pub mod token_bucket;
 pub mod two_phase_counter;
 pub mod unhandled;
 pub mod url;
@@ -51,6 +53,7 @@ pub use self::{
 	mutex::MutexExt,
 	mutex_map::{Guard as MutexMapGuard, MutexMap},
 	option::OptionExt,
+	page::page,
 	rand::{shuffle, shuffled, string as random_string, string_from as random_string_from},
 	secret::{Secret, is_set as is_secret_set, resolve as resolve_secret},
 	stream::{IterStream, ReadyExt, Tools as StreamTools, TryReadyExt},

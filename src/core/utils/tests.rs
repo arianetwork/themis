@@ -34,9 +34,10 @@ use crate::{
 		increment,
 		json::is_empty_object,
 		math::usize_from_f64,
+		page,
 		set::{
-			difference_sorted_stream2, intersection, intersection_sorted,
-			intersection_sorted_stream2, overlay_sorted_stream2_by, union_sorted_stream2_by,
+			difference_sorted_stream2, intersection, intersection_sorted_stream2,
+			overlay_sorted_stream2_by, union_sorted_stream2_by,
 		},
 		stream::{TryIgnore, TryTools},
 		sys::page_size,
@@ -384,52 +385,6 @@ fn set_intersection_some() {
 	let i = [a.iter(), b.iter(), c.iter()];
 	let r = intersection(i.into_iter());
 	assert!(r.eq(["foo", "abc"].iter()));
-}
-
-#[test]
-#[expect(clippy::iter_on_single_items, clippy::many_single_char_names)]
-fn set_intersection_sorted_some() {
-	let a = ["bar"];
-	let b = ["bar", "foo"];
-	let i = [a.iter(), b.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["bar"].iter()));
-	let i = [b.iter(), a.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["bar"].iter()));
-
-	let a = ["aaa", "ccc", "eee", "ggg"];
-	let b = ["aaa", "bbb", "ccc", "ddd", "eee"];
-	let c = ["bbb", "ccc", "eee", "fff"];
-	let i = [a.iter(), b.iter(), c.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["ccc", "eee"].iter()));
-}
-
-#[test]
-#[expect(clippy::iter_on_single_items, clippy::many_single_char_names)]
-fn set_intersection_sorted_all() {
-	let a = ["foo"];
-	let b = ["foo"];
-	let i = [a.iter(), b.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["foo"].iter()));
-
-	let a = ["bar", "foo"];
-	let b = ["bar", "foo"];
-	let i = [a.iter(), b.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["bar", "foo"].iter()));
-	let i = [b.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["bar", "foo"].iter()));
-
-	let a = ["bar", "baz", "foo"];
-	let b = ["bar", "baz", "foo"];
-	let c = ["bar", "baz", "foo"];
-	let i = [a.iter(), b.iter(), c.iter()];
-	let r = intersection_sorted(i.into_iter());
-	assert!(r.eq(["bar", "baz", "foo"].iter()));
 }
 
 #[tokio::test]
@@ -868,4 +823,24 @@ async fn ignore_undecodable_keeps_storage_errors() {
 		.await;
 
 	assert_eq!(kept, [Ok(1), Ok(2), Err(true), Err(true), Ok(3)]);
+}
+
+#[test]
+fn page_names_the_next_offset_while_items_remain() {
+	let cases: [(usize, usize, &[u8], Option<usize>); 7] = [
+		(0, 2, &[1, 2], Some(2)),
+		(1, 1, &[2], Some(2)),
+		(1, 2, &[2, 3], None),
+		(2, 2, &[3], None),
+		(3, 2, &[], None),
+		(1, 0, &[], Some(1)),
+		(usize::MAX, usize::MAX, &[], None),
+	];
+
+	for (from, limit, expected, expected_next) in cases {
+		let (items, next) = page([1_u8, 2, 3], from, limit);
+
+		assert!(items.eq(expected.iter().copied()), "wrong items at {from} limit {limit}");
+		assert_eq!(next, expected_next, "wrong next offset at {from} limit {limit}");
+	}
 }

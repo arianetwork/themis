@@ -932,6 +932,21 @@ pub(crate) fn namespace(regex: &str) -> Vec<Namespace> {
 	vec![Namespace::new(false, regex.to_owned())]
 }
 
+/// Creates alice's and bob's accounts.
+///
+/// It fails when either exists, so a test calls it once.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn accounts(services: &Services) -> Result {
+	for user in [alice(), bob()] {
+		services
+			.users
+			.create(user, Some("password"), None)
+			.await?;
+	}
+
+	Ok(())
+}
+
 /// The local user `@alice:localhost`.
 ///
 /// Naming the user creates no account.
@@ -977,30 +992,94 @@ pub(crate) async fn invite_only(
 	creator: &UserId,
 	state_lock: &RoomMutexGuard,
 ) -> Result {
-	let _short_id = services
-		.short
-		.get_or_create_shortroomid(room)
-		.await?;
-
 	let create = RoomCreateEventContent {
 		room_version: RoomVersionId::V11,
 		..RoomCreateEventContent::new_v11()
 	};
 
-	let rules = PduBuilder::state("", &RoomJoinRulesEventContent::new(JoinRule::Invite));
+	created_room(services, room, creator, &create, JoinRule::Invite, state_lock).await
+}
 
-	for builder in [
-		PduBuilder::state("", &create),
+/// Creates a room from its create event's content and its join rule, with
+/// `creator` joined.
+///
+/// The guard must belong to `room`.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn created_room(
+	services: &Services,
+	room: &RoomId,
+	creator: &UserId,
+	create: &RoomCreateEventContent,
+	rule: JoinRule,
+	state_lock: &RoomMutexGuard,
+) -> Result {
+	let _short_id = services
+		.short
+		.get_or_create_shortroomid(room)
+		.await?;
+
+	let events = [
+		PduBuilder::state("", create),
 		membership(creator, MembershipState::Join),
-		rules,
-	] {
-		services
-			.timeline
-			.build_and_append_pdu(builder, creator, room, state_lock)
-			.await?;
-	}
+		PduBuilder::state("", &RoomJoinRulesEventContent::new(rule)),
+	];
 
-	Ok(())
+	services
+		.timeline
+		.build_and_append_pdus(events, creator, room, state_lock)
+		.await
+}
+
+/// Appends `user_id`'s join to a room that lets them in, and returns its ID.
+///
+/// The guard must belong to `room`.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn join(
+	services: &Services,
+	room: &RoomId,
+	user_id: &UserId,
+	state_lock: &RoomMutexGuard,
+) -> Result<OwnedEventId> {
+	let join = membership(user_id, MembershipState::Join);
+
+	services
+		.timeline
+		.build_and_append_pdu(join, user_id, room, state_lock)
+		.await
+}
+
+/// Changes a member's display name in `room`, where any member may do so
+/// whatever the room's power levels are.
+///
+/// It takes the room's state lock itself. Without a name, the member is left
+/// with none.
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn rename(
+	services: &Services,
+	room: &RoomId,
+	user_id: &UserId,
+	displayname: Option<&str>,
+) -> Result {
+	let state_lock = services.state.mutex.lock(room).await;
+
+	services
+		.timeline
+		.build_and_append_pdu(renamed(user_id, displayname), user_id, room, &state_lock)
+		.await
+		.map(drop)
+}
+
+/// Builds the member event by which `user_id`, already joined, changes their
+/// display name.
+///
+/// They stay joined. Without a name, the event leaves them with none.
+pub(crate) fn renamed(user_id: &UserId, displayname: Option<&str>) -> PduBuilder {
+	let content = RoomMemberEventContent {
+		displayname: displayname.map(ToOwned::to_owned),
+		..RoomMemberEventContent::new(MembershipState::Join)
+	};
+
+	PduBuilder::state(user_id.as_str(), &content)
 }
 
 /// Builds `user_id`'s member event with bare `membership` content.

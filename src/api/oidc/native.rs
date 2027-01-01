@@ -10,7 +10,6 @@ use http::StatusCode;
 use itertools::Either::{Left, Right};
 use ruma::{OwnedUserId, UserId};
 use serde::Deserialize;
-use serde_json::json;
 use tuwunel_api::router::{ACCOUNT_HEAD, TOKEN_FIELD, error_block, provider_links, terms_block};
 use tuwunel_core::{
 	Err, Error, Result,
@@ -27,10 +26,9 @@ use super::{
 		account_error_response, account_html_response, account_redirect_response,
 		account_refusal, account_sso_redirect, validate_account_action,
 	},
-	authorization_sso_url,
 	browser_session::{session_cookie, session_token},
 	device::device_sso_redirect,
-	login_token_url, require_account_usable, url_encode,
+	login_token_url, require_account_usable, sso_url, url_encode,
 };
 use crate::{ClientIp, RateLimitIp};
 
@@ -73,7 +71,7 @@ pub(crate) struct NativeSubmit {
 }
 
 #[derive(Clone, Copy)]
-enum Flow<'a> {
+pub(super) enum Flow<'a> {
 	Account {
 		action: &'a str,
 		device_id: &'a str,
@@ -197,7 +195,8 @@ async fn provider_redirect(
 		},
 	};
 
-	let sso_url = authorization_sso_url(&oidc.issuer_url()?, provider_id, req_id, false)?;
+	let params = [("oidc_req_id", req_id)];
+	let sso_url = sso_url(services, Some(provider_id), ReturnPage::Complete, &params, None)?;
 
 	oidc.bind_auth_request_to_provider(req_id, provider_id)
 		.await?;
@@ -480,42 +479,23 @@ async fn do_register(
 		})
 		.await?;
 
-	record_accepted_terms(services, &user_id).await?;
+	services
+		.users
+		.record_accepted_terms(&user_id)
+		.await?;
 
 	Ok(user_id)
-}
-
-async fn record_accepted_terms(services: &Services, user_id: &UserId) -> Result {
-	let accepted: Vec<String> = services
-		.config
-		.registration_terms
-		.values()
-		.flat_map(|policy| policy.translations.values())
-		.map(|translation| translation.url.to_string())
-		.collect();
-
-	if accepted.is_empty() {
-		return Ok(());
-	}
-
-	let event_type = "m.accepted_terms";
-	let event = json!({
-		"type": event_type,
-		"content": { "accepted": accepted },
-	});
-
-	services
-		.account_data
-		.update(None, user_id, event_type.into(), &event)
-		.await
 }
 
 /// Redirects with 303 so the browser cannot replay the password form into the
 /// completion or callback route.
 ///
 /// The login token it carries is issued for the page the flow returns to.
-fn complete_redirect(services: &Services, flow: Flow<'_>, user_id: &UserId) -> Result<Redirect> {
-	let issuer = services.oauth.get_server()?.issuer_url()?;
+pub(super) fn complete_redirect(
+	services: &Services,
+	flow: Flow<'_>,
+	user_id: &UserId,
+) -> Result<Redirect> {
 	let (page, params): (_, &[_]) = match flow {
 		| Flow::Device(user_code) => (ReturnPage::Device, &[("user_code", user_code)]),
 		| Flow::Authorization(req_id) => (ReturnPage::Complete, &[("oidc_req_id", req_id)]),
@@ -523,10 +503,7 @@ fn complete_redirect(services: &Services, flow: Flow<'_>, user_id: &UserId) -> R
 			(ReturnPage::Account, &[("action", action), ("device_id", device_id)]),
 	};
 
-	let url = login_token_url(services, user_id, &issuer, page, params)
-		.map_err(|_| err!(error!("Failed to build completion URL")))?;
-
-	Ok(Redirect::to(url.as_str()))
+	login_token_url(services, user_id, page, params).map(|url| Redirect::to(url.as_str()))
 }
 
 fn require_native(services: &Services) -> Result {

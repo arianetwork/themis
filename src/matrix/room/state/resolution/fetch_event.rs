@@ -2,10 +2,11 @@ use ruma::EventId;
 use serde::Deserialize;
 use tuwunel_core::Result;
 
-use crate::pdu::AuthEvents;
+use crate::pdu::{AuthEvents, deserialize_references};
 
 #[derive(Deserialize)]
 pub(super) struct AuthRefs {
+	#[serde(deserialize_with = "deserialize_references")]
 	pub(super) auth_events: AuthEvents,
 }
 
@@ -25,4 +26,20 @@ pub trait FetchEvent: Copy + Send + Sync {
 	///
 	/// Missing events yield false unless the caller requires completeness.
 	fn exists(self, event_id: &EventId) -> impl Future<Output = Result<bool>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+	use ruma::owned_event_id;
+	use serde_json::{from_value, json};
+
+	use super::AuthRefs;
+
+	#[test]
+	fn auth_refs_reads_a_reference_with_hashes() {
+		let event = json!({ "auth_events": [["$create:origin.test", { "sha256": "hash" }]] });
+		let refs: AuthRefs = from_value(event).expect("valid references");
+
+		assert_eq!(refs.auth_events.as_slice(), [owned_event_id!("$create:origin.test")]);
+	}
 }

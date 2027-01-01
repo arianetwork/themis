@@ -10,6 +10,7 @@ mod format;
 mod hashes;
 mod id;
 mod raw_id;
+mod references;
 #[cfg(test)]
 mod tests;
 mod unsigned;
@@ -35,7 +36,7 @@ pub use self::{
 	builder::{Builder, Builder as PduBuilder},
 	count::Count,
 	format::{
-		check::{check_fields, check_room_id, check_rules, check_size},
+		check::{check_fields, check_references, check_room_id, check_rules, check_size},
 		check_local_nesting, check_local_size, from_incoming_federation,
 		into_outgoing_federation, nests_to_sign, omits_room_id, server_signatures, storable,
 		with_only_server_signatures, with_server_signatures, with_unsigned,
@@ -43,6 +44,7 @@ pub use self::{
 	hashes::EventHashes as EventHash,
 	id::Id,
 	raw_id::*,
+	references::{deserialize as deserialize_references, legacy_reference, reference_ids},
 	unsigned::{DELAY_ID, PRIVATE as PRIVATE_UNSIGNED, Requester, SENDER_DEVICE},
 };
 use super::{
@@ -103,12 +105,14 @@ pub struct Pdu {
 	/// Events declared as direct predecessors of this event.
 	///
 	/// The sequence is stored inline for the common single-predecessor case.
+	#[serde(deserialize_with = "deserialize_references")]
 	pub prev_events: PrevEvents,
 
 	/// Events used to authorize this event.
 	///
 	/// These identifiers form the event's explicit authorization dependency
 	/// set.
+	#[serde(deserialize_with = "deserialize_references")]
 	pub auth_events: AuthEvents,
 
 	/// Millisecond timestamp supplied by the originating server.
@@ -246,7 +250,7 @@ impl Pdu {
 
 	/// Normalizes federation wire fields and validates PDU format and room ID.
 	///
-	/// Size is checked on receipt, before restoring IDs or collapsing references.
+	/// Size is checked on receipt, before restoring IDs.
 	/// Signature, content-hash, and authorization validation remain the caller's
 	/// responsibility.
 	///
@@ -279,6 +283,12 @@ impl Pdu {
 	) -> Result<(Self, CanonicalJsonObject)> {
 		let json = from_incoming_federation(room_id, event_id, json, rules);
 		check_fields(&json, &rules.event_format)?;
+
+		// `check_fields` leaves stored events of versions 1 and 2 their bare IDs.
+		if rules.event_format.require_event_id {
+			check_references(&json, &rules.event_format)?;
+		}
+
 		let pdu = Self::from_object(json.clone())?;
 		check_room_id(&pdu, room_id)?;
 

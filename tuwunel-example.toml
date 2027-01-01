@@ -957,8 +957,8 @@
 #   sends one), when `require_client_approval` is false, and when
 #   `native_auth` has neither password login nor a provider to offer.
 # - The endpoint throttle needs both `rc_per_second` and `rc_burst_count`
-#   above zero; password checks on the built-in login page count against
-#   `[global.rate_limiting.login]` instead.
+#   above zero; password checks on the built-in login page also count
+#   against `[global.rate_limiting.login]`.
 #
 #[global.authentication.oidc]
 
@@ -1132,12 +1132,16 @@
 # Sets the per-client-IP token-bucket refill rate for OIDC endpoints in
 # requests per second.
 #
-# The throttle is shared across authorize, token, dynamic-registration,
-# and device-grant endpoints. The default 0 disables it and preserves
-# open access; raise this with `authentication.oidc.rc_burst_count` to
-# protect an exposed server. Because the key is client IP, rates that
-# limit brute force can also affect many users behind one NAT, so size
-# the burst accordingly.
+# The throttle is shared across the authorize, token, dynamic-registration
+# and sign-in endpoints. The default 0 disables it and preserves open
+# access; raise this with `authentication.oidc.rc_burst_count` to protect
+# an exposed server. Because the key is client IP, rates that limit brute
+# force can also affect many users behind one NAT, so size the burst
+# accordingly.
+#
+# The device-grant endpoints have a throttle of their own instead, which
+# is always on: 60 requests from one client IP, then one a second.
+# Submitting the built-in login form counts against both.
 #
 # reloadable: yes
 #
@@ -4552,6 +4556,29 @@
 # reloadable: yes
 #
 #send_clears_threads = true
+
+# Clears the sender's unread counts in a room on every kind of event they
+# send there.
+#
+# Set this to false to stop a user's reactions, edits, redactions and
+# state events from clearing their own unread counts in the room. Their
+# push badge then stays too, until they read the room or send something
+# that clears it. A notification email still waiting is mailed as usual.
+# A redaction still withdraws the notification of the event it redacts,
+# and no other. Messages and all other events still clear the counts, and
+# so does joining, leaving or knocking on the room. A new display name or
+# avatar is a state event in every room the user is in, so it clears none
+# of them. `send_clears_threads` decides which threads a clearing event
+# covers.
+#
+# Turning this off departs from the Matrix specification, which requires
+# any event a user sends to mark the notifications before it as read.
+# Some clients show the room as read anyway, because they themselves
+# count every event their user sends as a read receipt.
+#
+# reloadable: yes
+#
+#send_clears_on_every_event = true
 
 # Seconds an unread notification waits before an email pusher mails it.
 #

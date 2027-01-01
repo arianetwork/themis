@@ -29,8 +29,14 @@ mod get;
 #[path = "client/membership.rs"]
 mod membership;
 
+#[path = "client/profile.rs"]
+mod profile;
+
 #[path = "client/put.rs"]
 mod put;
+
+#[path = "client/react.rs"]
+mod react;
 
 #[expect(dead_code)] // Only the reply is used from the thread add-on.
 #[path = "client/thread.rs"]
@@ -95,22 +101,49 @@ fn sending_clears_only_its_own_timeline_when_off() -> Result {
 		settle(&unread, [0, 1, 1]).await?;
 
 		// A reaction names no thread itself; it belongs to the one it reacts in.
-		let reaction = json!({
-			"m.relates_to": {
-				"rel_type": "m.annotation",
-				"event_id": reply_b,
-				"key": "+1",
-			},
-		});
-
-		let path = format!("rooms/{room}/send/m.reaction/reaction");
-		let sent = reader.put_event(&path, &reaction).await?;
+		let sent = reader
+			.react(room, "reaction", reply_b, "+1")
+			.await?;
 
 		expect_counts(&unread, [0, 1, 0]).await?;
 
 		// An unthreaded receipt still covers what sending left unread.
 		reader.receipt(room, &sent).await?;
 		expect_counts(&unread, [0, 0, 0]).await
+	})
+}
+
+#[test]
+fn reactions_and_renames_keep_the_counts_when_off() -> Result {
+	let options = [
+		"logging.global_default=false",
+		"push.send_clears_on_every_event=false",
+		"push.send_clears_threads=false",
+	];
+
+	boot("send-keeps-counts", options, async |services, base| {
+		let unread = prepare(services, base).await?;
+		let Unread {
+			reader, reader_id, room, root_a, reply_b, ..
+		} = &unread;
+
+		reader
+			.react(room, "reaction", reply_b, "+1")
+			.await?;
+
+		expect_counts(&unread, [1, 1, 1]).await?;
+
+		reader.rename(reader_id, "Renamed").await?;
+		expect_counts(&unread, [1, 1, 1]).await?;
+
+		reader
+			.send_text(room, "main", "to the room")
+			.await?;
+
+		expect_counts(&unread, [0, 1, 1]).await?;
+
+		reader.reply(room, "reply", root_a).await?;
+		expect_counts(&unread, [0, 0, 1]).await
 	})
 }
 

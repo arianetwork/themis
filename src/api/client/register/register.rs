@@ -19,7 +19,10 @@ use tuwunel_service::{
 use super::{SESSION_ID_LENGTH, is_matrix_appservice_irc};
 use crate::{
 	ClientIp, Ruma,
-	utils::{Closed, bind_new_account_email, check_email_domain, check_registration_open},
+	utils::{
+		Closed, bind_new_account_email, check_email_domain, check_registration_open,
+		manages_own_devices,
+	},
 };
 
 const RANDOM_USER_ID_LENGTH: usize = 10;
@@ -59,12 +62,7 @@ pub(crate) async fn register_route(
 
 	// MSC4190: an appservice managing its own devices must register with
 	// inhibit_login set; it cannot mint a login session via /register.
-	if !body.inhibit_login
-		&& body
-			.appservice_info
-			.as_ref()
-			.is_some_and(|appservice| appservice.registration.device_management)
-	{
+	if !body.inhibit_login && manages_own_devices(body.appservice_info.as_ref()) {
 		return Err!(Request(AppserviceLoginUnsupported(
 			"Appservice has MSC4190 device management enabled; inhibit_login must be true."
 		)));
@@ -114,14 +112,14 @@ pub(crate) async fn register_route(
 
 	bind_registration_email(services, &user_id, email_association.as_ref()).await;
 
-	record_accepted_terms(services, &user_id, &body, is_guest).await?;
+	if !is_guest && body.appservice_info.is_none() {
+		services
+			.users
+			.record_accepted_terms(&user_id)
+			.await?;
+	}
 
-	if (!is_guest && body.inhibit_login)
-		|| body
-			.appservice_info
-			.as_ref()
-			.is_some_and(|appservice| appservice.registration.device_management)
-	{
+	if (!is_guest && body.inhibit_login) || manages_own_devices(body.appservice_info.as_ref()) {
 		return Ok(register::v3::Response {
 			user_id,
 			device_id: None,
@@ -455,40 +453,6 @@ async fn enforce_uiaa(
 			},
 		},
 	}
-}
-
-async fn record_accepted_terms(
-	services: crate::State,
-	user_id: &UserId,
-	body: &Ruma<register::v3::Request>,
-	is_guest: bool,
-) -> Result {
-	if is_guest || body.appservice_info.is_some() {
-		return Ok(());
-	}
-
-	let accepted: Vec<String> = services
-		.config
-		.registration_terms
-		.values()
-		.flat_map(|policy| policy.translations.values())
-		.map(|translation| translation.url.to_string())
-		.collect();
-
-	if accepted.is_empty() {
-		return Ok(());
-	}
-
-	let event_type = "m.accepted_terms";
-	let event = json!({
-		"type": event_type,
-		"content": { "accepted": accepted },
-	});
-
-	services
-		.account_data
-		.update(None, user_id, event_type.into(), &event)
-		.await
 }
 
 /// Bind the association spent before account creation.

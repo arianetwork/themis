@@ -1,8 +1,7 @@
 use ruma::{OwnedRoomOrAliasId, OwnedUserId};
-use tuwunel_core::{Err, Result, debug_warn};
-use tuwunel_service::membership::Join;
+use tuwunel_core::{Err, Result};
 
-use super::BULK_JOIN_REASON;
+use super::bulk_join;
 use crate::{admin_command, utils::parse_active_local_user_id};
 
 #[admin_command]
@@ -11,12 +10,7 @@ pub(super) async fn force_join_list_of_local_users(
 	room: OwnedRoomOrAliasId,
 	yes_i_want_to_do_this: bool,
 ) -> Result {
-	if self.body.len() < 2
-		|| !self.body[0].trim().starts_with("```")
-		|| self.body.last().unwrap_or(&"").trim() != "```"
-	{
-		return Err!("Expected code block in command body. Add --help for details.",);
-	}
+	let usernames = self.code_block()?;
 
 	if !yes_i_want_to_do_this {
 		return Err!(
@@ -35,15 +29,9 @@ pub(super) async fn force_join_list_of_local_users(
 		return Err!("We are not joined in this room.");
 	}
 
-	let usernames = self
-		.body
-		.to_vec()
-		.drain(1..self.body.len().saturating_sub(1))
-		.collect::<Vec<_>>();
-
 	let mut user_ids: Vec<OwnedUserId> = Vec::with_capacity(usernames.len());
 
-	for username in usernames {
+	for &username in usernames {
 		match parse_active_local_user_id(self.services, username).await {
 			| Err(e) => {
 				self.services
@@ -69,38 +57,5 @@ pub(super) async fn force_join_list_of_local_users(
 		}
 	}
 
-	let mut failed_joins: usize = 0;
-	let mut successful_joins: usize = 0;
-
-	for user_id in user_ids {
-		match self
-			.services
-			.membership
-			.join(Join {
-				sender_user: &user_id,
-				room_id: &room_id,
-				orig_room_id: Some(&room),
-				reason: Some(String::from(BULK_JOIN_REASON)),
-				servers: &servers,
-				is_appservice: false,
-				extra_content: None,
-			})
-			.await
-		{
-			| Ok(_res) => {
-				successful_joins = successful_joins.saturating_add(1);
-			},
-			| Err(e) => {
-				debug_warn!("Failed force joining {user_id} to {room_id} during bulk join: {e}");
-				failed_joins = failed_joins.saturating_add(1);
-			},
-		}
-	}
-
-	write!(
-		self,
-		"{successful_joins} local users have been joined to {room_id}. {failed_joins} joins \
-		 failed.",
-	)
-	.await
+	bulk_join(self, &user_ids, &room, &room_id, &servers).await
 }
