@@ -39,7 +39,7 @@ version = "2.1.2"
 name = "tuwunel"
 
 [workspace.metadata.arianet]
-fork_version = "0.1.4"
+fork_version = "0.1.5"
 
 #
 # Dependencies
