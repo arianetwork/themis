@@ -2391,6 +2391,22 @@
 #
 #ip_source_trusted_subnets = ["172.18.0.0/16", "fd00::/8"]
 
+# Selects trusted reverse-proxy TCP peer subnets allowed to supply
+# forwarding headers.
+#
+# When non-empty, activates strict proxy allowlist mode: peers matching
+# these CIDRs (or loopback `127.0.0.0/8`, `::1/128`) have forwarding
+# headers honored across all endpoints and authentication rate limits
+# (using `http.ip_source` if set, or `rightmost_x_forwarded_for` by
+# default, falling back to `ConnectInfo` when the header is absent).
+#
+# Peers outside these subnets have all forwarding headers ignored and
+# fall back strictly to `ConnectInfo`. Entries require CIDR prefixes
+# (`/32` or `/128` for a single host); changing this setting requires a
+# server restart.
+#
+#ip_source_trusted_proxies = ["172.18.0.0/16", "fd00::/8"]
+
 # Sets the `Access-Control-Allow-Origin` header included in all
 # responses.
 #

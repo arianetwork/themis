@@ -9,7 +9,7 @@ mod response;
 pub mod state;
 mod user_agent;
 
-pub use client_ip::{ConfiguredIpSource, TrustedPeerSubnets};
+pub use client_ip::{ConfiguredIpSource, TrustedPeerSubnets, TrustedProxies};
 
 #[cfg(feature = "jwt_login")]
 pub use self::auth::jwt::validate_user;

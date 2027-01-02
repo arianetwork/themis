@@ -147,6 +147,30 @@ pub struct Http {
 	#[serde(default)]
 	pub ip_source_trusted_subnets: Vec<IpNet>,
 
+	/// Selects trusted reverse-proxy TCP peer subnets allowed to supply
+	/// forwarding headers.
+	///
+	/// When non-empty, activates strict proxy allowlist mode: peers matching
+	/// these CIDRs (or loopback `127.0.0.0/8`, `::1/128`) have forwarding
+	/// headers honored across all endpoints and authentication rate limits
+	/// (using `http.ip_source` if set, or `rightmost_x_forwarded_for` by
+	/// default, falling back to `ConnectInfo` when the header is absent).
+	///
+	/// Peers outside these subnets have all forwarding headers ignored and
+	/// fall back strictly to `ConnectInfo`. Entries require CIDR prefixes
+	/// (`/32` or `/128` for a single host); changing this setting requires a
+	/// server restart.
+	///
+	/// default: []
+	/// config-example: ["172.18.0.0/16", "fd00::/8"]
+	/// legacy: ip_source_trusted_proxies
+	#[expect(
+		clippy::doc_link_with_quotes,
+		reason = "config-example directive emits literal quoted strings, not an intra-doc link"
+	)]
+	#[serde(default)]
+	pub ip_source_trusted_proxies: Vec<IpNet>,
+
 	/// Sets the `Access-Control-Allow-Origin` header included in all
 	/// responses.
 	///
@@ -304,6 +328,7 @@ impl Default for Http {
 			shutdown_timeout: default_shutdown_timeout(),
 			ip_source: Default::default(),
 			ip_source_trusted_subnets: Default::default(),
+			ip_source_trusted_proxies: Default::default(),
 			access_control_allow_origin: Default::default(),
 			compression: Compression::default(),
 			listen: Listen::default(),

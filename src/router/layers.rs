@@ -42,7 +42,7 @@ use tower_http::{
 	trace::{DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
-use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, state::Guard};
+use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, TrustedProxies, state::Guard};
 use tuwunel_core::{
 	Result, Server, config::IpSource, debug, error, utils::content_disposition::content_type_is,
 };
@@ -132,6 +132,7 @@ pub(crate) fn build(services: &Arc<Services>) -> Result<(Router, Guard)> {
 			handler: request::handle,
 		})
 		.layer(trusted_peer_subnets_layer(&server.config.http.ip_source_trusted_subnets))
+		.layer(trusted_proxies_layer(&server.config.http.ip_source_trusted_proxies))
 		.layer(ip_source_layer(server.config.http.ip_source))
 		.layer(ResponseBodyTimeoutLayer::new(Duration::from_secs(
 			server.config.http.response_timeout,
@@ -281,6 +282,12 @@ fn trusted_peer_subnets_layer(
 	subnets: &[IpNet],
 ) -> Either<Extension<TrustedPeerSubnets>, Identity> {
 	option_layer((!subnets.is_empty()).then(|| Extension(TrustedPeerSubnets(Arc::from(subnets)))))
+}
+
+fn trusted_proxies_layer(
+	proxies: &[IpNet],
+) -> Either<Extension<TrustedProxies>, Identity> {
+	option_layer((!proxies.is_empty()).then(|| Extension(TrustedProxies(Arc::from(proxies)))))
 }
 
 fn ip_source_layer(source: Option<IpSource>) -> Either<Extension<ConfiguredIpSource>, Identity> {

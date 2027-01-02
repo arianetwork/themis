@@ -72,6 +72,14 @@ pub fn reload(old: &Config, new: &Config) -> Result {
 		));
 	}
 
+	if new.http.ip_source_trusted_proxies != old.http.ip_source_trusted_proxies {
+		return Err!(Config(
+			"http.ip_source_trusted_proxies",
+			"http.ip_source_trusted_proxies cannot be changed at runtime; restart the server to \
+			 apply this change."
+		));
+	}
+
 	if new.storage_provider != old.storage_provider {
 		return Err!(Config(
 			"storage_provider",

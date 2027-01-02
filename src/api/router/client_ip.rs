@@ -55,6 +55,17 @@ pub struct ConfiguredIpSource(pub IpSource);
 #[derive(Clone, Debug)]
 pub struct TrustedPeerSubnets(pub Arc<[IpNet]>);
 
+/// Identifies trusted reverse-proxy subnets allowed to supply forwarding
+/// headers.
+///
+/// When present in request extensions, matching peers have forwarding headers
+/// honored across all endpoints and authentication rate limits (using
+/// `http.ip_source` if set, or `RightmostXForwardedFor` by default, falling back
+/// to `ConnectInfo` if the header is absent). Non-matching peers fall back
+/// strictly to `ConnectInfo`.
+#[derive(Clone, Debug)]
+pub struct TrustedProxies(pub Arc<[IpNet]>);
+
 impl<S> FromRequestParts<S> for ClientIp
 where
 	S: Sync,
@@ -62,6 +73,25 @@ where
 	type Rejection = Error;
 
 	async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
+		if parts.extensions.get::<TrustedProxies>().is_some() {
+			if peer_is_trusted_proxy(&parts.extensions) {
+				let source = parts
+					.extensions
+					.get::<ConfiguredIpSource>()
+					.map(|ConfiguredIpSource(source)| *source)
+					.unwrap_or(IpSource::RightmostXForwardedFor);
+
+				return secure_extract(source, &parts.headers, &parts.extensions)
+					.or_else(|| secure_extract(IpSource::ConnectInfo, &parts.headers, &parts.extensions))
+					.map(Self)
+					.ok_or_else(|| err!("Can't extract client IP from {source:?}"));
+			}
+
+			return secure_extract(IpSource::ConnectInfo, &parts.headers, &parts.extensions)
+				.map(Self)
+				.ok_or_else(|| err!("Can't extract `ClientIp`, provide `axum::extract::ConnectInfo`"));
+		}
+
 		if let Some(&ConfiguredIpSource(source)) = parts.extensions.get::<ConfiguredIpSource>()
 			&& !peer_is_trusted(&parts.extensions)
 		{
@@ -92,6 +122,23 @@ where
 }
 
 pub(crate) fn rate_limit_ip(parts: &Parts) -> Result<IpAddr, (StatusCode, &'static str)> {
+	if parts.extensions.get::<TrustedProxies>().is_some() {
+		if peer_is_trusted_proxy(&parts.extensions) {
+			let source = parts
+				.extensions
+				.get::<ConfiguredIpSource>()
+				.map(|ConfiguredIpSource(source)| *source)
+				.unwrap_or(IpSource::RightmostXForwardedFor);
+
+			return secure_extract(source, &parts.headers, &parts.extensions)
+				.or_else(|| secure_extract(IpSource::ConnectInfo, &parts.headers, &parts.extensions))
+				.ok_or((StatusCode::INTERNAL_SERVER_ERROR, "Can't extract authentication rate-limit IP"));
+		}
+
+		return secure_extract(IpSource::ConnectInfo, &parts.headers, &parts.extensions)
+			.ok_or((StatusCode::INTERNAL_SERVER_ERROR, "Can't extract authentication rate-limit IP"));
+	}
+
 	let source = parts
 		.extensions
 		.get()
@@ -113,6 +160,19 @@ fn peer_is_trusted(extensions: &Extensions) -> bool {
 		|| extensions
 			.get::<TrustedPeerSubnets>()
 			.is_some_and(|TrustedPeerSubnets(nets)| nets.iter().any(|net| net.contains(&peer)))
+}
+
+fn peer_is_trusted_proxy(extensions: &Extensions) -> bool {
+	let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>() else {
+		return false;
+	};
+
+	let peer = addr.ip().to_canonical();
+
+	peer.is_loopback()
+		|| extensions
+			.get::<TrustedProxies>()
+			.is_some_and(|TrustedProxies(nets)| nets.iter().any(|net| net.contains(&peer)))
 }
 
 fn secure_extract(
@@ -249,7 +309,7 @@ mod tests {
 		config::{IpSource, UNIX_SOCKET_PEER},
 	};
 
-	use super::{ClientIp, ConfiguredIpSource, TrustedPeerSubnets, rate_limit_ip};
+	use super::{ClientIp, ConfiguredIpSource, TrustedPeerSubnets, TrustedProxies, rate_limit_ip};
 
 	const NO_ADDRESS: &str = "Can't extract client IP from configured http.ip_source";
 
@@ -330,6 +390,15 @@ mod tests {
 			.collect();
 
 		TrustedPeerSubnets(nets)
+	}
+
+	fn trusted_proxies(nets: &[&str]) -> TrustedProxies {
+		let nets: Arc<[IpNet]> = nets
+			.iter()
+			.map(|s| s.parse().expect("test CIDR"))
+			.collect();
+
+		TrustedProxies(nets)
 	}
 
 	fn parts(headers: impl IntoIterator<Item = (&'static str, &'static str)>) -> Parts {
@@ -632,5 +701,67 @@ mod tests {
 
 		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
 		assert_eq!(ip, socket_addr.ip());
+	}
+
+	#[tokio::test]
+	async fn trusted_proxy_peer_extracts_rightmost_xff_for_client_and_rate_limit() {
+		let socket_addr = SocketAddr::from(([172, 18, 0, 5], 38000));
+		let mut parts = parts([("X-Forwarded-For", "1.1.1.1, 8.8.8.8")]);
+		parts.extensions.insert(ConnectInfo(socket_addr));
+		parts
+			.extensions
+			.insert(trusted_proxies(&["172.18.0.0/16"]));
+
+		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
+		assert_eq!(ip.to_string(), "8.8.8.8");
+		assert_eq!(rate_limit_ip(&parts).unwrap().to_string(), "8.8.8.8");
+	}
+
+	#[tokio::test]
+	async fn trusted_proxy_peer_without_header_falls_back_to_connect_info() {
+		let socket_addr = SocketAddr::from(([172, 18, 0, 6], 38000));
+		let mut parts = parts(iter::empty());
+		parts.extensions.insert(ConnectInfo(socket_addr));
+		parts
+			.extensions
+			.insert(trusted_proxies(&["172.18.0.0/16"]));
+
+		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
+		assert_eq!(ip, socket_addr.ip());
+		assert_eq!(rate_limit_ip(&parts).unwrap(), socket_addr.ip());
+	}
+
+	#[tokio::test]
+	async fn untrusted_peer_with_trusted_proxies_configured_ignores_headers() {
+		let socket_addr = SocketAddr::from(([203, 0, 113, 9], 38000));
+		let mut parts = parts([("X-Forwarded-For", "1.1.1.1, 8.8.8.8")]);
+		parts.extensions.insert(ConnectInfo(socket_addr));
+		parts
+			.extensions
+			.insert(trusted_proxies(&["172.18.0.0/16"]));
+
+		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
+		assert_eq!(ip, socket_addr.ip());
+		assert_eq!(rate_limit_ip(&parts).unwrap(), socket_addr.ip());
+	}
+
+	#[tokio::test]
+	async fn trusted_proxy_respects_explicit_ip_source_override() {
+		let socket_addr = SocketAddr::from(([172, 18, 0, 5], 38000));
+		let mut parts = parts([
+			("X-Forwarded-For", "1.1.1.1, 8.8.8.8"),
+			("X-Real-IP", "9.9.9.9"),
+		]);
+		parts.extensions.insert(ConnectInfo(socket_addr));
+		parts
+			.extensions
+			.insert(ConfiguredIpSource(IpSource::XRealIp));
+		parts
+			.extensions
+			.insert(trusted_proxies(&["172.18.0.0/16"]));
+
+		let ClientIp(ip) = extract_client_ip(&mut parts).await.unwrap();
+		assert_eq!(ip.to_string(), "9.9.9.9");
+		assert_eq!(rate_limit_ip(&parts).unwrap().to_string(), "9.9.9.9");
 	}
 }
